@@ -25,6 +25,7 @@ tempfile = "3"
 toml = "0.8"
 unicode-segmentation = "1"
 unicode-width = "0.1"
+url = "2.5"
 
 [build-dependencies]
 carta-codegen = { path = "codegen", features = ["emit"] }

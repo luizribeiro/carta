@@ -483,6 +483,25 @@ fn pipe_command(command: &mut Command, input: &[u8]) -> Result<Vec<u8>> {
 }
 
 pub fn open_path(path: &Path) -> Result<()> {
+    let path = std::path::absolute(path).context("resolve path to open")?;
+    open_target(&path)
+}
+
+pub fn open_url(url: &str) -> Result<()> {
+    let url = browser_url(url)?;
+    open_target(url.as_str())
+}
+
+fn browser_url(url: &str) -> Result<url::Url> {
+    let url = url::Url::parse(url).context("invalid link URL")?;
+    ensure!(
+        matches!(url.scheme(), "http" | "https") && url.host().is_some(),
+        "only HTTP and HTTPS links with a host can be opened"
+    );
+    Ok(url)
+}
+
+fn open_target(target: impl AsRef<std::ffi::OsStr>) -> Result<()> {
     #[cfg(target_os = "macos")]
     let program = "open";
     #[cfg(target_os = "windows")]
@@ -490,8 +509,7 @@ pub fn open_path(path: &Path) -> Result<()> {
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     let program = "xdg-open";
 
-    let path = std::path::absolute(path).context("resolve path to open")?;
-    run_command(Command::new(program).arg(path))
+    run_command(Command::new(program).arg(target))
 }
 
 fn run_command(command: &mut Command) -> Result<()> {
@@ -507,6 +525,21 @@ fn run_command(command: &mut Command) -> Result<()> {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn browser_opener_accepts_only_web_urls() {
+        assert!(browser_url("https://example.org/path?q=1").is_ok());
+        assert!(browser_url("http://example.org/").is_ok());
+        for invalid in [
+            "/path",
+            "https://",
+            "file:///tmp/message",
+            "javascript:alert(1)",
+            "mailto:friend@example.org",
+        ] {
+            assert!(browser_url(invalid).is_err(), "{invalid}");
+        }
+    }
 
     #[test]
     #[cfg(unix)]

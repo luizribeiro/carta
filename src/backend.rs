@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::Command;
@@ -5,6 +6,7 @@ use std::process::Command;
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use url::Url;
 
 const JSON_FORMAT: [&str; 2] = ["--format=json", "--format-version=3"];
 
@@ -198,6 +200,15 @@ impl Backend {
         Ok(self
             .show_message(id, duplicate, &["--include-html"])?
             .into())
+    }
+
+    pub fn links(&self, id: &str, duplicate: Option<usize>) -> Result<Vec<String>> {
+        let message = self.show_message(id, duplicate, &["--include-html"])?;
+        let mut links = LinkList::default();
+        for part in message.body {
+            links.collect(part);
+        }
+        Ok(links.urls)
     }
 
     fn show_message(
@@ -397,6 +408,148 @@ impl MimePart {
     }
 }
 
+#[derive(Default)]
+struct LinkList {
+    urls: Vec<String>,
+    seen: HashSet<Url>,
+}
+
+impl LinkList {
+    fn collect(&mut self, part: MimePart) {
+        if part.is_attachment() {
+            return;
+        }
+        match (part.kind.to_ascii_lowercase().as_str(), part.content) {
+            ("text/plain", Some(MimeContent::Text(text))) => {
+                for word in text.split(|ch: char| {
+                    ch.is_whitespace() || matches!(ch, '<' | '>' | '"' | '\'' | '\x60')
+                }) {
+                    let url = word.trim_start_matches(['(', '[', '{']);
+                    let url = url.trim_end_matches(['.', ',', ';', ':', '!', '?']);
+                    self.push(trim_url_closers(url));
+                }
+            }
+            ("text/html", Some(MimeContent::Text(html))) => self.html(&html),
+            (kind, Some(MimeContent::Parts(parts))) if kind.starts_with("multipart/") => {
+                for child in parts {
+                    self.collect(child);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn push(&mut self, value: &str) {
+        let value = value.trim();
+        let Some((scheme, authority)) = value.split_once("://") else {
+            return;
+        };
+        if !(scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+            || authority.starts_with(['/', '\\'])
+            || value
+                .chars()
+                .any(|ch| ch.is_control() || ch.is_whitespace())
+        {
+            return;
+        }
+        if let Ok(url) = Url::parse(value) {
+            if url.has_host() && self.seen.insert(url) {
+                self.urls.push(value.to_owned());
+            }
+        }
+    }
+
+    fn html(&mut self, mut html: &str) {
+        while let Some((_, rest)) = html.split_once('<') {
+            if let Some(comment) = rest.strip_prefix("!--") {
+                let Some((_, after)) = comment.split_once("-->") else {
+                    return;
+                };
+                html = after;
+                continue;
+            }
+            html = rest;
+            if !rest
+                .starts_with(|ch: char| ch.is_ascii_alphabetic() || matches!(ch, '/' | '!' | '?'))
+            {
+                continue;
+            }
+            let Some(end) = html_tag_end(rest) else {
+                return;
+            };
+            let tag = &rest[..end];
+            html = &rest[end + 1..];
+            let boundary = tag
+                .find(|ch: char| ch.is_ascii_whitespace() || ch == '/')
+                .unwrap_or(tag.len());
+            let name = &tag[..boundary];
+            if name.eq_ignore_ascii_case("script") || name.eq_ignore_ascii_case("style") {
+                html = after_hidden_element(html, name);
+            } else if (name.eq_ignore_ascii_case("a") || name.eq_ignore_ascii_case("area"))
+                && let Some(href) = html_href(&tag[boundary..])
+            {
+                self.push(&html_escape::decode_html_entities(href));
+            }
+        }
+    }
+}
+
+fn trim_url_closers(mut value: &str) -> &str {
+    let mut balances = [0isize; 3];
+    for byte in value.bytes() {
+        if let Some((pair, change)) = url_bracket(byte) {
+            balances[pair] += change;
+        }
+    }
+    while let Some((pair, 1)) = value.bytes().next_back().and_then(url_bracket) {
+        if balances[pair] <= 0 {
+            break;
+        }
+        balances[pair] -= 1;
+        value = &value[..value.len() - 1];
+    }
+    value
+}
+
+fn url_bracket(byte: u8) -> Option<(usize, isize)> {
+    match byte {
+        b'(' => Some((0, -1)),
+        b')' => Some((0, 1)),
+        b'[' => Some((1, -1)),
+        b']' => Some((1, 1)),
+        b'{' => Some((2, -1)),
+        b'}' => Some((2, 1)),
+        _ => None,
+    }
+}
+
+fn html_href(mut attributes: &str) -> Option<&str> {
+    while !attributes.is_empty() {
+        attributes = attributes.trim_start();
+        let boundary = attributes
+            .find(|ch: char| ch.is_ascii_whitespace() || ch == '=')
+            .unwrap_or(attributes.len());
+        let name = &attributes[..boundary];
+        attributes = attributes[boundary..].trim_start();
+        let Some(value) = attributes.strip_prefix('=') else {
+            continue;
+        };
+        let value = value.trim_start();
+        let (value, rest) =
+            if let Some(quote) = value.chars().next().filter(|ch| matches!(ch, '"' | '\'')) {
+                value[quote.len_utf8()..].split_once(quote)?
+            } else {
+                let boundary = value.find(char::is_whitespace).unwrap_or(value.len());
+                value.split_at(boundary)
+            };
+        if name.eq_ignore_ascii_case("href") {
+            return Some(value);
+        }
+        attributes = rest;
+    }
+    None
+}
+
 fn render_part(part: MimePart) -> BodyText {
     if part.is_attachment() {
         return BodyText::default();
@@ -527,6 +680,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn trims_surplus_url_brackets_without_changing_balanced_punctuation() {
+        let url = "https://[2001:db8::1]/topic_(example)?format=[compact]&value={a,b}";
+        assert_eq!(trim_url_closers(url), url);
+        assert_eq!(trim_url_closers(&format!("{url})]}}")), url);
+        assert_eq!(
+            trim_url_closers(&format!("{url}{}", ")".repeat(100_000))),
+            url
+        );
+
+        let text = format!("See ({url}), then https://example.invalid/?x=hi,there&y=yes.");
+        let mut links = LinkList::default();
+        links.collect(MimePart {
+            number: 1,
+            kind: "text/plain".into(),
+            disposition: None,
+            filename: None,
+            content: Some(MimeContent::Text(text)),
+        });
+        assert_eq!(
+            links.urls,
+            [url, "https://example.invalid/?x=hi,there&y=yes"]
+        );
+    }
+
+    #[test]
     fn renders_replies_below_missing_messages_and_prefers_plain_text() -> Result<()> {
         let json = r#"[[[null, [[{
             "id": "reply@example.invalid",
@@ -613,7 +791,7 @@ mod tests {
             "MIME-Version: 1.0\n",
             "Content-Type: text/html; charset=utf-8\n",
             "\n",
-            "<p>HTML &amp; fallback</p>\n"
+            "<p><a href='https://first.example.invalid/view?one=1&amp;two=2'>HTML &amp; fallback</a></p>\n"
         );
         fs::write(&file, message)?;
 
@@ -663,8 +841,14 @@ mod tests {
                 "MIME-Version: 1.0\n",
                 "Content-Type: multipart/mixed; boundary=outer\n\n",
                 "--outer\nContent-Type: multipart/alternative; boundary=alternatives\n\n",
-                "--alternatives\nContent-Type: text/plain\n\nPlain\n",
-                "--alternatives\nContent-Type: text/html\n\n<p>HTML</p>\n",
+                "--alternatives\nContent-Type: text/plain\n\nPlain (https://second.example.invalid/topic_(example)).\n",
+                "--alternatives\nContent-Type: text/html\n\n",
+                "<!-- <a href='https://hidden.example.invalid'>Hidden</a> -->",
+                "<script>let tag = \"<a href='https://script.example.invalid'>\"</script>",
+                "<A data-note='x > y' HREF=https://SECOND.example.invalid/topic_(example)>Duplicate</A>",
+                "<a href='mailto:a@example.invalid'>Mail</a>",
+                "<a href='http:///invalid.example.invalid'>Invalid</a>",
+                "<a href='https://third.example.invalid/?x=1&amp;y=2'>Third</a>\n",
                 "--alternatives\nContent-Type: text/calendar\n\nBEGIN:VCALENDAR\nEND:VCALENDAR\n",
                 "--alternatives--\n",
                 "--outer\nContent-Type: application/octet-stream\n",
@@ -687,7 +871,18 @@ mod tests {
         assert_eq!(original.body, "HTML & fallback");
         let copy = backend.message(&sample.id, Some(index))?;
         assert_eq!(copy.subject, "Delivery with attachments");
-        assert_eq!(copy.body.trim(), "Plain");
+        assert!(copy.body.starts_with("Plain "));
+        assert_eq!(
+            backend.links(&sample.id, Some(1 - index))?,
+            ["https://first.example.invalid/view?one=1&two=2"]
+        );
+        assert_eq!(
+            backend.links(&sample.id, Some(index))?,
+            [
+                "https://second.example.invalid/topic_(example)",
+                "https://third.example.invalid/?x=1&y=2",
+            ]
+        );
         assert_eq!(
             backend.message(&sample.id, None)?,
             backend.message(&sample.id, Some(0))?
