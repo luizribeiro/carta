@@ -12,6 +12,7 @@ use std::{
 pub struct LoadResult<T> {
     pub ticket: u64,
     pub result: Result<T>,
+    pub complete: bool,
 }
 
 pub struct Loader<Q, T> {
@@ -38,6 +39,13 @@ impl<Q: Send + 'static, T: Send + 'static> Loader<Q, T> {
         name: &str,
         search: impl Fn(Q, Arc<AtomicBool>) -> Result<T> + Send + 'static,
     ) -> Self {
+        Self::stream(name, move |query, cancel, _| search(query, cancel))
+    }
+
+    pub fn stream(
+        name: &str,
+        search: impl Fn(Q, Arc<AtomicBool>, &mut dyn FnMut(T)) -> Result<T> + Send + 'static,
+    ) -> Self {
         let (wake, wakes) = channel::unbounded();
         let (completed, results) = channel::unbounded();
         let latest = Arc::new(Mutex::new(Latest {
@@ -61,16 +69,22 @@ impl<Q: Send + 'static, T: Send + 'static> Loader<Q, T> {
                     if job.cancel.load(Ordering::Acquire) {
                         continue;
                     }
-                    let result = search(job.query, job.cancel.clone());
-                    let _latest = worker_latest.lock().expect("mailbox lookup state");
-                    if !job.cancel.load(Ordering::Acquire) {
-                        let output = LoadResult {
-                            ticket: job.ticket,
-                            result,
-                        };
-                        if completed.try_send(output).is_err() {
-                            break;
-                        }
+                    let publish = |result, complete| {
+                        let _latest = worker_latest.lock().expect("mailbox lookup state");
+                        job.cancel.load(Ordering::Acquire)
+                            || completed
+                                .try_send(LoadResult {
+                                    ticket: job.ticket,
+                                    result,
+                                    complete,
+                                })
+                                .is_ok()
+                    };
+                    let result = search(job.query, job.cancel.clone(), &mut |chunk| {
+                        publish(Ok(chunk), false);
+                    });
+                    if !publish(result, true) {
+                        break;
                     }
                 }
             })
@@ -188,6 +202,7 @@ mod tests {
         assert_eq!(calls.recv_timeout(TIMEOUT)?, "latest");
         let completed = result(&receiver);
         assert_eq!(completed.ticket, latest);
+        assert!(completed.complete);
         completed.result?;
         assert!(receiver.is_empty());
         Ok(())

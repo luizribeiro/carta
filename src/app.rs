@@ -48,6 +48,13 @@ struct PendingMailbox {
     view: Mailbox,
     limit: String,
     switch: bool,
+    output: MailboxOutput,
+}
+
+enum MailboxOutput {
+    Awaiting,
+    Showing,
+    Replacing(Vec<Row>),
 }
 
 struct ThreadRequest {
@@ -116,6 +123,7 @@ pub struct App {
     mode: Mode,
     previous: Vec<Mode>,
     rows: Vec<Row>,
+    rows_complete: bool,
     selected: usize,
     messages: Vec<Message>,
     attachments: Vec<Attachment>,
@@ -154,9 +162,10 @@ impl App {
         let config = Arc::new(config);
         let backend = Backend::new(config.notmuch_config.clone());
         let search = backend.clone();
-        let loader = Loader::start("carta-mailbox-loader", move |query: String, cancel| {
-            search.with_cancel(cancel).search(&query)
-        });
+        let loader = Loader::stream(
+            "carta-mailbox-loader",
+            move |query: String, cancel, publish| search.stream_rows(&query, &cancel, publish),
+        );
         let reader = backend.clone();
         let reader_config = config.clone();
         let thread_loader = Loader::start("carta-thread-loader", move |request, cancel| {
@@ -209,6 +218,7 @@ impl App {
             mode: generated::INITIAL_MODE,
             previous: Vec::new(),
             rows: Vec::new(),
+            rows_complete: true,
             selected: 0,
             messages: Vec::new(),
             attachments: Vec::new(),
@@ -298,14 +308,30 @@ impl App {
         if self.pending.as_ref().map(|request| request.ticket) != Some(result.ticket) {
             return Update::Keep;
         }
-        let request = self.pending.take().expect("active mailbox request");
-        if let Err(error) = result
+        let mut request = self.pending.take().expect("active mailbox request");
+        let already_showing = matches!(request.output, MailboxOutput::Showing);
+        match result
             .result
-            .and_then(|rows| self.install_mailbox(request, rows))
+            .and_then(|rows| self.receive_mailbox_rows(&mut request, rows, result.complete))
         {
-            self.status = format!("{error:#}");
+            Ok(redraw) => {
+                if !result.complete {
+                    self.pending = Some(request);
+                }
+                if !redraw {
+                    return Update::Keep;
+                }
+            }
+            Err(error) => {
+                self.loader.cancel();
+                self.status = format!("{error:#}");
+            }
         }
-        self.terminal_update()
+        if already_showing {
+            Update::Continue(self.frame())
+        } else {
+            self.terminal_update()
+        }
     }
 
     pub fn thread_results(&self) -> smol::channel::Receiver<LoadResult<LoadedThread>> {
@@ -826,11 +852,17 @@ impl App {
     fn request_mailbox(&mut self, index: usize, limit: String, switch: bool) -> Result<()> {
         let view = self.mailboxes[index].clone();
         let ticket = self.loader.request(mailbox_query(&view, &limit))?;
+        let output = if switch || self.rows.is_empty() {
+            MailboxOutput::Awaiting
+        } else {
+            MailboxOutput::Replacing(Vec::new())
+        };
         self.pending = Some(PendingMailbox {
             ticket,
             view,
             limit,
             switch,
+            output,
         });
         Ok(())
     }
@@ -857,7 +889,33 @@ impl App {
         }
     }
 
-    fn install_mailbox(&mut self, request: PendingMailbox, rows: Vec<Row>) -> Result<()> {
+    fn receive_mailbox_rows(
+        &mut self,
+        request: &mut PendingMailbox,
+        rows: Vec<Row>,
+        complete: bool,
+    ) -> Result<bool> {
+        match &mut request.output {
+            MailboxOutput::Awaiting => {
+                self.install_mailbox(request, rows)?;
+                request.switch = false;
+                request.output = MailboxOutput::Showing;
+            }
+            MailboxOutput::Showing => self.rows.extend(rows),
+            MailboxOutput::Replacing(staged) => {
+                staged.extend(rows);
+                if !complete {
+                    return Ok(false);
+                }
+                let rows = std::mem::take(staged);
+                self.install_mailbox(request, rows)?;
+            }
+        }
+        self.rows_complete = complete;
+        Ok(true)
+    }
+
+    fn install_mailbox(&mut self, request: &PendingMailbox, rows: Vec<Row>) -> Result<()> {
         if request.switch {
             let index = self
                 .mailboxes
@@ -869,7 +927,7 @@ impl App {
             self.rows = rows;
             self.selected = 0;
             self.thread_scroll = None;
-            self.limit = request.limit;
+            self.limit.clone_from(&request.limit);
             self.tagged.clear();
             self.target_tagged = false;
             self.prefix.clear();
@@ -888,13 +946,18 @@ impl App {
             self.cancel_pending_write();
         }
         self.rows = rows;
-        self.limit = request.limit;
+        self.limit.clone_from(&request.limit);
         self.selected = selected
             .and_then(|id| self.rows.iter().position(|row| row.id == id))
             .unwrap_or_else(|| self.selected.min(self.rows.len().saturating_sub(1)));
         if !self.tagged.is_empty() {
-            let remaining = self.rows.iter().map(|row| &row.id).collect::<BTreeSet<_>>();
-            self.tagged.retain(|id| remaining.contains(id));
+            let remaining = self
+                .rows
+                .iter()
+                .filter(|row| self.tagged.contains(&row.id))
+                .map(|row| row.id.clone())
+                .collect();
+            self.tagged = remaining;
         }
         Ok(())
     }
@@ -1747,10 +1810,11 @@ impl App {
         let (heading, content) = generated::screen(self.mode);
         let title = match content {
             Content::Threads => format!(
-                "{} · {} · {} threads",
+                "{} · {} · {}{} threads",
                 heading,
                 mailbox.title,
-                self.rows.len()
+                self.rows.len(),
+                if self.rows_complete { "" } else { "+" }
             ),
             Content::Draft => self.draft.as_ref().map_or_else(
                 || heading.to_owned(),
@@ -1872,7 +1936,11 @@ impl App {
         } else if self.pending_thread.is_some() {
             "Loading message… · Esc cancels".into()
         } else if let Some(request) = &self.pending {
-            format!("Loading {}… · Esc cancels", request.view.title)
+            if matches!(request.output, MailboxOutput::Showing) {
+                "Loading more threads… · Esc cancels".into()
+            } else {
+                format!("Loading {}… · Esc cancels", request.view.title)
+            }
         } else if !self.status.is_empty() {
             self.status.clone()
         } else if self.pending_write.is_some() {

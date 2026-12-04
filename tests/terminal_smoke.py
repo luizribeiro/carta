@@ -21,10 +21,11 @@ import sys
 import tempfile
 import termios
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from email import policy
 from email.message import EmailMessage
 from email.parser import BytesParser
+from email.utils import format_datetime
 
 
 THREAD_SUBJECT = "Carta fixture conversation"
@@ -52,13 +53,15 @@ ENTER_SCREEN = b"\x1b[?1049h"
 LEAVE_SCREEN = b"\x1b[?1049l"
 
 
-def write_message(maildir, identifier, address, subject, day, body, parent=None, attachment=False):
+def write_message(
+    maildir, identifier, address, subject, day, body, parent=None, attachment=False, *, date=None,
+):
     message = EmailMessage()
     message["Message-ID"] = f"<{identifier}@example.test>"
     message["From"] = "Fixture Sender <fixture@example.test>"
     message["To"] = address
     message["Subject"] = subject
-    message["Date"] = f"{day} Jan 2025 12:00:00 +0000"
+    message["Date"] = date or f"{day} Jan 2025 12:00:00 +0000"
     if parent:
         message["In-Reply-To"] = f"<{parent}@example.test>"
         message["References"] = message["In-Reply-To"]
@@ -201,6 +204,23 @@ def create_fixture(
     return profile, env
 
 
+def create_stream_fixture(work):
+    profile, env = create_fixture(work)
+    mailbox = work / "mail" / "two" / "Inbox"
+    midnight = datetime(2025, 2, 1, tzinfo=timezone.utc)
+    for row in range(1, 106):
+        write_message(
+            mailbox, f"stream-{row:03}", "two@example.test",
+            f"Stream thread {row:03}", 1, f"Stream fixture body {row:03}",
+            date=format_datetime(midnight + timedelta(minutes=row)),
+        )
+    subprocess.run(
+        ["notmuch", "new", "--no-hooks"],
+        cwd=work, env=env, check=True, capture_output=True, timeout=10,
+    )
+    return profile, env
+
+
 def create_compose_commands(work, *, persisted=False, outbound=False):
     editor = work / "editor.py"
     message = (
@@ -328,7 +348,7 @@ with source.open("rb") as incoming, target.open("xb") as received:
     return [sys.executable, str(hook), str(notmuch_config)]
 
 
-def watch_notmuch(work, env, *, delay_query=None, delay_show=None, hold_tag=None):
+def watch_notmuch(work, env, *, delay_query=None, delay_show=None, hold_tag=None, stream_query=None):
     real_notmuch = shutil.which("notmuch", path=env["PATH"])
     if real_notmuch is None:
         raise RuntimeError("notmuch is required for the PTY fixture")
@@ -340,6 +360,7 @@ def watch_notmuch(work, env, *, delay_query=None, delay_show=None, hold_tag=None
         f"""#!{sys.executable}
 import json
 import os
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -355,7 +376,24 @@ if "-unread" in arguments and {hold_tag!r} in arguments:
     deadline = time.monotonic() + 8
     while not released.exists() and time.monotonic() < deadline:
         time.sleep(0.02)
-os.execv({real_notmuch!r}, [{real_notmuch!r}, *arguments])
+command = [{real_notmuch!r}, *arguments]
+if "search" in arguments and "--output=summary" in arguments and {stream_query!r} in arguments:
+    result = subprocess.run(command, check=True, capture_output=True, timeout=5)
+    rows = json.loads(result.stdout)
+    assert len(rows) == 106
+    encoded = [json.dumps(row) for row in rows]
+    sys.stdout.write("[" + ",".join(encoded[:40]) + ",")
+    sys.stdout.flush()
+    released = Path({str(work / 'release-mailbox-stream')!r})
+    deadline = time.monotonic() + 12
+    while not released.exists():
+        if time.monotonic() >= deadline:
+            raise SystemExit("stream fixture did not receive release marker")
+        time.sleep(0.02)
+    sys.stdout.write(",".join(encoded[40:]) + "]\\n")
+    sys.stdout.flush()
+else:
+    os.execv({real_notmuch!r}, command)
 """,
         encoding="utf-8",
     )
@@ -743,6 +781,63 @@ def exercise_responsive_load(terminal, env, log, open_key, slow_thread, decoy_th
     terminal.send("id:decoy@example.test\r")
     wait_notmuch_call(log, "search", '(folder:"one/Inbox") AND (id:decoy@example.test)', begin)
     terminal.expect("Carta · one · Inbox · 1 threads", after=start, timeout=3)
+
+    start = len(terminal.output)
+    terminal.send("q")
+    terminal.expect(LEAVE_SCREEN, after=start)
+
+
+def exercise_streaming_mailbox(terminal, open_key, work):
+    terminal.expect(ENTER_SCREEN, "Carta · Inbox · 107 threads", "Stream thread 105")
+    start = len(terminal.output)
+    terminal.send("gG")
+    terminal.expect("Carta · one · Inbox · 2 threads", DECOY_SUBJECT, after=start)
+
+    start = len(terminal.output)
+    terminal.send("gP")
+    terminal.expect("Carta · two · Inbox · 32+ threads", "Stream thread 105", after=start)
+
+    release = work / "release-mailbox-stream"
+    if release.exists():
+        raise AssertionError("The first batch rendered after the remainder was released")
+    start = len(terminal.output)
+    terminal.send("G")
+    terminal.expect("Stream thread 074", after=start)
+    if "Carta · two · Inbox · 106 threads".encode() in terminal.output:
+        raise AssertionError("Carta rendered a final thread count while the stream was held")
+
+    start = len(terminal.output)
+    release.touch()
+    terminal.expect("Carta · two · Inbox · 106 threads", after=start)
+    start = len(terminal.output)
+    terminal.send(open_key)
+    terminal.expect(
+        "Carta · Message", "Subject: Stream thread 074", "Stream fixture body 074",
+        after=start,
+    )
+
+    start = len(terminal.output)
+    terminal.send("q")
+    terminal.expect("Carta · two · Inbox · 106 threads", after=start)
+
+    first_mailbox = "Carta · one · Inbox · 2 threads"
+    start = len(terminal.output)
+    terminal.send("gG")
+    terminal.expect(first_mailbox, after=start)
+    release.unlink()
+    start = len(terminal.output)
+    terminal.send("gP")
+    terminal.expect("Carta · two · Inbox · 32+ threads", after=start)
+    start = len(terminal.output)
+    terminal.send("gG")
+    terminal.expect(first_mailbox, after=start)
+    release.touch()
+    watch_for_late_results(terminal, time.monotonic() + 1)
+    if "Carta · two · Inbox · 106 threads".encode() in terminal.output[start:]:
+        raise AssertionError("An abandoned partial stream overwrote the replacement mailbox")
+    start = len(terminal.output)
+    terminal.resize(102, 26)
+    terminal.expect(first_mailbox, DECOY_SUBJECT, after=start)
 
     start = len(terminal.output)
     terminal.send("q")
@@ -1436,6 +1531,10 @@ def main():
         "--exercise-background-read-mark", action="store_true",
         help="also check the pager and queued tags while Notmuch delays the read-state write",
     )
+    parser.add_argument(
+        "--exercise-streaming-mailbox", action="store_true",
+        help="also check that early Notmuch search rows render before the full JSON array arrives",
+    )
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
     with tempfile.TemporaryDirectory(prefix="carta-smoke-") as directory:
@@ -1580,6 +1679,16 @@ def main():
                 binary, work, profile, launch_env,
                 lambda terminal: exercise_background_read_mark(terminal, args.open_key, work, env, log),
                 writable=True,
+            )
+    if args.exercise_streaming_mailbox:
+        with tempfile.TemporaryDirectory(prefix="carta-smoke-stream-") as directory:
+            work = Path(directory)
+            profile, env = create_stream_fixture(work)
+            launch_env, _ = watch_notmuch(work, env, stream_query='folder:"two/Inbox"')
+            smoke(
+                binary, work, profile, launch_env,
+                lambda terminal: exercise_streaming_mailbox(terminal, args.open_key, work),
+                writable=False,
             )
     print("Carta PTY smoke test passed")
 

@@ -14,7 +14,8 @@ python3 tests/terminal_smoke.py target/debug/carta \
   --exercise-writes --exercise-compose --exercise-archive --exercise-move-safety \
   --exercise-navigation --exercise-drafts --exercise-outbound-attachment \
   --exercise-sync --exercise-refresh --exercise-reader-ui \
-  --exercise-responsive-load --exercise-background-read-mark
+  --exercise-responsive-load --exercise-background-read-mark \
+  --exercise-streaming-mailbox
 ```
 
 The terminal test uses disposable Maildirs. The Rust backend tests use the
@@ -71,9 +72,10 @@ Maildirs discovered under the configured mail root. The reader opens below the
 index on narrower terminals and beside it on wider terminals. Press `P` to cycle
 through adaptive, right, bottom, and full-screen layouts. Click a thread to open
 it and use the wheel over either pane to scroll it. `b` toggles the mailbox
-sidebar. The index shows relative dates and thread counts. The reader keeps the
-message headers visible while you scroll. Escape cancels an active folder or
-message read.
+sidebar. The index shows relative dates and thread counts. Large folders show
+their first rows while Notmuch is still searching. A `+` after the thread count
+means more results may follow. The reader keeps the message headers visible
+while you scroll. Escape cancels an active folder or message read.
 
 In the pager, `n` and `p` move within the thread, `L` lists links, the backtick
 toggles full-screen raw source, and `q` returns to the index. `--query` opens a

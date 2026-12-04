@@ -1,15 +1,17 @@
 use std::collections::HashSet;
 use std::ffi::OsString;
-use std::io::{Read, Seek};
+use std::future::Future;
+use std::io::{self, BufReader, Read, Seek};
 use std::path::PathBuf;
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, ExitStatus, Output, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
-use serde::de::DeserializeOwned;
+use serde::de::{DeserializeOwned, Deserializer, SeqAccess, Visitor};
+use smol::io::AsyncReadExt;
 use url::Url;
 
 const JSON_FORMAT: [&str; 2] = ["--format=json", "--format-version=3"];
@@ -65,6 +67,20 @@ struct SearchSummary {
     total: usize,
     #[serde(default)]
     matched: usize,
+}
+
+impl From<SearchSummary> for Row {
+    fn from(row: SearchSummary) -> Self {
+        Self {
+            id: format!("thread:{}", row.thread),
+            subject: row.subject,
+            authors: row.authors,
+            tags: row.tags,
+            timestamp: row.timestamp,
+            total: row.total,
+            matched: row.matched,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -148,24 +164,28 @@ impl Backend {
         }
     }
 
+    #[cfg(test)]
     pub fn search(&self, query: &str) -> Result<Vec<Row>> {
         let results: Vec<SearchSummary> = self.json(
             "search",
             &["--output=summary", "--sort=newest-first"],
             query,
         )?;
-        Ok(results
-            .into_iter()
-            .map(|row| Row {
-                id: format!("thread:{}", row.thread),
-                subject: row.subject,
-                authors: row.authors,
-                tags: row.tags,
-                timestamp: row.timestamp,
-                total: row.total,
-                matched: row.matched,
-            })
-            .collect())
+        Ok(results.into_iter().map(Row::from).collect())
+    }
+
+    pub fn stream_rows(
+        &self,
+        query: &str,
+        cancel: &AtomicBool,
+        mut publish: impl FnMut(Vec<Row>),
+    ) -> Result<Vec<Row>> {
+        let args =
+            JSON_FORMAT
+                .into_iter()
+                .chain(["--output=summary", "--sort=newest-first", "--", query]);
+        let command = self.command("search", args);
+        stream_search(command, cancel, &mut publish).context("run notmuch search")
     }
 
     pub fn thread(&self, query: &str) -> Result<Vec<Message>> {
@@ -346,7 +366,7 @@ impl Backend {
         serde_json::from_slice(&output).with_context(|| format!("decode notmuch {action} JSON"))
     }
 
-    fn run<'a>(&self, action: &str, args: impl IntoIterator<Item = &'a str>) -> Result<Vec<u8>> {
+    fn command<'a>(&self, action: &str, args: impl IntoIterator<Item = &'a str>) -> Command {
         let mut command = Command::new("notmuch");
         if let Some(config) = &self.config {
             let mut option = OsString::from("--config=");
@@ -354,21 +374,145 @@ impl Backend {
             command.arg(option);
         }
         command.arg(action).args(args);
+        command
+    }
+
+    fn run<'a>(&self, action: &str, args: impl IntoIterator<Item = &'a str>) -> Result<Vec<u8>> {
+        let mut command = self.command(action, args);
         let result = match self.cancel.as_deref() {
             Some(cancel) => cancellable_output(&mut command, cancel),
             None => command.output().map_err(Into::into),
         }
         .with_context(|| format!("run notmuch {action}"))?;
-        if !result.status.success() {
-            let error = String::from_utf8_lossy(&result.stderr);
-            let error = error.trim();
-            if error.is_empty() {
-                bail!("notmuch {action} failed ({})", result.status);
-            }
-            bail!("notmuch {action} failed ({}): {error}", result.status);
-        }
+        check_status(action, result.status, &result.stderr)?;
         Ok(result.stdout)
     }
+}
+
+fn check_status(action: &str, status: ExitStatus, stderr: &[u8]) -> Result<()> {
+    if !status.success() {
+        let error = String::from_utf8_lossy(stderr);
+        let error = error.trim();
+        if error.is_empty() {
+            bail!("notmuch {action} failed ({status})");
+        }
+        bail!("notmuch {action} failed ({status}): {error}");
+    }
+    Ok(())
+}
+
+fn stream_search(
+    command: Command,
+    cancel: &AtomicBool,
+    publish: &mut impl FnMut(Vec<Row>),
+) -> Result<Vec<Row>> {
+    ensure!(!cancel.load(Ordering::Relaxed), "cancelled");
+    let mut stderr = tempfile::tempfile().context("allocate search stderr")?;
+    let mut child = smol::process::Command::from(command)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(stderr.try_clone()?)
+        .kill_on_drop(true)
+        .spawn()?;
+    let stdout = child.stdout.take().context("missing search stdout")?;
+    let parsed = parse_streamed_rows(
+        BufReader::with_capacity(64 * 1024, CancellableReader { stdout, cancel }),
+        cancel,
+        publish,
+    );
+    let status = if parsed
+        .as_ref()
+        .is_err_and(|error| error.is_syntax() || error.is_data())
+    {
+        let Some(status) = child.try_status()? else {
+            stop_search(&mut child)?;
+            return parsed.context("decode notmuch search JSON");
+        };
+        Ok(status)
+    } else {
+        wait_or_cancel(cancel, child.status())
+    };
+    if cancel.load(Ordering::Relaxed) {
+        stop_search(&mut child)?;
+        bail!("cancelled");
+    }
+    let status = status.context("wait for search")?;
+    if !status.success() {
+        let mut output = Vec::new();
+        stderr.rewind()?;
+        stderr.read_to_end(&mut output)?;
+        check_status("search", status, &output)?;
+    }
+    parsed.context("decode notmuch search JSON")
+}
+
+fn stop_search(child: &mut smol::process::Child) -> Result<()> {
+    let _ = child.kill();
+    smol::block_on(child.status()).context("reap stopped search")?;
+    Ok(())
+}
+
+struct CancellableReader<'a> {
+    stdout: smol::process::ChildStdout,
+    cancel: &'a AtomicBool,
+}
+
+impl Read for CancellableReader<'_> {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        wait_or_cancel(self.cancel, self.stdout.read(bytes))
+    }
+}
+
+fn wait_or_cancel<T>(
+    cancel: &AtomicBool,
+    action: impl Future<Output = io::Result<T>>,
+) -> io::Result<T> {
+    smol::block_on(smol::future::race(action, async {
+        while !cancel.load(Ordering::Relaxed) {
+            smol::Timer::after(Duration::from_millis(20)).await;
+        }
+        Err(io::Error::other("cancelled"))
+    }))
+}
+
+fn parse_streamed_rows(
+    source: impl Read,
+    cancel: &AtomicBool,
+    publish: &mut impl FnMut(Vec<Row>),
+) -> serde_json::Result<Vec<Row>> {
+    struct Rows<'a, F> {
+        cancel: &'a AtomicBool,
+        publish: &'a mut F,
+    }
+
+    impl<'de, F: FnMut(Vec<Row>)> Visitor<'de> for Rows<'_, F> {
+        type Value = Vec<Row>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("an array of Notmuch thread summaries")
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut sequence: A) -> Result<Self::Value, A::Error> {
+            let mut limit = 32;
+            let mut rows = Vec::with_capacity(limit);
+            while let Some(row) = sequence.next_element::<SearchSummary>()? {
+                if self.cancel.load(Ordering::Relaxed) {
+                    return Err(serde::de::Error::custom("cancelled"));
+                }
+                rows.push(row.into());
+                if rows.len() == limit {
+                    limit = 512;
+                    (self.publish)(std::mem::replace(&mut rows, Vec::with_capacity(limit)));
+                }
+            }
+            Ok(rows)
+        }
+    }
+
+    let mut decoder = serde_json::Deserializer::from_reader(source);
+    let tail = decoder.deserialize_seq(Rows { cancel, publish })?;
+    decoder.end()?;
+    Ok(tail)
 }
 
 fn cancellable_output(command: &mut Command, cancel: &AtomicBool) -> Result<Output> {
@@ -875,6 +1019,109 @@ mod tests {
 
     #[test]
     #[cfg(unix)]
+    fn streams_a_batch_before_the_command_writes_its_tail() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let released = directory.path().join("release-tail");
+        let row = r#"{"thread":"first","subject":"Synthetic thread","authors":"Tester","tags":[],"timestamp":1}"#;
+        let head = format!(
+            "[{}",
+            std::iter::repeat_n(row, 32).collect::<Vec<_>>().join(",")
+        );
+        let tail = format!(
+            ",{}]",
+            std::iter::repeat_n(row, 513).collect::<Vec<_>>().join(",")
+        );
+        let mut command = Command::new("sh");
+        command
+            .args([
+                "-c",
+                r#"printf '%s' "$1"; i=0; while [ ! -f "$3" ]; do
+                    [ "$i" -lt 200 ] || { echo 'first batch did not arrive' >&2; exit 1; }
+                    i=$((i+1)); sleep 0.01
+                done; printf '%s' "$2""#,
+                "test",
+                &head,
+                &tail,
+            ])
+            .arg(&released);
+        let mut sizes = Vec::new();
+        let tail = stream_search(command, &AtomicBool::new(false), &mut |batch| {
+            if sizes.is_empty() {
+                fs::write(&released, "").expect("release fake search tail");
+            }
+            sizes.push(batch.len());
+        })?;
+        assert_eq!(sizes, [32, 512]);
+        assert_eq!(tail.len(), 1);
+        assert_eq!(tail[0].id, "thread:first");
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn preserves_command_failure_instead_of_returning_a_valid_json_tail() {
+        let mut command = Command::new("sh");
+        command.args([
+            "-c",
+            r#"printf '[]'; echo 'synthetic database error' >&2; exit 17"#,
+        ]);
+        let error = stream_search(command, &AtomicBool::new(false), &mut |_| {
+            panic!("unexpected batch");
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("synthetic database error"));
+        assert!(error.to_string().contains("17"));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn malformed_search_stops_the_child_without_waiting_for_more_output() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "printf '[invalid'; exec sleep 8"]);
+        let started = std::time::Instant::now();
+        let error = stream_search(command, &AtomicBool::new(false), &mut |_| {
+            panic!("unexpected batch");
+        })
+        .unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert_eq!(error.to_string(), "decode notmuch search JSON");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn cancels_while_the_search_stdout_is_stalled() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let started = directory.path().join("started");
+        let cancel = AtomicBool::new(false);
+        let result = std::thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                let mut command = Command::new("sh");
+                command
+                    .args([
+                        "-c",
+                        "printf '['; echo ready > \"$1\"; exec sleep 30",
+                        "test",
+                    ])
+                    .arg(&started);
+                stream_search(command, &cancel, &mut |_| panic!("unexpected batch"))
+            });
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            while !started.exists() && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let cancelled_at = std::time::Instant::now();
+            cancel.store(true, Ordering::Relaxed);
+            let result = worker.join().expect("search worker");
+            assert!(cancelled_at.elapsed() < Duration::from_secs(3));
+            result
+        });
+        assert!(started.exists());
+        assert_eq!(result.unwrap_err().to_string(), "cancelled");
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(unix)]
     fn cancels_a_running_command_with_output() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let started = directory.path().join("started");
@@ -966,6 +1213,10 @@ mod tests {
         let backend = Backend::new(Some(config));
         backend.reindex()?;
         let rows = backend.search("tag:inbox")?;
+        let streamed = backend.stream_rows("tag:inbox", &AtomicBool::new(false), |_| {
+            panic!("single-row search should only return its tail");
+        })?;
+        assert_eq!(streamed, rows);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].subject, "Synthetic delivery");
         assert!(rows[0].id.starts_with("thread:"));
