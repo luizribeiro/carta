@@ -696,6 +696,18 @@ pub const BINDINGS: &[Binding] = &[
         "Remove selected attachment",
     ),
     binding(
+        &[Mode::DraftAttachments],
+        &[C('o')],
+        &[A::OpenDraftAttachment],
+        "Open attachment",
+    ),
+    binding(
+        &[Mode::DraftAttachments],
+        &[Key::Enter],
+        &[A::OpenDraftAttachment],
+        "Open attachment",
+    ),
+    binding(
         COMPOSE,
         &[C('y')],
         &[A::Prompt(PromptId::ConfirmSend)],

@@ -307,6 +307,7 @@ pub enum Action {
         sender: &'static [SenderRule],
     },
     Edit,
+    OpenDraftAttachment,
     RemoveDraftAttachment,
     Postpone {
         folder: Folder,

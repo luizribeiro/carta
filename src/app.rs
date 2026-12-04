@@ -77,6 +77,10 @@ enum ReadRequest {
         source: AttachmentSource,
         output: AttachmentOutput,
     },
+    DraftAttachment {
+        name: String,
+        bytes: Arc<Vec<u8>>,
+    },
     FilingSources {
         view: Mailbox,
         selection: MailSelection,
@@ -676,6 +680,9 @@ impl App {
                         stage_attachment(&filename, &bytes, &cancel)
                     }
                 },
+                ReadRequest::DraftAttachment { name, bytes } => {
+                    stage_attachment(&name, &bytes, &cancel)
+                }
                 ReadRequest::List { view, source, kind } => {
                     let id = source.resolve(&backend)?;
                     let file = message_file(&backend, &reader_config, &view, &id)?;
@@ -1491,7 +1498,8 @@ impl App {
                         Content::Links => &mut self.link,
                         Content::Attachments => &mut self.attachment,
                         Content::DraftAttachments if row < self.draft_attachments().len() => {
-                            &mut self.draft_attachment
+                            self.select_draft_attachment(row);
+                            return (binding.run)(self);
                         }
                         _ => return Ok(()),
                     };
@@ -1588,6 +1596,7 @@ impl App {
                         action,
                         Action::PrepareDraft { .. }
                             | Action::Edit
+                            | Action::OpenDraftAttachment
                             | Action::RemoveDraftAttachment
                             | Action::ClearDraft
                             | Action::Prompt(
@@ -1668,7 +1677,14 @@ impl App {
                 | Action::Message(_)
                 | Action::Sidebar
                 | Action::CycleReadingLayout => {}
-                Action::PreviewAttachment { .. } | Action::OpenAttachment if attachment_pending => {
+                Action::PreviewAttachment { .. }
+                | Action::OpenAttachment
+                | Action::OpenDraftAttachment
+                    if attachment_pending => {}
+                Action::RemoveDraftAttachment | Action::Prompt(PromptId::AttachFile)
+                    if attachment_pending && self.mode == Mode::DraftAttachments =>
+                {
+                    self.cancel_read();
                 }
                 Action::Screen(Mode::DraftAttachments) if self.pending_attachment.is_some() => {}
                 Action::Back
@@ -1927,6 +1943,19 @@ impl App {
             }
             Action::PrepareDraft { source, sender } => self.prepare_draft(source, sender)?,
             Action::Edit => self.edit()?,
+            Action::OpenDraftAttachment => {
+                let attachment = self
+                    .draft_attachments()
+                    .get(self.draft_attachment)
+                    .context("No attachment selected")?;
+                self.request_read(
+                    ReadRequest::DraftAttachment {
+                        name: attachment.name.clone(),
+                        bytes: attachment.bytes.clone(),
+                    },
+                    ReadTarget::OpenAttachment,
+                )?;
+            }
             Action::RemoveDraftAttachment => {
                 ensure!(
                     !self.draft_attachments().is_empty(),
@@ -2659,6 +2688,14 @@ impl App {
             self.scroll_message(by);
             return;
         }
+        if content == Content::DraftAttachments {
+            let index = self
+                .draft_attachment
+                .saturating_add_signed(by)
+                .min(self.draft_attachments().len().saturating_sub(1));
+            self.select_draft_attachment(index);
+            return;
+        }
         if content == Content::Attachments {
             self.cancel_read();
         }
@@ -2675,10 +2712,6 @@ impl App {
             Content::Threads => (&mut self.selected, self.rows.len()),
             Content::Mailboxes | Content::Destinations => (&mut self.chooser, chooser_length),
             Content::Attachments => (&mut self.attachment, self.attachments.len()),
-            Content::DraftAttachments => {
-                let length = self.draft_attachments().len();
-                (&mut self.draft_attachment, length)
-            }
             Content::Links => (&mut self.link, self.links.len()),
             _ => {
                 let limit = self
@@ -3269,6 +3302,15 @@ impl App {
         self.draft.as_ref().map_or(&[], DraftSession::attachments)
     }
 
+    fn select_draft_attachment(&mut self, index: usize) {
+        if self.draft_attachment != index {
+            self.draft_attachment = index;
+            if matches!(self.pending_target(), Some(ReadTarget::OpenAttachment)) {
+                self.cancel_read();
+            }
+        }
+    }
+
     fn frame_shell(&self) -> Frame {
         let mailbox = &self.mailboxes[self.mailbox];
         let (heading, content) = generated::screen(self.mode);
@@ -3798,7 +3840,7 @@ mod tests {
     }
 
     #[test]
-    fn removing_the_clicked_attachment_clamps_the_draft_cursor() -> Result<()> {
+    fn changing_the_draft_selection_cancels_an_open_request_before_removal() -> Result<()> {
         let root = tempfile::tempdir()?;
         let mut app = compose_fixture(root.path())?;
         let files = ["keep.txt", "remove.txt"]
@@ -3811,11 +3853,28 @@ mod tests {
         let draft = app.draft.as_mut().unwrap();
         draft.restore_attachments(files.collect())?;
         app.enter(Mode::DraftAttachments)?;
+        let (started, observed) = mpsc::channel();
+        let (release, proceed) = mpsc::channel();
+        let timeout = Duration::from_secs(3);
+        app.reader = Loader::start("gated-draft-attachment-open", move |request, cancel| {
+            let ReadRequest::DraftAttachment { name, bytes } = request else {
+                anyhow::bail!("expected a draft attachment");
+            };
+            started.send((bytes.clone(), cancel.clone()))?;
+            proceed.recv_timeout(timeout)?;
+            stage_attachment(&name, &bytes, &cancel)
+        });
+        app.act(Action::OpenDraftAttachment)?;
+        let (bytes, cancellation) = observed.recv_timeout(timeout)?;
+        assert!(Arc::ptr_eq(&bytes, &app.draft_attachments()[0].bytes));
         app.update(Input::Pointer(Pointer {
             revision: app.revision,
             pane: PointerPane::Primary,
             action: PointerAction::Click(1),
         }));
+        assert!(cancellation.is_cancelled());
+        assert!(app.pending_read.is_none());
+        release.send(())?;
         let remove = || Input::Key(KeyEvent::new(KeyEventKind::Press, KeyCode::Char('x')));
         app.update(remove());
         assert_eq!(app.draft_attachments()[0].name, "keep.txt");
