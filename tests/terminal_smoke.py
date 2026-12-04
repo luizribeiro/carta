@@ -328,7 +328,7 @@ with source.open("rb") as incoming, target.open("xb") as received:
     return [sys.executable, str(hook), str(notmuch_config)]
 
 
-def watch_notmuch(work, env, *, delay_query=None, delay_show=None):
+def watch_notmuch(work, env, *, delay_query=None, delay_show=None, hold_tag=None):
     real_notmuch = shutil.which("notmuch", path=env["PATH"])
     if real_notmuch is None:
         raise RuntimeError("notmuch is required for the PTY fixture")
@@ -342,6 +342,7 @@ import json
 import os
 import sys
 import time
+from pathlib import Path
 
 arguments = sys.argv[1:]
 with open({str(log)!r}, "a", encoding="utf-8") as calls:
@@ -349,6 +350,11 @@ with open({str(log)!r}, "a", encoding="utf-8") as calls:
 delayed = {{"search": {delay_query!r}, "show": {delay_show!r}}}
 if any(command in arguments and query in arguments for command, query in delayed.items()):
     time.sleep(6)
+if "-unread" in arguments and {hold_tag!r} in arguments:
+    released = Path({str(work / 'release-tag')!r})
+    deadline = time.monotonic() + 8
+    while not released.exists() and time.monotonic() < deadline:
+        time.sleep(0.02)
 os.execv({real_notmuch!r}, [{real_notmuch!r}, *arguments])
 """,
         encoding="utf-8",
@@ -507,10 +513,21 @@ def exercise(terminal, open_key, work, env, writable):
         expect_count(env, "tag:to-archive", 0)
         terminal.send("U")
         expect_count(env, "id:second@example.test AND tag:unread", 1)
+        start = len(terminal.output)
+        terminal.send("p")
+        terminal.expect("Message 1/2", FIRST_BODY, after=start)
+        start = len(terminal.output)
+        terminal.send("n")
+        terminal.expect("Message 2/2", SECOND_BODY, after=start)
+        expect_count(env, "id:second@example.test AND tag:unread", 0)
+        terminal.send("U")
+        expect_count(env, "id:second@example.test AND tag:unread", 1)
     start = len(terminal.output)
     return_to_index(terminal)
     if writable:
-        terminal.expect("[archive]", after=start)
+        start = len(terminal.output)
+        terminal.resize(102, 24)
+        terminal.expect("Carta · Inbox · 2 threads", "[archive]", after=start)
 
     if not writable:
         open_thread(terminal, open_key)
@@ -728,6 +745,42 @@ def exercise_refresh(terminal, open_key, work, env, log):
         raise AssertionError("The timed refresh ran notmuch new")
 
 
+def exercise_background_read_mark(terminal, open_key, work, env, log):
+    terminal.expect("Carta · Inbox · 2 threads")
+    terminal.send("j" + open_key)
+    terminal.expect("Carta · Message", FIRST_BODY, "Marking read…", timeout=3)
+    message = 'id:"first@example.test"'
+    wait_notmuch_call(log, "tag", message, 0)
+    expect_count(env, "id:first@example.test AND tag:unread", 1)
+
+    start = len(terminal.output)
+    terminal.resize(110, 27)
+    terminal.expect(FIRST_BODY, after=start, timeout=3)
+    start = len(terminal.output)
+    terminal.send("e")
+    terminal.expect("Waiting for Notmuch to finish marking read…", after=start, timeout=3)
+    stage = scoped_move_tag("one/Inbox", "to-archive")
+    expect_count(env, f"id:first@example.test AND tag:{stage}", 0)
+    start = len(terminal.output)
+    terminal.send("\x1b")
+    terminal.expect("Queued operation cancelled", after=start)
+    start = len(terminal.output)
+    terminal.send("e")
+    terminal.expect("Waiting for Notmuch to finish marking read…", after=start)
+    start = len(terminal.output)
+    terminal.send("eP")
+    terminal.expect("Reading pane on the right", after=start)
+    (work / "release-tag").touch()
+    expect_count(env, "id:first@example.test AND tag:unread", 0)
+    expect_count(env, f"id:first@example.test AND tag:{stage}", 1)
+    expect_count(env, f"id:second@example.test AND tag:{stage}", 0)
+
+    return_to_index(terminal)
+    start = len(terminal.output)
+    terminal.send("q")
+    terminal.expect(LEAVE_SCREEN, after=start)
+
+
 def exercise_sync(terminal, work, env):
     terminal.expect(ENTER_SCREEN, "Carta · Inbox · 2 threads", DECOY_SUBJECT, THREAD_SUBJECT)
     expect_count(env, "id:synced@example.test", 0)
@@ -892,6 +945,7 @@ def exercise_move_safety(terminal, open_key, work, env):
     start = len(terminal.output)
     terminal.send(open_key)
     terminal.expect("Message 1/1", SECOND_BODY, after=start)
+    expect_count(env, f"{query} AND tag:unread", 0)
     original_files, original_tags = move_snapshot(env, query)
     expected_folders = {work / "mail" / account / "Inbox" for account in ("one", "two")}
     if len(original_files) != 2 or {path.parent.parent for path in original_files} != expected_folders:
@@ -1332,6 +1386,10 @@ def main():
         "--exercise-responsive-load", action="store_true",
         help="also check replacing and cancelling a deliberately slow fixture mailbox query",
     )
+    parser.add_argument(
+        "--exercise-background-read-mark", action="store_true",
+        help="also check the pager and queued tags while Notmuch delays the read-state write",
+    )
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
     with tempfile.TemporaryDirectory(prefix="carta-smoke-") as directory:
@@ -1461,6 +1519,16 @@ def main():
             smoke(
                 binary, work, profile, launch_env,
                 lambda terminal: exercise_responsive_load(terminal, env, log, args.open_key, slow_thread),
+                writable=True,
+            )
+    if args.exercise_background_read_mark:
+        with tempfile.TemporaryDirectory(prefix="carta-smoke-read-mark-") as directory:
+            work = Path(directory)
+            profile, env = create_fixture(work, archive=True)
+            launch_env, log = watch_notmuch(work, env, hold_tag='id:"first@example.test"')
+            smoke(
+                binary, work, profile, launch_env,
+                lambda terminal: exercise_background_read_mark(terminal, args.open_key, work, env, log),
                 writable=True,
             )
     print("Carta PTY smoke test passed")

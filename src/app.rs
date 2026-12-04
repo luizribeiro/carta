@@ -17,12 +17,14 @@ use carta_codegen::{
     WheelTarget,
 };
 use iocraft::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use smol::channel::{self, Receiver, Sender};
 use std::{
     cell::{Ref, RefCell},
     collections::{BTreeSet, VecDeque},
     fs,
     path::PathBuf,
     sync::Arc,
+    thread,
 };
 
 #[derive(Clone, PartialEq, Eq)]
@@ -60,6 +62,11 @@ pub struct LoadedThread {
     selected: usize,
 }
 
+pub struct MarkedRead {
+    id: String,
+    result: Result<()>,
+}
+
 enum External {
     Edit(EditorJob),
     Browser(Vec<String>, Vec<u8>),
@@ -81,6 +88,10 @@ pub struct App {
     backend: Backend,
     loader: Loader<String, Vec<Row>>,
     thread_loader: Loader<ThreadRequest, LoadedThread>,
+    mark_read: Sender<String>,
+    marked_read: Receiver<MarkedRead>,
+    marking_read: BTreeSet<String>,
+    pending_write: Option<Action>,
     pending: Option<PendingMailbox>,
     pending_thread: Option<(u64, Mode)>,
     mailboxes: Vec<Mailbox>,
@@ -134,6 +145,19 @@ impl App {
         let thread_loader = Loader::start("carta-thread-loader", move |request, cancel| {
             read_thread(&reader.with_cancel(cancel), &reader_config, request)
         });
+        let (mark_read, read_marks) = channel::unbounded::<String>();
+        let (read_done, marked_read) = channel::unbounded();
+        let writer = backend.clone();
+        thread::Builder::new()
+            .name("carta-read-marks".into())
+            .spawn(move || {
+                while let Ok(id) = read_marks.recv_blocking() {
+                    let result = writer.mark_read(&id);
+                    if read_done.try_send(MarkedRead { id, result }).is_err() {
+                        break;
+                    }
+                }
+            })?;
         let mut mailboxes = mailboxes(&config);
         let mailbox = if let Some(query) = query {
             mailboxes.push(Mailbox {
@@ -157,6 +181,10 @@ impl App {
             backend,
             loader,
             thread_loader,
+            mark_read,
+            marked_read,
+            marking_read: BTreeSet::new(),
+            pending_write: None,
             pending: None,
             pending_thread: None,
             mailboxes,
@@ -221,7 +249,8 @@ impl App {
                 if self.prompt.is_none()
                     && self.prefix.is_empty()
                     && self.pending.is_none()
-                    && self.pending_thread.is_none() =>
+                    && self.pending_thread.is_none()
+                    && self.marking_read.is_empty() =>
             {
                 generated::tick(self, self.mode)
             }
@@ -289,6 +318,34 @@ impl App {
         self.terminal_update()
     }
 
+    pub fn read_mark_results(&self) -> Receiver<MarkedRead> {
+        self.marked_read.clone()
+    }
+
+    pub fn read_mark_finished(&mut self, mark: MarkedRead) -> Update {
+        self.marking_read.remove(&mark.id);
+        match mark.result {
+            Ok(()) => {
+                if let Some(message) = self
+                    .messages
+                    .iter_mut()
+                    .find(|message| message.id == mark.id)
+                {
+                    message.tags.retain(|tag| tag != "unread");
+                }
+            }
+            Err(error) => self.status = format!("Could not mark message read: {error:#}"),
+        }
+        if self.marking_read.is_empty()
+            && let Some(action) = self.pending_write.take()
+        {
+            self.status.clear();
+            let result = self.act(action);
+            self.resume(result);
+        }
+        self.terminal_update()
+    }
+
     fn handle_key(&mut self, event: KeyEvent) -> Result<()> {
         if self.prompt.is_some() {
             return self.prompt_key(event);
@@ -331,6 +388,9 @@ impl App {
         let Some(binding) = generated::pointer_binding(self.mode, pane) else {
             return Ok(());
         };
+        if matches!(pointer.action, PointerAction::Click(_)) {
+            self.cancel_pending_write();
+        }
         match pointer.action {
             PointerAction::Click(row) => match binding.click {
                 Some(ClickTarget::Thread) => {
@@ -376,6 +436,9 @@ impl App {
                                     .min(max),
                             );
                         } else {
+                            if generated::screen(self.mode).1 == Content::Destinations {
+                                self.cancel_pending_write();
+                            }
                             self.move_cursor(amount);
                         }
                     }
@@ -388,7 +451,8 @@ impl App {
     }
 
     pub(crate) fn after(&mut self, next: Continuation) -> Result<()> {
-        if self.external.is_some() || self.pending_thread.is_some() {
+        if self.external.is_some() || self.pending_thread.is_some() || self.pending_write.is_some()
+        {
             self.continuations.push_back(next);
             Ok(())
         } else {
@@ -401,6 +465,26 @@ impl App {
     }
 
     pub(crate) fn act(&mut self, action: Action) -> Result<()> {
+        if self.pending_write.is_some() {
+            if matches!(action, Action::CancelLoad) {
+                self.cancel_pending_write();
+                self.status = "Queued operation cancelled".into();
+                return Ok(());
+            }
+            if waits_for_read_mark(action) {
+                anyhow::bail!("An operation is already waiting for Notmuch");
+            }
+            let scrolls_body = matches!(
+                action,
+                Action::Move(_) | Action::Page(_) | Action::First | Action::Last
+            ) && matches!(
+                generated::screen(self.mode).1,
+                Content::Message | Content::Draft
+            );
+            if !scrolls_body && !matches!(action, Action::Sidebar | Action::CycleReadingLayout) {
+                self.cancel_pending_write();
+            }
+        }
         if self.pending_thread.is_some()
             && !matches!(
                 action,
@@ -423,6 +507,13 @@ impl App {
         {
             self.loader.cancel();
             self.pending = None;
+        }
+        if !self.marking_read.is_empty() && waits_for_read_mark(action) {
+            if self.pending.take().is_some() {
+                self.loader.cancel();
+            }
+            self.pending_write = Some(action);
+            return Ok(());
         }
         match action {
             Action::Move(amount) => self.move_cursor(amount),
@@ -546,15 +637,7 @@ impl App {
             }
             Action::ToggleTag(toggle, remove) => self.toggle_tag(toggle, remove)?,
             Action::StageMove { tag, remove } => self.stage_move(tag, remove)?,
-            Action::MarkRead => {
-                if !self.read_only && self.mode == Mode::Pager {
-                    let id = self.current_message()?.id.clone();
-                    self.backend.mark_read(&id)?;
-                    self.messages[self.message]
-                        .tags
-                        .retain(|tag| tag != "unread");
-                }
-            }
+            Action::MarkRead => self.mark_current_read()?,
             Action::ToggleUnread => {
                 self.writable()?;
                 if self.target_tagged {
@@ -562,6 +645,7 @@ impl App {
                 } else {
                     let message = self.target_message()?;
                     self.backend.tag(&message.id, "unread", &[])?;
+                    self.refresh_pager_tags()?;
                 }
             }
             Action::Attachments => {
@@ -679,6 +763,29 @@ impl App {
         Ok(())
     }
 
+    fn cancel_pending_write(&mut self) {
+        if self.pending_write.take().is_some() {
+            self.continuations.clear();
+        }
+    }
+
+    fn mark_current_read(&mut self) -> Result<()> {
+        if self.read_only || self.mode != Mode::Pager {
+            return Ok(());
+        }
+        let message = self.current_message()?;
+        if message.tags.iter().any(|tag| tag == "unread")
+            && !self.marking_read.contains(&message.id)
+        {
+            let id = message.id.clone();
+            self.mark_read
+                .try_send(id.clone())
+                .context("read-state worker stopped")?;
+            self.marking_read.insert(id);
+        }
+        Ok(())
+    }
+
     fn query(&self) -> String {
         mailbox_query(&self.mailboxes[self.mailbox], &self.limit)
     }
@@ -724,6 +831,7 @@ impl App {
                 .iter()
                 .position(|view| *view == request.view)
                 .context("requested mailbox is no longer available")?;
+            self.cancel_pending_write();
             self.mailbox = index;
             self.rows = rows;
             self.selected = 0;
@@ -739,6 +847,13 @@ impl App {
         }
 
         let selected = self.rows.get(self.selected).map(|row| row.id.clone());
+        if request.limit != self.limit
+            || selected
+                .as_ref()
+                .is_some_and(|id| !rows.iter().any(|row| &row.id == id))
+        {
+            self.cancel_pending_write();
+        }
         self.rows = rows;
         self.limit = request.limit;
         self.selected = selected
@@ -823,7 +938,11 @@ impl App {
                 !self.read_only && self.mailboxes[self.mailbox].folder == Some(folder)
             }
             Condition::HasDraft => self.draft.is_some(),
-            Condition::LoadingMailbox => self.pending.is_some() || self.pending_thread.is_some(),
+            Condition::LoadingMailbox => {
+                self.pending.is_some()
+                    || self.pending_thread.is_some()
+                    || self.pending_write.is_some()
+            }
         }
     }
 
@@ -892,6 +1011,14 @@ impl App {
     }
 
     fn open_thread(&mut self, prefer_tag: &'static str, target: Mode) -> Result<()> {
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|request| request.limit != self.limit)
+        {
+            self.loader.cancel();
+            self.pending = None;
+        }
         let ticket = self.thread_loader.request(ThreadRequest {
             view: self.mailboxes[self.mailbox].clone(),
             query: self.query(),
@@ -1326,7 +1453,11 @@ impl App {
     }
 
     fn resume(&mut self, mut result: Result<()>) {
-        while result.is_ok() && self.external.is_none() && self.pending_thread.is_none() {
+        while result.is_ok()
+            && self.external.is_none()
+            && self.pending_thread.is_none()
+            && self.pending_write.is_none()
+        {
             let Some(next) = self.continuations.pop_front() else {
                 break;
             };
@@ -1683,6 +1814,10 @@ impl App {
             format!("Loading {}… · Esc cancels", request.view.title)
         } else if !self.status.is_empty() {
             self.status.clone()
+        } else if self.pending_write.is_some() {
+            "Waiting for Notmuch to finish marking read… · Esc cancels".into()
+        } else if !self.marking_read.is_empty() {
+            "Marking read…".into()
         } else if self.read_only {
             "Read only".into()
         } else {
@@ -1692,6 +1827,35 @@ impl App {
         frame.status = status;
         frame
     }
+}
+
+fn waits_for_read_mark(action: Action) -> bool {
+    matches!(
+        action,
+        Action::ToggleTag(..)
+            | Action::StageMove { .. }
+            | Action::ToggleUnread
+            | Action::Reindex
+            | Action::SyncIndex { .. }
+            | Action::MoveStaged(_)
+            | Action::ApplyMoves
+            | Action::ChooseDestination
+            | Action::FileMessages
+            | Action::Sync
+            | Action::Postpone(_)
+            | Action::Send { .. }
+            | Action::Attachments
+            | Action::OpenAttachment
+            | Action::ShowLinks
+            | Action::RawPager
+            | Action::OpenBrowser
+            | Action::PrepareDraft {
+                source: DraftSource::Stored(_)
+                    | DraftSource::Reply { .. }
+                    | DraftSource::Forward { .. },
+                ..
+            }
+    )
 }
 
 fn scoped_messages(backend: &Backend, query: &str, thread: &str) -> Result<Vec<Message>> {

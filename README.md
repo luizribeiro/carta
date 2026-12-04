@@ -10,7 +10,11 @@ helpers.
 nix develop
 cargo build --locked
 cargo test --locked --workspace --features carta-codegen/emit
-python3 tests/terminal_smoke.py target/debug/carta --exercise-writes --exercise-compose --exercise-archive --exercise-move-safety --exercise-navigation --exercise-drafts --exercise-outbound-attachment --exercise-sync --exercise-refresh --exercise-reader-ui --exercise-responsive-load
+python3 tests/terminal_smoke.py target/debug/carta \
+  --exercise-writes --exercise-compose --exercise-archive --exercise-move-safety \
+  --exercise-navigation --exercise-drafts --exercise-outbound-attachment \
+  --exercise-sync --exercise-refresh --exercise-reader-ui \
+  --exercise-responsive-load --exercise-background-read-mark
 ```
 
 The terminal test uses disposable Maildirs. The Rust backend tests use the
@@ -47,8 +51,9 @@ updates Notmuch.
 
 Copy [the example profile](examples/config.toml) to a local file and fill in the
 absolute Notmuch config and Maildir root, the folders relative to that root,
-and the transport for each account. Command arrays are executable names and
-individual arguments. Keep credentials in the tools' own configuration.
+and the transport for each account. Command arrays take an executable and its
+individual arguments. Use `~/` in the executable path for a helper installed in
+your home directory. Keep credentials in the tools' own configuration.
 Set the sync command to the wrapper you already use, such as `mailsync`. The
 sample uses `mbsync -a` for an existing mbsync configuration. Carta reindexes
 after either command. Include any local classification hooks in your wrapper
