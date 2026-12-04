@@ -1,7 +1,11 @@
 use std::collections::HashSet;
 use std::ffi::OsString;
+use std::io::{Read, Seek};
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
@@ -11,8 +15,10 @@ use url::Url;
 const JSON_FORMAT: [&str; 2] = ["--format=json", "--format-version=3"];
 const REPLY_HTML_PLACEHOLDER: &str = "Non-text part: text/html";
 
+#[derive(Clone)]
 pub struct Backend {
     config: Option<PathBuf>,
+    cancel: Option<Arc<AtomicBool>>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -110,7 +116,17 @@ struct BodyText {
 
 impl Backend {
     pub fn new(config: Option<PathBuf>) -> Self {
-        Self { config }
+        Self {
+            config,
+            cancel: None,
+        }
+    }
+
+    pub fn with_cancel(&self, cancel: Arc<AtomicBool>) -> Self {
+        Self {
+            config: self.config.clone(),
+            cancel: Some(cancel),
+        }
     }
 
     pub fn search(&self, query: &str) -> Result<Vec<Row>> {
@@ -316,11 +332,12 @@ impl Backend {
             option.push(config);
             command.arg(option);
         }
-        let result = command
-            .arg(action)
-            .args(args)
-            .output()
-            .with_context(|| format!("run notmuch {action}"))?;
+        command.arg(action).args(args);
+        let result = match self.cancel.as_deref() {
+            Some(cancel) => cancellable_output(&mut command, cancel),
+            None => command.output().map_err(Into::into),
+        }
+        .with_context(|| format!("run notmuch {action}"))?;
         if !result.status.success() {
             let error = String::from_utf8_lossy(&result.stderr);
             let error = error.trim();
@@ -331,6 +348,43 @@ impl Backend {
         }
         Ok(result.stdout)
     }
+}
+
+fn cancellable_output(command: &mut Command, cancel: &AtomicBool) -> Result<Output> {
+    ensure!(!cancel.load(Ordering::Relaxed), "cancelled");
+    let mut stdout = tempfile::tempfile().context("allocate command stdout")?;
+    let mut stderr = tempfile::tempfile().context("allocate command stderr")?;
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(stdout.try_clone()?)
+        .stderr(stderr.try_clone()?)
+        .spawn()?;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if !cancel.load(Ordering::Relaxed) => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            result => {
+                // Reap the child even if it exits between the status check and the kill.
+                let _ = child.kill();
+                child.wait().context("reap cancelled command")?;
+                result?;
+                bail!("cancelled");
+            }
+        }
+    };
+    ensure!(!cancel.load(Ordering::Relaxed), "cancelled");
+    let mut output = Output {
+        status,
+        stdout: Vec::new(),
+        stderr: Vec::new(),
+    };
+    stdout.rewind()?;
+    stdout.read_to_end(&mut output.stdout)?;
+    stderr.rewind()?;
+    stderr.read_to_end(&mut output.stderr)?;
+    Ok(output)
 }
 
 fn message_query(id: &str) -> Result<String> {
@@ -717,6 +771,36 @@ mod tests {
     use std::io;
 
     use super::*;
+
+    #[test]
+    #[cfg(unix)]
+    fn cancels_a_running_command_with_output() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let started = directory.path().join("started");
+        let cancel = AtomicBool::new(false);
+        let result = std::thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                let mut command = Command::new("sh");
+                command
+                    .args([
+                        "-c",
+                        "echo output; echo diagnostics >&2; echo ready > \"$1\"; exec sleep 30",
+                        "test",
+                    ])
+                    .arg(&started);
+                cancellable_output(&mut command, &cancel)
+            });
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            while !started.exists() && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            cancel.store(true, Ordering::Relaxed);
+            worker.join().expect("command worker")
+        });
+        assert!(started.exists());
+        assert_eq!(result.unwrap_err().to_string(), "cancelled");
+        Ok(())
+    }
 
     #[test]
     fn trims_surplus_url_brackets_without_changing_balanced_punctuation() {
