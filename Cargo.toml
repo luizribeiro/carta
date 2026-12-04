@@ -12,6 +12,7 @@ resolver = "3"
 [dependencies]
 anyhow = "1"
 carta-codegen = { path = "codegen" }
+charset = "0.1.5"
 chrono = { version = "0.4", default-features = false, features = ["now"] }
 crossterm = "0.29"
 lettre = { version = "0.11.23", default-features = false, features = ["builder"] }
@@ -27,6 +28,7 @@ toml = "0.8"
 unicode-segmentation = "1"
 unicode-width = "0.1"
 url = "2.5"
+mailparse = "=0.19.0"
 
 [build-dependencies]
 carta-codegen = { path = "codegen", features = ["emit"] }

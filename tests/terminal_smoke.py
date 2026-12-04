@@ -2,6 +2,7 @@
 """Smoke-test a built Carta binary with isolated Notmuch mail and a PTY."""
 
 import argparse
+import base64
 import errno
 import fcntl
 import hashlib
@@ -48,6 +49,16 @@ PRIVATE_ADDRESS = "private@example.test"
 DRAFT_SUBJECT = "Persisted fixture draft"
 DRAFT_BODY = "Original editable text from the Drafts Maildir"
 DRAFT_HEADER = "X-Carta-Draft-Fixture: persisted"
+NEOMUTT_SUBJECT = "Re: Carta fixture conversation"
+NEOMUTT_BODY = "Café fixture with a split word and a decoded body."
+NEOMUTT_BOUNDARY = "neomutt-fixture-boundary"
+NEOMUTT_POSTPONE = "First editor edit, before postponing."
+NEOMUTT_SEND = "Second editor edit, before sending."
+NEOMUTT_TEXT_NAME = "latin-notes.txt"
+NEOMUTT_TEXT_BYTES = b"caf\xe9 = fixture\r\n"
+NEOMUTT_BIN_NAME = "fixture-packet.bin"
+NEOMUTT_PARENT = "<second@example.test>"
+NEOMUTT_REFERENCES = "<first@example.test> <second@example.test>"
 EDITOR_MARKER = "Fixture editor finished"
 ENTER_SCREEN = b"\x1b[?1049h"
 LEAVE_SCREEN = b"\x1b[?1049l"
@@ -202,6 +213,86 @@ def create_fixture(
         timeout=10,
     )
     return profile, env
+
+
+def create_neomutt_fixture(work):
+    profile, env = create_fixture(work, compose=True, outbound=True)
+    source = work / "mail" / "one" / "Drafts" / "cur" / "neomutt-draft:2,DS"
+    binary = base64.encodebytes(ATTACHMENT_BYTES).decode("ascii").splitlines()
+    raw = [
+        "From: one@example.test",
+        "To: fixture-recipient@example.test",
+        f"Bcc: {PRIVATE_ADDRESS}",
+        "Message-ID: <neomutt-draft@example.test>",
+        f"In-Reply-To: {NEOMUTT_PARENT}",
+        f"References: {NEOMUTT_REFERENCES}",
+        f"Subject: {NEOMUTT_SUBJECT}",
+        "Date: Mon, 6 Jan 2025 12:00:00 +0000",
+        "Mutt-Fcc: =Sent",
+        "X-Mutt-Fcc: =Sent",
+        "MIME-Version: 1.0",
+        f'Content-Type: multipart/mixed; boundary="{NEOMUTT_BOUNDARY}"',
+        "",
+        f"--{NEOMUTT_BOUNDARY}",
+        "Content-Type: text/plain; charset=utf-8; format=flowed; delsp=yes",
+        "Content-Transfer-Encoding: quoted-printable",
+        "",
+        "Caf=C3=A9 fixture with a split wor=20",
+        "d and a decoded body.",
+        f"--{NEOMUTT_BOUNDARY}",
+        f'Content-Type: text/plain; charset=iso-8859-1; name="{NEOMUTT_TEXT_NAME}"',
+        f'Content-Disposition: attachment; filename="{NEOMUTT_TEXT_NAME}"',
+        "Content-Transfer-Encoding: quoted-printable",
+        "",
+        "caf=E9 =3D fixture=0D=0A",
+        f"--{NEOMUTT_BOUNDARY}",
+        f'Content-Type: application/octet-stream; name="{NEOMUTT_BIN_NAME}"',
+        f'Content-Disposition: attachment; filename="{NEOMUTT_BIN_NAME}"',
+        "Content-Transfer-Encoding: base64",
+        "",
+        *binary,
+        f"--{NEOMUTT_BOUNDARY}--",
+        "",
+    ]
+    source.write_bytes("\r\n".join(raw).encode("ascii"))
+    (work / "editor.py").write_text(
+        f"""import os
+from pathlib import Path
+import sys
+import termios
+from email import policy
+from email.parser import Parser
+
+assert all(os.isatty(fd) for fd in (0, 1, 2))
+flags = termios.tcgetattr(0)[3]
+assert flags & termios.ICANON and flags & termios.ECHO
+draft = Path(sys.argv[1])
+original = draft.read_text(encoding="utf-8")
+parsed = Parser(policy=policy.default).parsestr(original)
+assert not parsed.is_multipart() and {NEOMUTT_BOUNDARY!r} not in original
+assert "Content-Transfer-Encoding:" not in original
+assert {NEOMUTT_BODY!r} in parsed.get_payload()
+assert str(parsed["In-Reply-To"]) == {NEOMUTT_PARENT!r}
+assert str(parsed["References"]) == {NEOMUTT_REFERENCES!r}
+assert str(parsed["Bcc"]) == {PRIVATE_ADDRESS!r}
+calls = Path("editor-calls")
+if calls.exists():
+    assert {NEOMUTT_POSTPONE!r} in parsed.get_payload()
+    edit = {NEOMUTT_SEND!r}
+else:
+    edit = {NEOMUTT_POSTPONE!r}
+draft.write_text(original.rstrip() + "\\n\\n" + edit + "\\n", encoding="utf-8")
+with calls.open("a", encoding="utf-8") as log:
+    log.write("edited\\n")
+print({EDITOR_MARKER!r}, flush=True)
+""",
+        encoding="utf-8",
+    )
+    subprocess.run(
+        ["notmuch", "new", "--no-hooks"],
+        cwd=work, env=env, check=True, capture_output=True, timeout=10,
+    )
+    return profile, env, source
 
 
 def create_stream_fixture(work):
@@ -1249,10 +1340,10 @@ def exercise_navigation(terminal, open_key, work, env):
     terminal.expect(LEAVE_SCREEN, after=start)
 
 
-def expect_editor_return(terminal, start):
+def expect_editor_return(terminal, start, *, subject=COMPOSE_SUBJECT, body=COMPOSE_BODY):
     terminal.expect(
         LEAVE_SCREEN, EDITOR_MARKER, ENTER_SCREEN,
-        "Carta · Compose · one", COMPOSE_SUBJECT, COMPOSE_BODY,
+        "Carta · Compose · one", subject, body,
         after=start,
     )
     leave = terminal.output.index(LEAVE_SCREEN, start)
@@ -1383,7 +1474,7 @@ def exercise_outbound_attachment(terminal, open_key, work):
     try:
         start = len(terminal.output)
         terminal.send(open_key)
-        terminal.expect("saved draft declares 2 attachments but Notmuch decoded 1", after=start)
+        terminal.expect("saved draft declares 2 attachments but contains 1", after=start)
         if (
             editor_calls.read_text().splitlines() != ["edited"]
             or LEAVE_SCREEN in terminal.output[start:]
@@ -1401,6 +1492,101 @@ def exercise_outbound_attachment(terminal, open_key, work):
         raise AssertionError("Expected exactly one editor launch for Compose and one for Drafts")
 
     confirm_send(terminal, work, "Carta · Drafts · 0 threads")
+    start = len(terminal.output)
+    terminal.send("q")
+    terminal.expect(LEAVE_SCREEN, after=start)
+
+
+def verify_neomutt_mime(raw, edit, *, sent=False, filed=False):
+    message = BytesParser(policy=policy.default).parsebytes(raw)
+    plain = message.get_body(preferencelist=("plain",))
+    if (
+        message.get_content_type() != "multipart/mixed"
+        or str(message["Subject"]) != NEOMUTT_SUBJECT
+        or str(message["In-Reply-To"]) != NEOMUTT_PARENT
+        or str(message["References"]) != NEOMUTT_REFERENCES
+        or plain is None
+        or NEOMUTT_BODY not in plain.get_content()
+        or edit not in plain.get_content()
+    ):
+        raise AssertionError("NeoMutt draft lost decoded body, edits, or reply headers")
+    expected = {
+        NEOMUTT_TEXT_NAME: ("text/plain", "iso-8859-1", NEOMUTT_TEXT_BYTES),
+        NEOMUTT_BIN_NAME: ("application/octet-stream", None, ATTACHMENT_BYTES),
+    }
+    parts = list(message.iter_attachments())
+    observed = {
+        part.get_filename(): (
+            part.get_content_type(), part.get_content_charset(), part.get_payload(decode=True),
+        )
+        for part in parts
+    }
+    if len(parts) != len(expected) or observed != expected:
+        raise AssertionError(f"NeoMutt attachment names, content types, or bytes changed: {observed!r}")
+    if filed:
+        if message["Bcc"] is not None or PRIVATE_ADDRESS.encode() in raw:
+            raise AssertionError("Filed NeoMutt message exposed its private Bcc")
+    elif str(message["Bcc"]) != PRIVATE_ADDRESS:
+        raise AssertionError("NeoMutt draft lost its private recipient")
+    if sent and any(name.lower().startswith(("mutt-", "x-mutt-")) for name in message.keys()):
+        raise AssertionError("Submission leaked private NeoMutt headers")
+
+
+def exercise_neomutt_drafts(terminal, open_key, work, source):
+    terminal.expect(ENTER_SCREEN, "Inbox")
+    listed = "Carta · Drafts · 1 threads"
+    start = len(terminal.output)
+    terminal.send("gd")
+    terminal.expect(listed, after=start)
+    start = len(terminal.output)
+    terminal.send(open_key)
+    expect_editor_return(terminal, start, subject=NEOMUTT_SUBJECT, body=NEOMUTT_POSTPONE)
+    terminal.expect(NEOMUTT_TEXT_NAME, NEOMUTT_BIN_NAME, after=start)
+
+    start = len(terminal.output)
+    terminal.send("p")
+    terminal.expect("Draft saved", listed, after=start)
+    draft_folder = source.parent.parent
+    all_drafts = [*draft_folder.glob("new/*"), *draft_folder.glob("cur/*")]
+    if all_drafts != [source]:
+        raise AssertionError(f"Postponing did not replace exactly the pinned source: {all_drafts!r}")
+    saved = source.read_bytes()
+    verify_neomutt_mime(saved, NEOMUTT_POSTPONE)
+
+    start = len(terminal.output)
+    terminal.send(open_key)
+    expect_editor_return(terminal, start, subject=NEOMUTT_SUBJECT, body=NEOMUTT_SEND)
+    terminal.expect(NEOMUTT_TEXT_NAME, NEOMUTT_BIN_NAME, after=start)
+    if (work / "editor-calls").read_text().splitlines() != ["edited", "edited"]:
+        raise AssertionError("Expected exactly one editor call per draft opening")
+
+    held = work / "saved-neomutt-source"
+    source.rename(held)
+    source.write_bytes(saved)
+    try:
+        start = len(terminal.output)
+        terminal.send("y")
+        terminal.expect("Type yes to send", after=start)
+        start = len(terminal.output)
+        terminal.send("yes\r")
+        terminal.expect("selected Maildir file was replaced", after=start)
+        if (work / "send-calls").exists() or source.read_bytes() != saved:
+            raise AssertionError("Carta submitted or removed the replacement draft file")
+    finally:
+        held.replace(source)
+
+    confirm_send(terminal, work, "Carta · Drafts · 0 threads")
+    if source.exists() or list(draft_folder.glob("cur/*")) or list(draft_folder.glob("new/*")):
+        raise AssertionError("Successful NeoMutt send failed to remove the pinned draft")
+    if (work / "send-calls").read_text().splitlines() != ["one"]:
+        raise AssertionError("Expected exactly one fake submission from the selected account")
+    verify_neomutt_mime((work / "submitted.eml").read_bytes(), NEOMUTT_SEND, sent=True)
+    sent_folder = work / "mail" / "one" / "Sent"
+    copies = [*sent_folder.glob("new/*"), *sent_folder.glob("cur/*")]
+    if len(copies) != 1:
+        raise AssertionError("Expected exactly one NeoMutt Sent copy")
+    verify_neomutt_mime(copies[0].read_bytes(), NEOMUTT_SEND, sent=True, filed=True)
+
     start = len(terminal.output)
     terminal.send("q")
     terminal.expect(LEAVE_SCREEN, after=start)
@@ -1534,6 +1720,10 @@ def main():
     parser.add_argument(
         "--exercise-streaming-mailbox", action="store_true",
         help="also check that early Notmuch search rows render before the full JSON array arrives",
+    )
+    parser.add_argument(
+        "--exercise-neomutt-drafts", action="store_true",
+        help="also check opening, postponing, and submitting a NeoMutt multipart draft",
     )
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
@@ -1689,6 +1879,15 @@ def main():
                 binary, work, profile, launch_env,
                 lambda terminal: exercise_streaming_mailbox(terminal, args.open_key, work),
                 writable=False,
+            )
+    if args.exercise_neomutt_drafts:
+        with tempfile.TemporaryDirectory(prefix="carta-smoke-neomutt-") as directory:
+            work = Path(directory)
+            profile, env, source = create_neomutt_fixture(work)
+            smoke(
+                binary, work, profile, env,
+                lambda terminal: exercise_neomutt_drafts(terminal, args.open_key, work, source),
+                writable=True,
             )
     print("Carta PTY smoke test passed")
 

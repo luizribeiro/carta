@@ -1,7 +1,7 @@
 use crate::generated::Lookup;
 use crate::{
     backend::{Attachment, Backend, Message, Row},
-    compose::{DraftSession, EditorJob, OutgoingAttachment},
+    compose::{DraftSession, EditorJob},
     config::{Config, folder_query},
     folders, generated,
     loader::{LoadResult, Loader},
@@ -1054,13 +1054,8 @@ impl App {
         self.switch(index)
     }
 
-    fn stored_draft(
-        &self,
-        mut message: Message,
-        account: usize,
-        role: Folder,
-    ) -> Result<DraftSession> {
-        let (duplicate, path) = self
+    fn stored_draft(&self, message: Message, account: usize, role: Folder) -> Result<DraftSession> {
+        let (_, path) = self
             .message_file(&message)?
             .context("select a physical Drafts mailbox")?;
         let root = self
@@ -1077,35 +1072,10 @@ impl App {
             "selected message has no file in that Drafts folder"
         );
         let source = operations::MaildirSource::open(&path)?;
-        let raw = source.read_text()?;
-        if message.files.len() > 1 {
-            message = self.backend.message(&message.id, Some(duplicate))?;
-        }
-        let Some((text, expected)) = crate::draft::editable_attachment_draft(&raw, &message.body)?
-        else {
-            return Ok(DraftSession::new(account, raw).with_source(source));
-        };
-        let attachments = self.backend.attachments(&message.id, Some(duplicate))?;
-        ensure!(
-            attachments.len() == expected,
-            "saved draft declares {expected} attachments but Notmuch decoded {}",
-            attachments.len()
-        );
-        let attachments = attachments
-            .into_iter()
-            .map(|part| {
-                Ok(OutgoingAttachment {
-                    bytes: self
-                        .backend
-                        .attachment(&message.id, Some(duplicate), part.part)?,
-                    name: part.name,
-                    content_type: part.kind,
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let imported = crate::draft::import_stored(source.read_bytes()?)?;
         source.ensure_current()?;
-        let mut draft = DraftSession::new(account, text).with_source(source);
-        draft.restore_attachments(attachments)?;
+        let mut draft = DraftSession::new(account, imported.text).with_source(source);
+        draft.restore_attachments(imported.attachments)?;
         Ok(draft)
     }
 

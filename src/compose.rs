@@ -437,15 +437,15 @@ mod tests {
         let drafts = root.path().join("Drafts");
         let source = session.postpone(&drafts)?;
         let pinned = operations::MaildirSource::open(&source)?;
-        let saved = pinned.read_text()?;
-        let (editor, count) =
-            draft::editable_attachment_draft(&saved, "See the report.\n")?.unwrap();
-        assert_eq!(editor, text);
-        assert_eq!(count, session.attachments.len());
-        let mut reopened =
-            DraftSession::new(0, editor.replace("To: \n", "To: reader@example.org\n"))
-                .with_source(pinned);
-        reopened.restore_attachments(session.attachments)?;
+        let imported = draft::import_stored(pinned.read_bytes()?)?;
+        assert_eq!(imported.text, text);
+        assert_eq!(imported.attachments.len(), session.attachments.len());
+        let mut reopened = DraftSession::new(
+            0,
+            imported.text.replace("To: \n", "To: reader@example.org\n"),
+        )
+        .with_source(pinned);
+        reopened.restore_attachments(imported.attachments)?;
         reopened.attach_path(&path)?;
         reopened.remove_attachment(1)?;
         let log = root.path().join("transport-log");

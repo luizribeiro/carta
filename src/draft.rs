@@ -6,6 +6,7 @@ use lettre::message::header::{
     Headers, MimeVersion, ReplyTo, To,
 };
 use lettre::message::{Attachment, Body, Mailbox, Mailboxes, MultiPart, SinglePart};
+use mailparse::{DispositionType, MailHeaderMap, ParsedMail};
 use std::collections::HashSet;
 use std::fmt::Write;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -19,6 +20,11 @@ pub struct OutgoingAttachment {
     pub name: String,
     pub content_type: String,
     pub bytes: Vec<u8>,
+}
+
+pub struct ImportedDraft {
+    pub text: String,
+    pub attachments: Vec<OutgoingAttachment>,
 }
 
 impl OutgoingAttachment {
@@ -82,9 +88,20 @@ pub fn prepare_with_attachments(
     let mut recipients = false;
     let mut explicit_mime = false;
     let mut transfer_encoding = None;
+    let mut mutt_reply = None;
 
     for (name, value) in fields {
         let kind = name.to_ascii_lowercase();
+        if let Some(private) = mutt_draft_header(&kind) {
+            ensure!(
+                !matches!(private, "pgp" | "smime") || value.is_empty(),
+                "this draft requests NeoMutt signing or encryption"
+            );
+            if private == "references" && valid_message_id(&value) {
+                mutt_reply = Some(value);
+            }
+            continue;
+        }
         match kind.as_str() {
             "from" => {
                 if value.is_empty() {
@@ -154,6 +171,13 @@ pub fn prepare_with_attachments(
         }
     }
     ensure!(recipients, "add at least one recipient to To, Cc, or Bcc");
+    if let Some(parent) = mutt_reply
+        && headers.get_raw("In-Reply-To").is_none()
+        && headers.get_raw("References").is_none()
+    {
+        set_text_header(&mut headers, "In-Reply-To", parent.clone())?;
+        set_text_header(&mut headers, "References", parent)?;
+    }
 
     if headers.get_raw("From").is_none() {
         headers.set(FromHeader::from(
@@ -243,41 +267,39 @@ pub fn attachment_draft(text: &str, attachments: &[OutgoingAttachment]) -> Resul
     attachment_message(headers, body, attachments)
 }
 
-pub fn editable_attachment_draft(raw: &str, decoded_body: &str) -> Result<Option<(String, usize)>> {
-    let raw = raw.replace("\r\n", "\n");
-    let parts = raw.split_once("\n\n");
-    let candidate_headers = parts.map_or(raw.as_str(), |(headers, _)| headers);
-    if !candidate_headers
-        .lines()
-        .filter_map(|line| line.split_once(':'))
-        .any(|(name, _)| name.eq_ignore_ascii_case(ATTACHMENT_DRAFT_HEADER))
-    {
-        return Ok(None);
+pub fn import_stored(raw: Vec<u8>) -> Result<ImportedDraft> {
+    let message = mailparse::parse_mail(&raw).context("parse stored draft MIME")?;
+    ensure!(
+        !message.headers.iter().any(|header| {
+            matches!(
+                mutt_draft_header(&header.get_key_ref().to_ascii_lowercase()),
+                Some("pgp" | "smime")
+            ) && !header.get_value().trim().is_empty()
+        }),
+        "this draft requests NeoMutt signing or encryption"
+    );
+    let expected = attachment_draft_count(&message)?;
+    let editable = editable_mime(&message);
+    if let Some(expected) = expected {
+        let (_, attachments) = editable
+            .as_ref()
+            .context("invalid Carta attachment draft MIME")?;
+        ensure!(
+            attachments.len() == expected,
+            "saved draft declares {expected} attachments but contains {}",
+            attachments.len()
+        );
     }
-    let (raw_headers, _) = parts.context("Carta attachment draft is missing its MIME body")?;
-    let fields = parse_headers(raw_headers)?;
-    ensure!(
-        fields.iter().any(
-            |(name, value)| name.eq_ignore_ascii_case(ATTACHMENT_DRAFT_HEADER) && value == "1"
-        ),
-        "unsupported Carta attachment draft version"
-    );
-    let count = fields
-        .iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case(ATTACHMENT_COUNT_HEADER))
-        .and_then(|(_, value)| value.parse::<usize>().ok())
-        .filter(|&count| count > 0)
-        .context("Carta attachment draft is missing a valid attachment count")?;
-    ensure!(
-        fields
-            .iter()
-            .any(|(name, value)| name.eq_ignore_ascii_case("Content-Type")
-                && value
-                    .split(';')
-                    .next()
-                    .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("multipart/mixed"))),
-        "Carta attachment draft is missing its multipart content type"
-    );
+    let Some((body, attachments)) = editable else {
+        return Ok(ImportedDraft {
+            text: String::from_utf8(raw)
+                .context("stored draft cannot be opened as UTF-8 MIME source")?,
+            attachments: Vec::new(),
+        });
+    };
+    let header_text =
+        std::str::from_utf8(message.get_headers().get_raw_bytes())?.replace("\r\n", "\n");
+    let fields = parse_headers(header_text.trim_end_matches('\n'))?;
     let mut text = String::new();
     for (name, value) in fields {
         if !is_mime_header(name) && !is_attachment_draft_header(name) {
@@ -285,8 +307,177 @@ pub fn editable_attachment_draft(raw: &str, decoded_body: &str) -> Result<Option
         }
     }
     text.push('\n');
-    text.push_str(decoded_body);
-    Ok(Some((text, count)))
+    let body_bytes = body
+        .get_body_raw()
+        .context("decode stored draft body transfer encoding")?;
+    let charset = charset::Charset::for_label_no_replacement(body.ctype.charset.as_bytes())
+        .with_context(|| format!("unsupported draft body charset {}", body.ctype.charset))?;
+    let (content, _, damaged) = charset.decode(&body_bytes);
+    ensure!(
+        !damaged && !content.contains('\0'),
+        "invalid byte sequence in stored draft body"
+    );
+    if body
+        .ctype
+        .params
+        .get("format")
+        .is_some_and(|format| format.eq_ignore_ascii_case("flowed"))
+    {
+        let delsp = body
+            .ctype
+            .params
+            .get("delsp")
+            .is_some_and(|value| value.eq_ignore_ascii_case("yes"));
+        text.push_str(&crate::flowed::unflow(&content, delsp));
+    } else {
+        text.push_str(&content.replace("\r\n", "\n"));
+    }
+    Ok(ImportedDraft { text, attachments })
+}
+
+fn attachment_draft_count(message: &ParsedMail<'_>) -> Result<Option<usize>> {
+    let versions = message.headers.get_all_values(ATTACHMENT_DRAFT_HEADER);
+    if versions.is_empty() {
+        return Ok(None);
+    }
+    ensure!(
+        versions == ["1"],
+        "unsupported Carta attachment draft version"
+    );
+    let counts = message.headers.get_all_values(ATTACHMENT_COUNT_HEADER);
+    let [count] = counts.as_slice() else {
+        bail!("Carta attachment draft is missing a valid attachment count");
+    };
+    count
+        .parse::<usize>()
+        .ok()
+        .filter(|&count| count > 0)
+        .map(Some)
+        .context("Carta attachment draft is missing a valid attachment count")
+}
+
+fn editable_mime<'a, 'bytes>(
+    message: &'a ParsedMail<'bytes>,
+) -> Option<(&'a ParsedMail<'bytes>, Vec<OutgoingAttachment>)> {
+    if !ordinary_mime_part(message) {
+        return None;
+    }
+    let (body, parts) = match message.ctype.mimetype.as_str() {
+        "text/plain"
+            if message
+                .headers
+                .iter()
+                .any(|header| is_mime_header(&header.get_key_ref())) =>
+        {
+            (message, &[][..])
+        }
+        "multipart/mixed" if message.subparts.len() >= 2 && complete_multipart(message) => {
+            message.subparts.split_first()?
+        }
+        _ => return None,
+    };
+    if body.ctype.mimetype != "text/plain"
+        || !body.subparts.is_empty()
+        || body.get_content_disposition().disposition != DispositionType::Inline
+        || body.ctype.params.contains_key("name")
+        || !ordinary_mime_part(body)
+    {
+        return None;
+    }
+    let attachments = parts.iter().map(decode_attachment).collect::<Option<_>>()?;
+    Some((body, attachments))
+}
+
+fn complete_multipart(message: &ParsedMail<'_>) -> bool {
+    let Some(boundary) = message.ctype.params.get("boundary") else {
+        return false;
+    };
+    let boundary = format!("--{boundary}");
+    let close = format!("{boundary}--");
+    let lines = message
+        .raw_bytes
+        .split(|&byte| byte == b'\n')
+        .map(|line| line.trim_ascii_end());
+    let delimiters = lines.filter(|&line| line == boundary.as_bytes() || line == close.as_bytes());
+    let mut outgoing = 0;
+    for delimiter in delimiters {
+        if delimiter == close.as_bytes() {
+            return outgoing == message.subparts.len();
+        }
+        outgoing += 1;
+    }
+    false
+}
+
+fn ordinary_mime_part(part: &ParsedMail<'_>) -> bool {
+    !part.headers.iter().any(|header| {
+        let name = header.get_key_ref().to_ascii_lowercase();
+        name.starts_with("content-")
+            && !matches!(
+                name.as_str(),
+                "content-type" | "content-disposition" | "content-transfer-encoding"
+            )
+    }) && [
+        "Content-Type",
+        "Content-Disposition",
+        "Content-Transfer-Encoding",
+    ]
+    .into_iter()
+    .all(|name| part.headers.get_all_values(name).len() <= 1)
+        && part
+            .headers
+            .get_first_value("Content-Transfer-Encoding")
+            .is_none_or(|value| {
+                matches!(
+                    value.to_ascii_lowercase().as_str(),
+                    "7bit" | "8bit" | "binary" | "base64" | "quoted-printable"
+                )
+            })
+}
+
+fn decode_attachment(part: &ParsedMail<'_>) -> Option<OutgoingAttachment> {
+    if !part.subparts.is_empty()
+        || part.ctype.mimetype.starts_with("multipart/")
+        || part.ctype.mimetype.starts_with("message/")
+        || !ordinary_mime_part(part)
+    {
+        return None;
+    }
+    let disposition = part.get_content_disposition();
+    if disposition.disposition != DispositionType::Attachment {
+        return None;
+    }
+    let name = disposition
+        .params
+        .get("filename")
+        .or_else(|| part.ctype.params.get("name"))?;
+    let mut content_type = part.ctype.mimetype.clone();
+    for (key, value) in part
+        .ctype
+        .params
+        .iter()
+        .filter(|(key, _)| key.as_str() != "name")
+    {
+        if value.contains(['"', '\\']) {
+            return None;
+        }
+        write!(content_type, "; {key}=\"{value}\"").ok()?;
+    }
+    let attachment = OutgoingAttachment {
+        name: name.clone(),
+        content_type,
+        bytes: part.get_body_raw().ok()?,
+    };
+    attachment.validate().ok()?;
+    Some(attachment)
+}
+
+fn mutt_draft_header(name: &str) -> Option<&str> {
+    if name == "pgp" {
+        return Some(name);
+    }
+    name.strip_prefix("mutt-")
+        .or_else(|| name.strip_prefix("x-mutt-"))
 }
 
 fn is_attachment_draft_header(name: &str) -> bool {
@@ -451,17 +642,17 @@ mod tests {
         assert!(saved.contains("Content-Type: multipart/mixed;"));
         assert!(saved.contains("filename=\"receipt.pdf\""));
         assert!(saved.contains("AAEC/w==\r\n"));
-        let (editable, count) =
-            editable_attachment_draft(&saved, "Merci pour le café.\n")?.unwrap();
-        assert_eq!(count, 1);
+        let imported = import_stored(saved.into_bytes())?;
+        let editable = imported.text;
+        assert_eq!(imported.attachments.len(), 1);
         assert_eq!(editable, text);
-        assert!(prepare_with_attachments(&editable, ADDRESS, &[attachment()]).is_err());
+        assert!(prepare_with_attachments(&editable, ADDRESS, &imported.attachments).is_err());
 
         let completed = editable.replace("To: \n", "To: taylor@example.org\n");
         let sent = String::from_utf8(prepare_with_attachments(
             &completed,
             ADDRESS,
-            &[attachment()],
+            &imported.attachments,
         )?)?;
         assert!(!sent.contains(ATTACHMENT_DRAFT_HEADER));
         assert!(!sent.contains(ATTACHMENT_COUNT_HEADER));
@@ -479,7 +670,7 @@ mod tests {
             &[attachment(), attachment()],
         )?)?;
         assert_eq!(
-            editable_attachment_draft(&saved, "Attached.")?.unwrap().1,
+            import_stored(saved.as_bytes().to_vec())?.attachments.len(),
             2
         );
         let count = "X-Carta-Attachment-Count: 2\r\n";
@@ -489,8 +680,28 @@ mod tests {
             "X-Carta-Attachment-Count: bogus\r\n",
             "X-Carta-Attachment-Count: 1\r\nX-Carta-Attachment-Count: 2\r\n",
         ] {
-            assert!(editable_attachment_draft(&saved.replace(count, invalid), "").is_err());
+            assert!(import_stored(saved.replace(count, invalid).into_bytes()).is_err());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_damaged_text_and_drafts_that_request_neomutt_crypto() {
+        let damaged =
+            b"To: recipient@example.org\nContent-Type: text/plain; charset=utf-8\n\ninvalid \xff";
+        assert!(import_stored(damaged.to_vec()).is_err());
+        let encryption = "To: recipient@example.org\nMutt-PGP: E\n\nPrivate draft";
+        assert!(import_stored(encryption.as_bytes().to_vec()).is_err());
+        assert!(prepare(encryption, ADDRESS).is_err());
+    }
+
+    #[test]
+    fn adds_missing_thread_headers_without_sending_neomutt_state() -> Result<()> {
+        let raw = "To: recipient@example.org\nX-Mutt-References: <parent@example.org>\nMutt-Fcc: +Sent\n\nFollow-up.";
+        let wire = String::from_utf8(prepare(raw, ADDRESS)?)?;
+        assert!(wire.contains("In-Reply-To: <parent@example.org>"));
+        assert!(wire.contains("References: <parent@example.org>"));
+        assert!(!wire.contains("Mutt-"));
         Ok(())
     }
 
@@ -558,7 +769,9 @@ mod tests {
         let draft = format!(
             "To: taylor@example.org\r\nDate: Wed, 14 May 2025 11:00:00 -0400\r\nMessage-ID: <original@example.com>\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=section\r\n\r\n{body}"
         );
-        assert!(editable_attachment_draft(&draft, "Original body.")?.is_none());
+        let imported = import_stored(draft.as_bytes().to_vec())?;
+        assert_eq!(imported.text, draft);
+        assert!(imported.attachments.is_empty());
         let message = String::from_utf8(prepare(&draft, ADDRESS)?)?;
         let (headers, actual_body) = message.split_once("\r\n\r\n").unwrap();
         assert!(headers.contains("Message-ID: <original@example.com>"));

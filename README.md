@@ -15,7 +15,7 @@ python3 tests/terminal_smoke.py target/debug/carta \
   --exercise-navigation --exercise-drafts --exercise-outbound-attachment \
   --exercise-sync --exercise-refresh --exercise-reader-ui \
   --exercise-responsive-load --exercise-background-read-mark \
-  --exercise-streaming-mailbox
+  --exercise-streaming-mailbox --exercise-neomutt-drafts
 ```
 
 The terminal test uses disposable Maildirs. The Rust backend tests use the
@@ -98,3 +98,8 @@ a file, `x` to remove an attachment, `p` to postpone, and `y` to confirm sending
 Postponed drafts retain their attachments. Reply and forward use the
 physical account when it can be identified from the selected message. Open a
 physical account mailbox to choose the sender when a message has multiple copies.
+
+Carta opens existing NeoMutt plain-text drafts and ordinary multipart drafts
+with attachments in the editor. It decodes flowed text and retains attachment
+bytes and types when you postpone again. Drafts with NeoMutt signing or
+encryption settings need to be completed in NeoMutt.

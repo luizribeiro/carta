@@ -110,14 +110,19 @@ impl MaildirSource {
         Ok(Self { path, file })
     }
 
-    pub fn read_text(&self) -> Result<String> {
+    pub fn read_bytes(&self) -> Result<Vec<u8>> {
         self.ensure_current()?;
         let mut file = &self.file;
-        let mut text = String::new();
+        let mut bytes = Vec::new();
         file.rewind().context("rewind selected Maildir file")?;
-        file.read_to_string(&mut text)
+        file.read_to_end(&mut bytes)
             .context("read selected Maildir file")?;
-        Ok(text)
+        Ok(bytes)
+    }
+
+    #[cfg(test)]
+    pub fn read_text(&self) -> Result<String> {
+        String::from_utf8(self.read_bytes()?).context("decode selected Maildir file")
     }
 
     pub fn ensure_current(&self) -> Result<()> {

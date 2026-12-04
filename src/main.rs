@@ -3,6 +3,7 @@ mod backend;
 mod compose;
 mod config;
 mod draft;
+mod flowed;
 mod folders;
 mod loader;
 mod mail_moves;
