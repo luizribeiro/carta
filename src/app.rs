@@ -63,9 +63,8 @@ struct ThreadRequest {
 enum ReadRequest {
     Thread(ThreadRequest),
     Message {
-        view: Mailbox,
-        id: String,
-        files: Vec<PathBuf>,
+        input: MessageInput,
+        viewport: (u16, u16),
     },
     Preview {
         view: Mailbox,
@@ -78,6 +77,18 @@ enum ReadRequest {
         selection: MailSelection,
     },
     DiscoverFolders,
+}
+
+enum MessageInput {
+    Read {
+        view: Mailbox,
+        id: String,
+        files: Vec<PathBuf>,
+    },
+    Rewrap {
+        message: Message,
+        cleaned: Option<String>,
+    },
 }
 
 struct PendingThread {
@@ -140,6 +151,8 @@ pub enum ReaderResult {
     Body {
         message: Message,
         cleaned: Option<String>,
+        wrapped: terminal::WrappedText,
+        height: u16,
     },
     Preview(String),
     FilingSources {
@@ -388,10 +401,33 @@ impl App {
                 ReadRequest::Thread(request) => {
                     read_thread_headers(&backend, request).map(ReaderResult::Headers)
                 }
-                ReadRequest::Message { view, id, files } => {
-                    let message = read_body(&backend, &reader_config, &view, &id, &files)?;
-                    let cleaned = terminal::clean_body(&message.body);
-                    Ok(ReaderResult::Body { message, cleaned })
+                ReadRequest::Message {
+                    input,
+                    viewport: (width, height),
+                } => {
+                    let (message, cleaned) = match input {
+                        MessageInput::Read { view, id, files } => {
+                            let message = read_body(&backend, &reader_config, &view, &id, &files)?;
+                            ensure!(!cancel.is_cancelled(), "cancelled");
+                            let cleaned = terminal::clean_body(&message.body);
+                            (message, cleaned)
+                        }
+                        MessageInput::Rewrap { message, cleaned } => (message, cleaned),
+                    };
+                    let mut wrapped = terminal::WrappedText::new(width);
+                    let text = cleaned.as_deref().unwrap_or(&message.body);
+                    for row in 1..=usize::from(height) {
+                        ensure!(!cancel.is_cancelled(), "cancelled");
+                        if wrapped.through(text, row).len() < row {
+                            break;
+                        }
+                    }
+                    Ok(ReaderResult::Body {
+                        message,
+                        cleaned,
+                        wrapped,
+                        height,
+                    })
                 }
                 ReadRequest::Preview {
                     view,
@@ -682,9 +718,20 @@ impl App {
             ReaderResult::Body {
                 mut message,
                 cleaned,
+                wrapped,
+                height,
             } => {
+                let viewport = self.body_viewport();
+                if viewport.0 != wrapped.width() || viewport.1 > height {
+                    pending.ticket = self.reader.request(ReadRequest::Message {
+                        input: MessageInput::Rewrap { message, cleaned },
+                        viewport,
+                    })?;
+                    return Ok(false);
+                }
                 pending.apply_tags(&mut message);
                 self.install_message(&mut pending.target, message, cleaned)?;
+                *self.wrapped_message.get_mut() = Some(wrapped);
                 Ok(true)
             }
             ReaderResult::Preview(text) => {
@@ -1947,10 +1994,21 @@ impl App {
 
     fn request_body(&mut self, id: String, files: Vec<PathBuf>) -> Result<u64> {
         self.reader.request(ReadRequest::Message {
-            view: self.mailboxes[self.mailbox].clone(),
-            id,
-            files,
+            input: MessageInput::Read {
+                view: self.mailboxes[self.mailbox].clone(),
+                id,
+                files,
+            },
+            viewport: self.body_viewport(),
         })
+    }
+
+    fn body_viewport(&self) -> (u16, u16) {
+        let width = self.split_message("", Vec::new()).map_or_else(
+            || terminal::content_width(self.width, self.sidebar) as u16,
+            |split| self.split_size(&split).0,
+        );
+        (width, self.height)
     }
 
     fn enter(&mut self, mode: Mode) -> Result<()> {
@@ -2494,17 +2552,21 @@ impl App {
 
     fn message_size(&self, frame: &Frame) -> (u16, u16) {
         if let Some(split) = &frame.split {
-            terminal::split_body_size(
-                self.width,
-                self.height,
-                self.sidebar,
-                self.prompt.is_some(),
-                frame.column_header.is_some(),
-                split,
-            )
+            self.split_size(split)
         } else {
             terminal::primary_body_size(self.width, self.height, frame)
         }
+    }
+
+    fn split_size(&self, split: &SplitPane) -> (u16, u16) {
+        terminal::split_body_size(
+            self.width,
+            self.height,
+            self.sidebar,
+            self.prompt.is_some(),
+            true,
+            split,
+        )
     }
 
     fn text_lines(&self) -> Vec<String> {
@@ -2605,9 +2667,6 @@ impl App {
     }
 
     fn split_message(&self, heading: &str, metadata: Vec<String>) -> Option<SplitPane> {
-        if self.showing_raw() {
-            return None;
-        }
         let (placement, percent) = match generated::READING_LAYOUTS[self.reading_layout] {
             ReadingLayout::Adaptive {
                 side_at,
@@ -2627,14 +2686,7 @@ impl App {
             lines: Vec::new(),
             scroll: 0,
         };
-        let (width, height) = terminal::split_body_size(
-            self.width,
-            self.height,
-            self.sidebar,
-            self.prompt.is_some(),
-            true,
-            &split,
-        );
+        let (width, height) = self.split_size(&split);
         (width != 0 && height != 0).then_some(split)
     }
 
@@ -2669,7 +2721,7 @@ impl App {
         } else {
             Vec::new()
         };
-        let split = (content == Content::Message)
+        let split = (content == Content::Message && !self.showing_raw())
             .then(|| self.split_message(heading, metadata.clone()))
             .flatten();
         let mut frame = Frame {

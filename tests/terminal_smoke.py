@@ -493,6 +493,7 @@ def watch_notmuch(
     work, env, *, delay_query=None, delay_show=None, hold_tag=None, stream_query=None, hold_body=None,
     fail_reindex=False,
 ):
+    held_bodies = {hold_body: "release-body"} if isinstance(hold_body, str) else hold_body or {}
     real_notmuch = shutil.which("notmuch", path=env["PATH"])
     if real_notmuch is None:
         raise RuntimeError("notmuch is required for the PTY fixture")
@@ -522,8 +523,12 @@ if "-unread" in arguments and {hold_tag!r} in arguments:
     deadline = time.monotonic() + 8
     while not released.exists() and time.monotonic() < deadline:
         time.sleep(0.02)
-if "show" in arguments and "--part=0" in arguments and {hold_body!r} in arguments:
-    released = Path({str(work / 'release-body')!r})
+marker = None
+if "show" in arguments and "--part=0" in arguments:
+    marker = next((name for query, name in {held_bodies!r}.items() if query in arguments), None)
+if marker is not None:
+    released = Path({str(work)!r}) / marker
+    released.with_suffix("." + str(os.getpid())).touch()
     deadline = time.monotonic() + 8
     while not released.exists():
         if time.monotonic() >= deadline:
