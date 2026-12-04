@@ -19,7 +19,7 @@ use anyhow::{Context, Result, ensure};
 use carta_codegen::{
     Action, AttachmentFormat, ClickTarget, Condition, Content, DraftSource, Folder, Key,
     MessageField, Mode, MousePane, PromptId, PromptInitial, ReadingLayout, SenderRule, TextInput,
-    ThreadField, WheelTarget,
+    ThreadField, ViewSource, WheelTarget,
 };
 use iocraft::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use smol::channel::{self, Receiver, Sender};
@@ -4537,13 +4537,14 @@ fn save_private(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
 fn mailboxes(config: &Config) -> Vec<Mailbox> {
     let mut mailboxes = Vec::new();
     for view in generated::VIEWS {
+        let ViewSource::Folder { folder, filter } = view.source;
         let folders = config
             .accounts
             .iter()
-            .filter_map(|account| account.folder(view.folder))
+            .filter_map(|account| account.folder(folder))
             .map(folder_query)
             .collect::<Vec<_>>();
-        if folders.is_empty() && !(config.accounts.is_empty() && view.folder == Folder::Inbox) {
+        if folders.is_empty() && !(config.accounts.is_empty() && folder == Folder::Inbox) {
             continue;
         }
         let mut query = if folders.is_empty() {
@@ -4551,32 +4552,32 @@ fn mailboxes(config: &Config) -> Vec<Mailbox> {
         } else {
             format!("({})", folders.join(" OR "))
         };
-        if !view.filter.is_empty() {
-            query = format!("{query} AND ({})", view.filter);
+        if !filter.is_empty() {
+            query = format!("{query} AND ({filter})");
         }
         mailboxes.push(Mailbox {
             id: view.id.into(),
             title: view.title.into(),
             query,
             account: None,
-            folder: Some(view.folder),
+            folder: Some(folder),
             physical: None,
             discovered: false,
         });
     }
     for (index, account) in config.accounts.iter().enumerate() {
-        for view in generated::VIEWS
-            .iter()
-            .filter(|view| view.filter.is_empty())
-        {
-            if let Some(folder) = account.folder(view.folder) {
+        for view in generated::VIEWS {
+            let ViewSource::Folder { folder, filter } = view.source;
+            if filter.is_empty()
+                && let Some(physical) = account.folder(folder)
+            {
                 mailboxes.push(Mailbox {
                     id: format!("{}:{}", account.name, view.id),
                     title: format!("{} · {}", account.name, view.title),
-                    query: folder_query(folder),
+                    query: folder_query(physical),
                     account: Some(index),
-                    folder: Some(view.folder),
-                    physical: Some(folder.to_owned()),
+                    folder: Some(folder),
+                    physical: Some(physical.to_owned()),
                     discovered: false,
                 });
             }

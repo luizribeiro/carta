@@ -337,8 +337,15 @@ pub enum Folder {
 pub struct View {
     pub id: &'static str,
     pub title: &'static str,
-    pub folder: Folder,
-    pub filter: &'static str,
+    pub source: ViewSource,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum ViewSource {
+    Folder {
+        folder: Folder,
+        filter: &'static str,
+    },
 }
 
 #[derive(Clone, Copy, Debug)]

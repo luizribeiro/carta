@@ -1,7 +1,7 @@
 use carta_codegen::{
     Action as A, Alternative, AttachmentFormat, BackRule, Binding, Condition, Content, DraftSource,
     Folder, Key, Mode, Program, Prompt, PromptAccept, PromptId, PromptInitial, Screen, SenderRule,
-    TagBadge, TextInput, View,
+    TagBadge, TextInput, View, ViewSource,
 };
 use carta_codegen::{
     ClickTarget, MessageColumn, MessageField, MousePane, PointerRule, ReadingLayout, ThreadColumn,
@@ -336,8 +336,7 @@ const fn view(id: &'static str, title: &'static str, folder: Folder, filter: &'s
     View {
         id,
         title,
-        folder,
-        filter,
+        source: ViewSource::Folder { folder, filter },
     }
 }
 

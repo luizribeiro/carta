@@ -159,14 +159,14 @@ pub fn generate(program: &Program<'_>) -> Result<String> {
         quote!(#mode => &[#(#entries),*])
     });
     let views = views.iter().map(|view| {
-        let View {
-            id,
-            title,
-            folder,
-            filter,
-        } = view;
-        let folder = unit(quote!(Folder), folder);
-        quote!(View { id: #id, title: #title, folder: #folder, filter: #filter })
+        let View { id, title, source } = view;
+        let source = match source {
+            crate::ViewSource::Folder { folder, filter } => {
+                let folder = unit(quote!(Folder), folder);
+                quote!(ViewSource::Folder { folder: #folder, filter: #filter })
+            }
+        };
+        quote!(View { id: #id, title: #title, source: #source })
     });
 
     let mode_token = unit(quote!(Mode), initial_mode);
@@ -660,8 +660,10 @@ mod tests {
     const VIEWS: &[View] = &[View {
         id: "index",
         title: "Mail",
-        folder: Folder::Inbox,
-        filter: "",
+        source: crate::ViewSource::Folder {
+            folder: Folder::Inbox,
+            filter: "",
+        },
     }];
     fn screens() -> [Screen; Mode::ALL.len()] {
         Mode::ALL.map(|mode| Screen {
