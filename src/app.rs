@@ -3753,7 +3753,7 @@ mod tests {
         draft.restore_attachments(vec![OutgoingAttachment {
             name: "notes.txt".into(),
             content_type: "text/plain".into(),
-            bytes: b"Meeting notes".to_vec(),
+            bytes: Arc::new(b"Meeting notes".to_vec()),
         }])?;
         assert_eq!(app.frame_shell().metadata, ["Attachments: 1"]);
         app.draft.as_mut().unwrap().remove_attachment(0)?;
@@ -3787,7 +3787,7 @@ mod tests {
             .map(|name| OutgoingAttachment {
                 name: name.into(),
                 content_type: "text/plain".into(),
-                bytes: b"Notes".to_vec(),
+                bytes: Arc::new(b"Notes".to_vec()),
             });
         let draft = app.draft.as_mut().unwrap();
         draft.restore_attachments(files.collect())?;

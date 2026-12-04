@@ -311,7 +311,7 @@ pub fn read_outgoing_attachment(path: &Path, cancel: &Cancellation) -> Result<Ou
     let mut attachment = OutgoingAttachment {
         name: name.to_owned(),
         content_type: attachment_content_type(path).into(),
-        bytes: Vec::new(),
+        bytes: Arc::default(),
     };
     attachment.validate()?;
     ensure!(!cancel.is_cancelled(), "cancelled");
@@ -328,11 +328,15 @@ pub fn read_outgoing_attachment(path: &Path, cancel: &Cancellation) -> Result<Ou
     let metadata = file.metadata().context("inspect opened attachment")?;
     ensure!(metadata.is_file(), "attachment must be a regular file");
     let mut buffer = [0; 64 * 1024];
+    let mut bytes = Vec::new();
     loop {
         ensure!(!cancel.is_cancelled(), "cancelled");
         match file.read(&mut buffer) {
-            Ok(0) => return Ok(attachment),
-            Ok(count) => attachment.bytes.extend_from_slice(&buffer[..count]),
+            Ok(0) => {
+                attachment.bytes = Arc::new(bytes);
+                return Ok(attachment);
+            }
+            Ok(count) => bytes.extend_from_slice(&buffer[..count]),
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(error) => return Err(error).context("read outgoing attachment"),
         }
@@ -479,7 +483,7 @@ mod tests {
                 .restore_attachments(vec![OutgoingAttachment {
                     name: "invalid\r\nname".into(),
                     content_type: "application/pdf".into(),
-                    bytes: Vec::new(),
+                    bytes: Arc::default(),
                 }])
                 .is_err()
         );

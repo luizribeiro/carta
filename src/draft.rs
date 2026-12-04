@@ -10,6 +10,7 @@ use mailparse::{DispositionType, MailHeaderMap, ParsedMail};
 use std::collections::HashSet;
 use std::fmt::Write;
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -19,7 +20,7 @@ const ATTACHMENT_COUNT_HEADER: &str = "X-Carta-Attachment-Count";
 pub struct OutgoingAttachment {
     pub name: String,
     pub content_type: String,
-    pub bytes: Vec<u8>,
+    pub bytes: Arc<Vec<u8>>,
 }
 
 pub struct ImportedDraft {
@@ -464,7 +465,7 @@ fn decode_attachment(part: &ParsedMail<'_>) -> Option<OutgoingAttachment> {
     let attachment = OutgoingAttachment {
         name: name.clone(),
         content_type,
-        bytes: part.get_body_raw().ok()?,
+        bytes: Arc::new(part.get_body_raw().ok()?),
     };
     attachment.validate().ok()?;
     Some(attachment)
@@ -510,7 +511,7 @@ fn attachment_message(
     let mut multipart = MultiPart::mixed().singlepart(SinglePart::plain(body.to_owned()));
     for attachment in attachments {
         let part = Attachment::new(attachment.name.clone())
-            .body(attachment.bytes.clone(), attachment.mime_type()?);
+            .body(attachment.bytes.as_ref().clone(), attachment.mime_type()?);
         multipart = multipart.singlepart(part);
     }
     let mut message = headers.into_bytes();
@@ -625,7 +626,7 @@ mod tests {
         OutgoingAttachment {
             name: "receipt.pdf".into(),
             content_type: "application/pdf".into(),
-            bytes: vec![0, 1, 2, 255],
+            bytes: Arc::new(vec![0, 1, 2, 255]),
         }
     }
 

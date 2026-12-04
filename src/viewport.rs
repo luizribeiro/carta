@@ -432,7 +432,7 @@ mod tests {
         draft.restore_attachments(vec![crate::compose::OutgoingAttachment {
             name: "notes.txt".into(),
             content_type: "text/plain".into(),
-            bytes: b"notes".to_vec(),
+            bytes: Arc::new(b"notes".to_vec()),
         }])?;
         preview.request(&draft, 60, 2, ScrollPosition::Start(1))?;
         assert_eq!(preview.requested.as_ref().unwrap().0, third);
