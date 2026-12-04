@@ -81,7 +81,6 @@ enum ReadRequest {
 }
 
 struct PendingThread {
-    mode: Mode,
     row: usize,
     id: String,
     prefer_tag: &'static str,
@@ -735,10 +734,6 @@ impl App {
         pending: &mut PendingThread,
         headers: ThreadHeaders,
     ) -> Result<u64> {
-        if self.mode != pending.mode {
-            pending.opened = true;
-            self.enter(pending.mode)?;
-        }
         let message = &headers.messages[headers.selected];
         let ticket = self.request_body(message.id.clone(), message.files.clone())?;
         pending.preview = Some(headers);
@@ -966,9 +961,10 @@ impl App {
                             && index < self.rows.len()
                         {
                             let committed = self.selected;
+                            let in_reader = self.mode == Mode::Pager;
                             self.selected = index;
                             let opened = (binding.run)(self);
-                            if self.mode == Mode::Pager {
+                            if in_reader {
                                 self.selected = committed;
                             }
                             opened?;
@@ -1853,8 +1849,9 @@ impl App {
         };
         let id = self.rows.get(row).context("no thread selected")?.id.clone();
         self.cancel_pending_write();
-        let opened =
-            matches!(self.pending_target(), Some(ReadTarget::Thread(thread)) if thread.opened);
+        let entering = self.mode != target;
+        let opened = entering
+            || matches!(self.pending_target(), Some(ReadTarget::Thread(thread)) if thread.opened);
         if self
             .pending
             .as_ref()
@@ -1873,7 +1870,6 @@ impl App {
         self.pending_read = Some(PendingRead::new(
             ticket,
             ReadTarget::Thread(PendingThread {
-                mode: target,
                 row,
                 id,
                 prefer_tag,
@@ -1881,6 +1877,9 @@ impl App {
                 opened,
             }),
         ));
+        if entering {
+            self.enter(target)?;
+        }
         Ok(())
     }
 

@@ -232,8 +232,10 @@ def exercise_stale_headers(terminal, open_key, work, env):
     try:
         terminal.expect(UPDATING, after=started, timeout=3)
         wait_for_marker(work, "tags-waiting")
+        opening = len(terminal.output)
         terminal.send(open_key)
         wait_for_marker(work, "headers-captured")
+        terminal.expect(PAGER, "Loading body…", after=opening)
 
         start = len(terminal.output)
         (work / "release-tags").touch()
@@ -246,7 +248,7 @@ def exercise_stale_headers(terminal, open_key, work, env):
         (work / "release-tags").touch()
         (work / "release-headers").touch()
 
-    terminal.expect(PAGER, "Message 2/2", SECOND_BODY, after=opened)
+    terminal.expect("Message 2/2", SECOND_BODY, after=opened)
     if FIRST_BODY.encode() in terminal.output[opened:]:
         raise AssertionError("Opening the thread preferred an obsolete unread message")
     start = len(terminal.output)

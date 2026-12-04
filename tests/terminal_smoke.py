@@ -870,21 +870,51 @@ def exercise_responsive_load(terminal, env, log, open_key, slow_thread, decoy_th
     terminal.resize(100, 24)
     terminal.expect(first, DECOY_SUBJECT, after=start)
 
-    loading_message = "Loading message… · Esc cancels"
+    loading_reader = (f"Subject: {THREAD_SUBJECT}", "Loading body…")
     begin = len(notmuch_calls(log))
     start = len(terminal.output)
     terminal.send("j" + open_key)
-    terminal.expect(loading_message, after=start, timeout=3)
+    terminal.expect("Carta · Message", *loading_reader, after=start, timeout=3)
     wait_notmuch_call(log, "show", slow_thread, begin)
     slow_start = start
     slow_deadline = time.monotonic() + 6.2
 
     start = len(terminal.output)
     terminal.resize(108, 27)
-    terminal.expect(first, THREAD_SUBJECT, loading_message, after=start, timeout=3)
+    terminal.expect("Carta · Message", *loading_reader, after=start, timeout=3)
+
+    begin = len(notmuch_calls(log))
+    start = len(terminal.output)
+    terminal.send("k")
+    terminal.expect(f"Subject: {DECOY_SUBJECT}", DECOY_BODY, after=start, timeout=3)
+    wait_notmuch_call(log, "show", decoy_thread, begin)
+    if time.monotonic() >= slow_deadline - 1:
+        raise AssertionError("Moving to the previous thread waited for the six-second show")
+
+    begin = len(notmuch_calls(log))
+    start = len(terminal.output)
+    terminal.send("j")
+    terminal.expect(*loading_reader, after=start, timeout=3)
+    wait_notmuch_call(log, "show", slow_thread, begin)
+
     start = len(terminal.output)
     terminal.send("\x1b")
-    terminal.expect("Message load cancelled", after=start, timeout=3)
+    terminal.expect(f"Subject: {DECOY_SUBJECT}", DECOY_BODY, "Message load cancelled", after=start, timeout=3)
+
+    start = len(terminal.output)
+    terminal.send("q")
+    terminal.expect(first, after=start, timeout=3)
+
+    begin = len(notmuch_calls(log))
+    start = len(terminal.output)
+    terminal.send("j" + open_key)
+    terminal.expect("Carta · Message", *loading_reader, after=start, timeout=3)
+    wait_notmuch_call(log, "show", slow_thread, begin)
+    slow_deadline = time.monotonic() + 6.2
+
+    start = len(terminal.output)
+    terminal.send("\x1b")
+    terminal.expect(first, after=start, timeout=3)
 
     replacement_start = len(terminal.output)
     terminal.send("k" + open_key)
@@ -899,14 +929,6 @@ def exercise_responsive_load(terminal, env, log, open_key, slow_thread, decoy_th
         raise AssertionError("A cancelled message load painted stale content")
     expect_count(env, "id:first@example.test AND tag:unread", 1)
 
-    begin = len(notmuch_calls(log))
-    start = len(terminal.output)
-    terminal.send("j")
-    terminal.expect(loading_message, after=start, timeout=3)
-    wait_notmuch_call(log, "show", slow_thread, begin)
-    begin = len(notmuch_calls(log))
-    terminal.send("k")
-    wait_notmuch_call(log, "show", decoy_thread, begin)
     start = len(terminal.output)
     terminal.resize(106, 26)
     terminal.expect("Carta · Message", DECOY_BODY, after=start, timeout=3)
