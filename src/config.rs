@@ -18,6 +18,7 @@ pub struct Config {
     pub editor: Option<String>,
     pub move_command: Vec<String>,
     pub sync_command: Vec<String>,
+    pub open_command: Vec<String>,
     pub browser_command: Vec<String>,
     pub accounts: Vec<Account>,
 }
@@ -108,6 +109,7 @@ impl Config {
         config.notmuch_config = config.notmuch_config.map(expand_home).transpose()?;
         expand_executable(&mut config.move_command).context("expand move_command")?;
         expand_executable(&mut config.sync_command).context("expand sync_command")?;
+        expand_executable(&mut config.open_command).context("expand open_command")?;
         expand_executable(&mut config.browser_command).context("expand browser_command")?;
         let mut names = HashSet::new();
         let mut inboxes = HashSet::new();
@@ -233,6 +235,7 @@ inbox = "Inbox"
             r#"
 move_command = ["~/.neomutt/scripts/apply moves", "~/move-argument"]
 sync_command = ["~/.neomutt/scripts/mailsync", "~/sync-argument"]
+open_command = ["~/.neomutt/scripts/open", "~/open-argument"]
 browser_command = ["~/.neomutt/scripts/browser", "~/browser-argument"]
 editor = "~/bin/editor"
 
@@ -248,6 +251,7 @@ send_command = ["~/.neomutt/scripts/send", "~/send-argument"]
         for (command, executable, argument) in [
             (config.move_command, "apply moves", "~/move-argument"),
             (config.sync_command, "mailsync", "~/sync-argument"),
+            (config.open_command, "open", "~/open-argument"),
             (config.browser_command, "browser", "~/browser-argument"),
             (
                 config.accounts.into_iter().next().unwrap().send_command,

@@ -93,7 +93,10 @@ while you scroll. Escape cancels an active folder or message read.
 In the index or pager, `L` finds links in the background. In the pager, `n` and
 `p` move within the thread, the backtick toggles full-screen raw source, and `q`
 returns to the index. `O` opens the message with your configured browser command.
-Carta loads the source for both actions in the background. Escape cancels the load.
+In the pager, `o` uses `open_command` when configured and `browser_command`
+otherwise. Both commands receive the raw MIME message on standard input,
+including the original transfer encodings. Carta loads the source in the
+background, and Escape cancels the load.
 
 `--query` opens a one-off Notmuch query. Carta reads
 `$XDG_CONFIG_HOME/carta/config.toml` by default, with `~/.config/carta/config.toml`

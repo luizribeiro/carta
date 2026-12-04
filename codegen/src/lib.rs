@@ -314,6 +314,7 @@ pub enum Action {
         success: &'static str,
     },
     Status(&'static str),
+    OpenMessage,
     OpenBrowser,
 }
 

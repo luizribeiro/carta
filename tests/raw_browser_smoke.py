@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise cancellable raw message reads and browser handoff in a synthetic PTY."""
+"""Exercise cancellable raw message reads and external handoff in a synthetic PTY."""
 
 import argparse
 import json
@@ -33,6 +33,7 @@ INDEX = "Carta · Inbox · 2 threads"
 PAGER = "Carta · Message"
 RAW_LOADING = "Loading raw message… · Esc cancels"
 BROWSER_LOADING = "Preparing message for browser… · Esc cancels"
+MESSAGE_OPEN_LOADING = "Preparing message to open… · Esc cancels"
 
 
 def wrap_notmuch(work, env):
@@ -67,24 +68,28 @@ os.execv({real_notmuch!r}, [{real_notmuch!r}, *args])
     return dict(env, PATH=f"{bin_dir}{os.pathsep}{env['PATH']}")
 
 
-def configure_browser(work, profile):
-    hook = work / "browser.py"
+def configure_handoff(work, profile, *, message_open):
+    hook = work / "handoff.py"
     hook.write_text(
         r"""from pathlib import Path
 import sys
 
 work = Path(sys.argv[1])
-with (work / "browser-calls").open("ab") as log:
+name = sys.argv[2]
+with (work / f"{name}-calls").open("ab") as log:
     log.write(b"launch\n")
-capture = work / "browser-pending"
+capture = work / f"{name}-pending"
 capture.write_bytes(sys.stdin.buffer.read())
-capture.replace(work / "browser-stdin")
+capture.replace(work / f"{name}-stdin")
 """,
         encoding="utf-8",
     )
-    command = json.dumps([sys.executable, str(hook), str(work)])
+    argv = [sys.executable, str(hook), str(work)]
+    settings = f"browser_command = {json.dumps([*argv, 'browser'])}\n"
+    if message_open:
+        settings += f"open_command = {json.dumps([*argv, 'message-open'])}\n"
     profile.write_text(
-        f"browser_command = {command}\n" + profile.read_text(encoding="utf-8"),
+        settings + profile.read_text(encoding="utf-8"),
         encoding="utf-8",
     )
 
@@ -193,51 +198,61 @@ def exercise_queued_raw(terminal, work, args, env, log):
         raise AssertionError("The cancelled queued action fetched raw message bytes")
 
 
-def browser_fixture_bytes(work, account, identifier):
+def raw_fixture_bytes(work, account, identifier):
     source = work / "mail" / account / "Inbox" / "new" / identifier
     with source.open("ab") as message:
         message.write(b"\r\nFixture raw bytes: \xff\r\n")
     return source.read_bytes()
 
 
-def expect_browser_handoff(terminal, work, pid, expected, view):
+def expect_handoff(terminal, work, pid, expected, view, hook):
     start = len(terminal.output)
     release_read(work, pid)
-    launches = work / "browser-calls"
-    capture = work / "browser-stdin"
-    wait_for_path(lambda: capture if capture.exists() else None, "the browser hook capture")
+    launches = work / f"{hook}-calls"
+    capture = work / f"{hook}-stdin"
+    wait_for_path(lambda: capture if capture.exists() else None, f"the {hook} hook capture")
     if launches.read_bytes() != b"launch\n":
-        raise AssertionError("Expected exactly one browser hook invocation")
+        raise AssertionError(f"Expected exactly one {hook} hook invocation")
     if capture.read_bytes() != expected:
-        raise AssertionError("Browser hook stdin did not match the original message bytes")
+        raise AssertionError(f"{hook} hook stdin did not match the original message bytes")
     terminal.expect(ENTER_SCREEN, *view, after=start, timeout=3)
     launches.unlink()
     capture.unlink()
+    if list(work.glob("*-calls")):
+        raise AssertionError(f"External handoff invoked another hook in addition to {hook}")
 
 
-def exercise_browser(terminal, work, args, *, from_index=False):
+def exercise_handoff(terminal, work, args, *, from_index=False, message_open=False):
     if from_index:
         terminal.expect(ENTER_SCREEN, INDEX, DECOY_SUBJECT, THREAD_SUBJECT)
         terminal.send("j")
-        key, account, identifier = args.index_browser_key, "two", "second"
+        key, account, identifier = args.mail_browser_key, "two", "second"
     else:
         open_fixture_thread(terminal, args.open_key)
-        key, account, identifier = args.browser_key, "one", "first"
+        key, account, identifier = args.message_open_key, "one", "first"
 
-    expected = browser_fixture_bytes(work, account, identifier)
-    pid = start_read(terminal, work, key, BROWSER_LOADING, identifier)
+    hook = "message-open" if message_open else "browser"
+    loading = MESSAGE_OPEN_LOADING if message_open else BROWSER_LOADING
+    cancelled = "Message open cancelled" if message_open else "Browser open cancelled"
+
+    expected = raw_fixture_bytes(work, account, identifier)
+    pid = start_read(terminal, work, key, loading, identifier)
 
     start = len(terminal.output)
     terminal.resize(108, 27)
     view = (INDEX, THREAD_SUBJECT) if from_index else (PAGER, FIRST_BODY)
-    terminal.expect(*view, BROWSER_LOADING, after=start, timeout=3)
-    cancel_read(terminal, work, pid, "\x1b", "Browser open cancelled")
+    terminal.expect(*view, loading, after=start, timeout=3)
+    cancel_read(terminal, work, pid, "\x1b", cancelled)
 
-    if (work / "browser-calls").exists():
-        raise AssertionError("Cancelling the raw read invoked the browser hook")
+    if list(work.glob("*-calls")):
+        raise AssertionError("Cancelling the raw read invoked an external hook")
 
-    pid = start_read(terminal, work, key, BROWSER_LOADING, identifier)
-    expect_browser_handoff(terminal, work, pid, expected, view)
+    pid = start_read(terminal, work, key, loading, identifier)
+    expect_handoff(terminal, work, pid, expected, view, hook)
+
+    if message_open:
+        pid = start_read(terminal, work, args.mail_browser_key, BROWSER_LOADING, identifier)
+        expect_handoff(terminal, work, pid, expected, view, "browser")
 
     if from_index:
         start = len(terminal.output)
@@ -247,9 +262,9 @@ def exercise_browser(terminal, work, args, *, from_index=False):
         terminal.send("id:first@example.test\r")
         limited = ("Carta · Inbox · 1 threads", THREAD_SUBJECT)
         terminal.expect(*limited, after=start)
-        expected = browser_fixture_bytes(work, "one", "first")
+        expected = raw_fixture_bytes(work, "one", "first")
         pid = start_read(terminal, work, key, BROWSER_LOADING, "first")
-        expect_browser_handoff(terminal, work, pid, expected, limited)
+        expect_handoff(terminal, work, pid, expected, limited, "browser")
     else:
         return_to_index(terminal)
     quit_index(terminal)
@@ -260,8 +275,13 @@ def main():
     parser.add_argument("binary", type=Path, help="path to the cargo-built Carta binary")
     parser.add_argument("--open-key", default="o", help="generated key binding for Open")
     parser.add_argument("--raw-key", default="`", help="generated key binding for Raw message")
-    parser.add_argument("--browser-key", default="o", help="generated browser key in the Pager")
-    parser.add_argument("--index-browser-key", default="O", help="generated browser key in the Index")
+    parser.add_argument(
+        "--message-open-key", "--browser-key", default="o", help="generated open key in the Pager",
+    )
+    parser.add_argument(
+        "--mail-browser-key", "--index-browser-key", default="O",
+        help="generated browser key in the Index and Pager",
+    )
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
 
@@ -281,21 +301,25 @@ def main():
             writable=True,
         )
 
-    for name in ("raw", "browser-pager", "browser-index"):
+    for name in ("raw", "browser-pager", "message-open", "browser-index"):
         with tempfile.TemporaryDirectory(prefix=f"carta-smoke-{name}-") as directory:
             work = Path(directory)
             profile, env = create_fixture(work)
-            configure_browser(work, profile)
+            configure_handoff(work, profile, message_open=name in ("message-open", "browser-index"))
             launch_env = wrap_notmuch(work, env)
 
             def scenario(terminal):
                 if name == "raw":
                     exercise_raw(terminal, work, args)
                 else:
-                    exercise_browser(terminal, work, args, from_index=name == "browser-index")
+                    exercise_handoff(
+                        terminal, work, args,
+                        from_index=name == "browser-index",
+                        message_open=name == "message-open",
+                    )
 
             smoke(binary, work, profile, launch_env, scenario, writable=False)
-    print("Carta raw message and browser PTY smoke test passed")
+    print("Carta raw message and external handoff PTY smoke test passed")
 
 
 if __name__ == "__main__":

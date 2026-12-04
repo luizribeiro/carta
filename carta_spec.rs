@@ -619,7 +619,7 @@ pub const BINDINGS: &[Binding] = &[
         &[A::Message(-1), A::MarkRead],
         "Previous message in thread",
     ),
-    binding(PAGER, &[C('o')], &[A::OpenBrowser], "Open in browser"),
+    binding(PAGER, &[C('o')], &[A::OpenMessage], "Open message"),
     binding(
         PAGER,
         &[C('s')],

@@ -8,6 +8,9 @@ refresh_seconds = 90
 move_command = ["afew", "--move-mails"]
 # Use ["mailsync"] here if that is your configured sync wrapper.
 sync_command = ["mbsync", "-a"]
+# Pager o uses this optional hook. O always uses browser_command.
+# Both commands receive the raw MIME message on standard input.
+# open_command = ["/absolute/path/to/message-hook"]
 browser_command = ["/absolute/path/to/.neomutt/scripts/open_in_browser.py"]
 
 [[accounts]]

@@ -84,13 +84,42 @@ enum ReadRequest {
         input: RawInput,
         viewport: (u16, u16),
     },
-    Browser(RawSource),
+    MessageCommand(RawSource),
     DiscoverFolders,
 }
 
 enum RawInput {
     Read(RawSource),
     Rewrap(String),
+}
+
+#[derive(Clone, Copy)]
+enum MessageCommand {
+    Open,
+    Browser,
+}
+
+impl MessageCommand {
+    fn command(self, config: &Config) -> &[String] {
+        match self {
+            Self::Open => &config.open_command,
+            Self::Browser => &config.browser_command,
+        }
+    }
+
+    fn loading(self) -> &'static str {
+        match self {
+            Self::Open => "Preparing message to open… · Esc cancels",
+            Self::Browser => "Preparing message for browser… · Esc cancels",
+        }
+    }
+
+    fn cancelled(self) -> &'static str {
+        match self {
+            Self::Open => "Message open cancelled",
+            Self::Browser => "Browser open cancelled",
+        }
+    }
 }
 
 struct RawSource {
@@ -221,7 +250,7 @@ enum ReadTarget {
     Folders,
     Draft,
     RawPager,
-    Browser,
+    MessageCommand(MessageCommand),
 }
 
 struct PendingRead {
@@ -279,7 +308,7 @@ pub enum ReaderResult {
         wrapped: terminal::WrappedText,
         height: u16,
     },
-    Browser(Vec<u8>),
+    MessageCommand(Vec<u8>),
 }
 
 struct AttachmentPreview {
@@ -488,7 +517,7 @@ impl ActiveDraftWrite {
 
 enum External {
     Edit(EditorJob),
-    Browser(Vec<String>, Vec<u8>),
+    MessageCommand(Vec<String>, Vec<u8>),
     OpenPath(PathBuf),
     OpenUrl(String),
 }
@@ -671,9 +700,9 @@ impl App {
                         height,
                     })
                 }
-                ReadRequest::Browser(source) => source
+                ReadRequest::MessageCommand(source) => source
                     .read(&backend, &reader_config)
-                    .map(ReaderResult::Browser),
+                    .map(ReaderResult::MessageCommand),
                 ReadRequest::DiscoverFolders => Ok(ReaderResult::Folders(discover())),
             }
         });
@@ -1086,13 +1115,12 @@ impl App {
                 self.scroll = 0;
                 Ok(true)
             }
-            ReaderResult::Browser(bytes) => {
-                ensure!(
-                    matches!(pending.target, ReadTarget::Browser),
-                    "received unexpected browser message"
-                );
-                self.external = Some(External::Browser(
-                    self.config.browser_command.clone(),
+            ReaderResult::MessageCommand(bytes) => {
+                let ReadTarget::MessageCommand(command) = pending.target else {
+                    anyhow::bail!("received a message for an unrelated command");
+                };
+                self.external = Some(External::MessageCommand(
+                    command.command(&self.config).to_vec(),
                     bytes,
                 ));
                 Ok(true)
@@ -1172,7 +1200,7 @@ impl App {
             | ReadTarget::FilingSources
             | ReadTarget::Draft
             | ReadTarget::RawPager
-            | ReadTarget::Browser
+            | ReadTarget::MessageCommand(_)
             | ReadTarget::Folders => {
                 anyhow::bail!("received a body for a different reader request")
             }
@@ -1576,10 +1604,10 @@ impl App {
                     if matches!(self.pending_target(), Some(ReadTarget::List(_))) => {}
                 Action::PrepareDraft { .. }
                     if matches!(self.pending_target(), Some(ReadTarget::Draft)) => {}
-                Action::RawPager | Action::OpenBrowser
+                Action::RawPager | Action::OpenBrowser | Action::OpenMessage
                     if matches!(
                         self.pending_target(),
-                        Some(ReadTarget::RawPager | ReadTarget::Browser)
+                        Some(ReadTarget::RawPager | ReadTarget::MessageCommand(_))
                     ) => {}
                 Action::ChooseDestination
                     if matches!(self.pending_target(), Some(ReadTarget::FilingSources)) =>
@@ -1797,7 +1825,7 @@ impl App {
                         Some(ReadTarget::OpenAttachment) => "Attachment open cancelled",
                         Some(ReadTarget::Draft) => "Draft preparation cancelled",
                         Some(ReadTarget::RawPager) => "Raw message load cancelled",
-                        Some(ReadTarget::Browser) => "Browser open cancelled",
+                        Some(ReadTarget::MessageCommand(command)) => command.cancelled(),
                         Some(ReadTarget::FilingSources) => "Filing preparation cancelled",
                         Some(ReadTarget::Folders) => "Mailbox discovery cancelled",
                         _ => "Message load cancelled",
@@ -1829,16 +1857,14 @@ impl App {
             Action::Send { sent_copy, success } => {
                 self.start_draft_write(DraftWrite::Send(sent_copy), success)?
             }
-            Action::OpenBrowser => {
-                ensure!(
-                    !self.config.browser_command.is_empty(),
-                    "configure browser_command for raw message viewing"
-                );
-                let source = self.raw_source()?;
-                if matches!(source.message, MessageSource::Thread(_)) {
-                    self.cancel_pending_limit();
-                }
-                self.request_read(ReadRequest::Browser(source), ReadTarget::Browser)?;
+            Action::OpenBrowser => self.open_message_with(MessageCommand::Browser)?,
+            Action::OpenMessage => {
+                let command = if self.config.open_command.is_empty() {
+                    MessageCommand::Browser
+                } else {
+                    MessageCommand::Open
+                };
+                self.open_message_with(command)?;
             }
         }
         Ok(())
@@ -2219,6 +2245,21 @@ impl App {
             view: self.mailboxes[self.mailbox].clone(),
             message: self.message_source()?,
         })
+    }
+
+    fn open_message_with(&mut self, command: MessageCommand) -> Result<()> {
+        ensure!(
+            !command.command(&self.config).is_empty(),
+            "configure browser_command for raw message viewing"
+        );
+        let source = self.raw_source()?;
+        if matches!(source.message, MessageSource::Thread(_)) {
+            self.cancel_pending_limit();
+        }
+        self.request_read(
+            ReadRequest::MessageCommand(source),
+            ReadTarget::MessageCommand(command),
+        )
     }
 
     fn toggle_raw_pager(&mut self) -> Result<()> {
@@ -2839,8 +2880,8 @@ impl App {
                     draft.text = text;
                 }
             }),
-            Some(External::Browser(command, raw)) => {
-                let (program, args) = command.split_first().expect("validated browser command");
+            Some(External::MessageCommand(command, raw)) => {
+                let (program, args) = command.split_first().expect("validated message command");
                 operations::pipe(program, args, &raw).map(|_| ())
             }
             None => Ok(()),
@@ -3259,7 +3300,7 @@ impl App {
                     Some(ReadTarget::OpenAttachment) => "Opening attachment… · Esc cancels",
                     Some(ReadTarget::Draft) => "Preparing draft… · Esc cancels",
                     Some(ReadTarget::RawPager) => "Loading raw message… · Esc cancels",
-                    Some(ReadTarget::Browser) => "Preparing message for browser… · Esc cancels",
+                    Some(ReadTarget::MessageCommand(command)) => command.loading(),
                     Some(ReadTarget::FilingSources) => "Preparing messages to move… · Esc cancels",
                     Some(ReadTarget::Folders) => "Searching for mailboxes… · Esc cancels",
                     _ => "Loading message… · Esc cancels",
@@ -3340,6 +3381,7 @@ fn waits_for_read_mark(action: Action) -> bool {
                 | Action::ShowLinks
                 | Action::RawPager
                 | Action::OpenBrowser
+                | Action::OpenMessage
                 | Action::PrepareDraft {
                     source: DraftSource::Stored(_)
                         | DraftSource::Reply { .. }
