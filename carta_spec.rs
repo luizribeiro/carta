@@ -1,23 +1,45 @@
-use carta_codegen::{Action as A, Binding, Folder, Key, Mode, View};
+use carta_codegen::{
+    Action as A, Alternative, Binding, Condition, Content, Folder, Key, Mode, Screen, View,
+};
 
 const MAIL: &[Mode] = &[Mode::Index, Mode::Pager];
 const INDEX: &[Mode] = &[Mode::Index];
 const PAGER: &[Mode] = &[Mode::Pager];
 const FILE_TO: &[Mode] = &[Mode::FileTo];
 const ATTACHMENTS: &[Mode] = &[Mode::Attachments];
+const LINKS: &[Mode] = &[Mode::Links];
 const COMPOSE: &[Mode] = &[Mode::Compose];
 const VIEWS_SCREEN: &[Mode] = &[Mode::Views];
-const ALL: &[Mode] = &[
-    Mode::Index,
-    Mode::Pager,
-    Mode::Compose,
-    Mode::Attachments,
-    Mode::FileTo,
-    Mode::Views,
-    Mode::Help,
-];
+const ALL: &[Mode] = &Mode::ALL;
 
 pub const INITIAL_VIEW: &str = "inbox";
+
+pub const SCREENS: &[Screen] = &[
+    screen(Mode::Index, "Carta", Content::Threads),
+    screen(Mode::Pager, "Carta · Message", Content::Message),
+    screen(Mode::Compose, "Carta · Compose", Content::Draft),
+    screen(
+        Mode::Attachments,
+        "Carta · Attachments",
+        Content::Attachments,
+    ),
+    screen(Mode::Links, "Carta · Links", Content::Links),
+    screen(
+        Mode::FileTo,
+        "Carta · Move to folder",
+        Content::Destinations,
+    ),
+    screen(Mode::Views, "Carta · Mailboxes", Content::Mailboxes),
+    screen(Mode::Help, "Carta · Keyboard shortcuts", Content::Shortcuts),
+];
+
+const fn screen(mode: Mode, title: &'static str, content: Content) -> Screen {
+    Screen {
+        mode,
+        title,
+        content,
+    }
+}
 
 pub const VIEWS: &[View] = &[
     view("inbox", "Inbox", Folder::Inbox, ""),
@@ -51,19 +73,36 @@ const fn binding(
         actions,
         help,
         repeat: matches!(actions, [A::Move(_) | A::Page(_)]),
+        alternative: None,
     }
 }
 
 use Key::{Char as C, Ctrl};
 
+const fn open_message(keys: &'static [Key]) -> Binding {
+    Binding {
+        alternative: Some(Alternative {
+            when: Condition::WritableFolder(Folder::Drafts),
+            actions: &[A::ResumeDraft(Folder::Drafts)],
+        }),
+        ..binding(
+            INDEX,
+            keys,
+            &[
+                A::OpenThread {
+                    prefer_tag: "unread",
+                    target: Mode::Pager,
+                },
+                A::MarkRead,
+            ],
+            "Open message",
+        )
+    }
+}
+
 pub const BINDINGS: &[Binding] = &[
-    binding(INDEX, &[C('o')], &[A::Open, A::MarkRead], "Open message"),
-    binding(
-        INDEX,
-        &[Key::Enter],
-        &[A::Open, A::MarkRead],
-        "Open message",
-    ),
+    open_message(&[C('o')]),
+    open_message(&[Key::Enter]),
     binding(MAIL, &[C('j')], &[A::Move(1)], "Down"),
     binding(MAIL, &[C('k')], &[A::Move(-1)], "Up"),
     binding(MAIL, &[Key::Down], &[A::Move(1)], "Down"),
@@ -82,6 +121,7 @@ pub const BINDINGS: &[Binding] = &[
             Mode::Pager,
             Mode::Compose,
             Mode::Attachments,
+            Mode::Links,
             Mode::FileTo,
             Mode::Views,
             Mode::Help,
@@ -97,6 +137,7 @@ pub const BINDINGS: &[Binding] = &[
             Mode::Pager,
             Mode::Compose,
             Mode::Attachments,
+            Mode::Links,
             Mode::FileTo,
             Mode::Views,
         ],
@@ -207,7 +248,12 @@ pub const BINDINGS: &[Binding] = &[
     binding(VIEWS_SCREEN, &[C('k')], &[A::Move(-1)], "Previous mailbox"),
     binding(VIEWS_SCREEN, &[Key::Down], &[A::Move(1)], "Next mailbox"),
     binding(VIEWS_SCREEN, &[Key::Up], &[A::Move(-1)], "Previous mailbox"),
-    binding(VIEWS_SCREEN, &[Key::Enter], &[A::Open], "Open mailbox"),
+    binding(
+        VIEWS_SCREEN,
+        &[Key::Enter],
+        &[A::OpenMailbox],
+        "Open mailbox",
+    ),
     binding(
         &[Mode::Help, Mode::Compose],
         &[C('j')],
@@ -286,5 +332,18 @@ pub const BINDINGS: &[Binding] = &[
         &[Key::Enter],
         &[A::FileMessages, A::Reindex, A::Back, A::Refresh],
         "Move here",
+    ),
+    binding(MAIL, &[C('L')], &[A::ShowLinks], "List links"),
+    binding(LINKS, &[C('j')], &[A::Move(1)], "Next link"),
+    binding(LINKS, &[C('k')], &[A::Move(-1)], "Previous link"),
+    binding(LINKS, &[Key::Down], &[A::Move(1)], "Next link"),
+    binding(LINKS, &[Key::Up], &[A::Move(-1)], "Previous link"),
+    binding(LINKS, &[C('o')], &[A::OpenLink], "Open link"),
+    binding(LINKS, &[Key::Enter], &[A::OpenLink], "Open link"),
+    binding(
+        &[Mode::Views, Mode::FileTo],
+        &[C('/')],
+        &[A::FilterMailboxes],
+        "Filter mailboxes",
     ),
 ];

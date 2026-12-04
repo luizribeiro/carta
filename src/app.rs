@@ -3,11 +3,11 @@ use crate::{
     backend::{Attachment, Backend, Message, Row},
     compose::{DraftSession, EditorJob},
     config::{Config, folder_query},
-    generated, mail_moves, operations,
+    folders, generated, mail_moves, operations,
     terminal::{self, Frame, Input, Update},
 };
 use anyhow::{Context, Result, ensure};
-use carta_codegen::{Action, Folder, Key, Mode};
+use carta_codegen::{Action, Condition, Content, Folder, Key, Mode};
 use iocraft::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use std::{collections::BTreeSet, fs, path::PathBuf};
 
@@ -17,10 +17,13 @@ struct Mailbox {
     query: String,
     account: Option<usize>,
     folder: Option<Folder>,
+    physical: Option<String>,
+    discovered: bool,
 }
 
 enum Prompt {
     Limit,
+    FilterMailboxes,
     SaveRaw,
     SaveAttachment,
     ConfirmSend,
@@ -31,6 +34,7 @@ enum External {
     Edit(EditorJob),
     Browser(Vec<String>, Vec<u8>),
     OpenPath(PathBuf),
+    OpenUrl(String),
     Hook {
         label: &'static str,
         command: Vec<String>,
@@ -52,11 +56,14 @@ pub struct App {
     messages: Vec<Message>,
     attachments: Vec<Attachment>,
     attachment: usize,
+    links: Vec<String>,
+    link: usize,
     preview_dirs: Vec<tempfile::TempDir>,
     message: usize,
     scroll: usize,
     raw_pager: Option<String>,
     chooser: usize,
+    chooser_filter: String,
     filing_sources: Vec<operations::MaildirSource>,
     sidebar: bool,
     limit: String,
@@ -85,6 +92,8 @@ impl App {
                 query,
                 account: None,
                 folder: None,
+                physical: None,
+                discovered: false,
             });
             mailboxes.len() - 1
         } else {
@@ -105,11 +114,14 @@ impl App {
             messages: Vec::new(),
             attachments: Vec::new(),
             attachment: 0,
+            links: Vec::new(),
+            link: 0,
             preview_dirs: Vec::new(),
             message: 0,
             scroll: 0,
             raw_pager: None,
             chooser: 0,
+            chooser_filter: String::new(),
             filing_sources: Vec::new(),
             sidebar: false,
             limit: String::new(),
@@ -205,7 +217,9 @@ impl App {
             }
             Action::First => self.move_cursor(isize::MIN),
             Action::Last => self.move_cursor(isize::MAX),
-            Action::Open => self.open()?,
+            Action::OpenThread { prefer_tag, target } => self.open_thread(prefer_tag, target)?,
+            Action::OpenMailbox => self.open_mailbox()?,
+            Action::ResumeDraft(folder) => self.resume_draft(folder)?,
             Action::Message(by) => {
                 self.raw_pager = None;
                 self.message = self
@@ -247,6 +261,7 @@ impl App {
             Action::Screen(mode) => self.enter(mode),
             Action::Sidebar => self.sidebar = !self.sidebar,
             Action::Limit => self.prompt = Some((Prompt::Limit, self.limit.clone())),
+            Action::FilterMailboxes => self.prompt = Some((Prompt::FilterMailboxes, String::new())),
             Action::TagThread => {
                 let id = self.selected_thread()?.to_string();
                 if !self.tagged.remove(&id) {
@@ -301,6 +316,20 @@ impl App {
                     .get(self.attachment)
                     .context("no attachment selected")?;
                 self.prompt = Some((Prompt::SaveAttachment, safe_basename(&attachment.name)));
+            }
+            Action::ShowLinks => {
+                let message = self.target_message()?;
+                let duplicate = self.message_file(&message)?.map(|(index, _)| index);
+                self.links = self.backend.links(&message.id, duplicate)?;
+                self.link = 0;
+                self.enter(Mode::Links);
+                if self.links.is_empty() {
+                    self.status = "No links found".into();
+                }
+            }
+            Action::OpenLink => {
+                let link = self.links.get(self.link).context("no link selected")?;
+                self.external = Some(External::OpenUrl(link.clone()));
             }
             Action::RawPager => {
                 self.raw_pager = if self.raw_pager.is_some() {
@@ -491,8 +520,10 @@ impl App {
         let files = self.backend.message_files(&message.id)?;
         let mailbox = &self.mailboxes[self.mailbox];
         let account = self.account_for(Some(message));
-        let exact = mailbox.folder.and_then(|folder| {
-            account.and_then(|index| self.config.accounts[index].folder(folder))
+        let exact = mailbox.physical.as_deref().or_else(|| {
+            mailbox.folder.and_then(|folder| {
+                account.and_then(|index| self.config.accounts[index].folder(folder))
+            })
         });
         if let Some(expected) = exact.and_then(|folder| fs::canonicalize(root.join(folder)).ok()) {
             if let Some(found) = files.iter().enumerate().find(|(_, file)| {
@@ -502,7 +533,7 @@ impl App {
             }
         }
         ensure!(
-            mailbox.account.is_none(),
+            mailbox.physical.is_none(),
             "message no longer has a file in the selected physical mailbox"
         );
         let Some(index) = account else {
@@ -540,47 +571,62 @@ impl App {
         ))
     }
 
-    fn open(&mut self) -> Result<()> {
-        if self.mode == Mode::Views {
-            return self.switch(self.chooser);
+    pub(crate) fn matches(&self, condition: Condition) -> bool {
+        match condition {
+            Condition::WritableFolder(folder) => {
+                !self.read_only && self.mailboxes[self.mailbox].folder == Some(folder)
+            }
         }
+    }
+
+    fn open_mailbox(&mut self) -> Result<()> {
+        let index = self
+            .chooser_mailboxes(false)
+            .nth(self.chooser)
+            .map(|(index, _)| index)
+            .context("no mailbox matches this filter")?;
+        self.switch(index)
+    }
+
+    fn resume_draft(&mut self, role: Folder) -> Result<()> {
+        self.writable()?;
+        let message = self.scoped_messages()?.pop().context("draft is missing")?;
+        let path = self
+            .message_file(&message)?
+            .context("select a physical Drafts mailbox")?
+            .1;
+        let root = self
+            .config
+            .mail_root
+            .as_ref()
+            .context("configure mail_root for Drafts")?;
+        let account = self
+            .account_for(Some(&message))
+            .context("select a physical Drafts mailbox")?;
+        let folder = self.config.accounts[account]
+            .folder(role)
+            .context("configure a Drafts folder")?;
+        let expected = fs::canonicalize(root.join(folder)).context("resolve Drafts folder")?;
+        ensure!(
+            mail_moves::physical_folder(&path).as_deref() == Some(expected.as_path()),
+            "selected message has no file in that Drafts folder"
+        );
+        let source = operations::MaildirSource::open(&path)?;
+        let raw = source.read_text()?;
+        self.open_draft(Some((message, raw)), Some(source))
+    }
+
+    fn open_thread(&mut self, prefer_tag: &str, target: Mode) -> Result<()> {
         let messages = self.scoped_messages()?;
         ensure!(!messages.is_empty(), "no messages match this view");
-        if !self.read_only && self.mailboxes[self.mailbox].folder == Some(Folder::Drafts) {
-            let message = messages.last().context("draft is missing")?;
-            let source = self
-                .message_file(message)?
-                .context("select a physical Drafts mailbox")?
-                .1;
-            let root = self
-                .config
-                .mail_root
-                .as_ref()
-                .context("configure mail_root for Drafts")?;
-            let account = self
-                .account_for(Some(message))
-                .context("select a physical Drafts mailbox")?;
-            let folder = self.config.accounts[account]
-                .drafts
-                .as_ref()
-                .context("configure a Drafts folder")?;
-            ensure!(
-                source.parent().and_then(std::path::Path::parent)
-                    == Some(root.join(folder).as_path()),
-                "selected message has no file in that Drafts folder"
-            );
-            let source = operations::MaildirSource::open(&source)?;
-            let raw = source.read_text()?;
-            return self.open_draft(Some((message.clone(), raw)), Some(source));
-        }
         self.message = messages
             .iter()
-            .position(|message| message.tags.iter().any(|tag| tag == "unread"))
+            .position(|message| message.tags.iter().any(|tag| tag == prefer_tag))
             .unwrap_or(messages.len() - 1);
         self.messages = messages;
         self.load_current_copy()?;
         self.raw_pager = None;
-        self.enter(Mode::Pager);
+        self.enter(target);
         Ok(())
     }
 
@@ -588,9 +634,39 @@ impl App {
         self.previous.push(self.mode);
         self.mode = mode;
         self.scroll = 0;
-        if mode == Mode::Views {
-            self.chooser = self.mailbox;
+        match mode {
+            Mode::Views => {
+                self.refresh_folders();
+                self.chooser_filter.clear();
+                self.chooser = self.mailbox;
+            }
+            Mode::FileTo => {
+                self.refresh_folders();
+                self.chooser_filter.clear();
+                self.chooser = 0;
+            }
+            _ => {}
         }
+    }
+
+    fn refresh_folders(&mut self) {
+        let active = &self.mailboxes[self.mailbox];
+        let (id, path, discovered) = (
+            active.id.clone(),
+            active.physical.clone(),
+            active.discovered,
+        );
+        let is_active = |view: &Mailbox| {
+            view.id == id && view.physical == path && view.discovered == discovered
+        };
+        self.mailboxes
+            .retain(|view| !view.discovered || is_active(view));
+        append_discovered(&self.config, &mut self.mailboxes);
+        self.mailbox = self
+            .mailboxes
+            .iter()
+            .position(is_active)
+            .expect("active mailbox retained");
     }
 
     fn back(&mut self) {
@@ -610,16 +686,18 @@ impl App {
     }
 
     fn move_cursor(&mut self, by: isize) {
-        let destinations = self
-            .mailboxes
-            .iter()
-            .filter(|mailbox| mailbox.account.is_some())
-            .count();
-        let (cursor, length) = match self.mode {
-            Mode::Index => (&mut self.selected, self.rows.len()),
-            Mode::Views => (&mut self.chooser, self.mailboxes.len()),
-            Mode::FileTo => (&mut self.chooser, destinations),
-            Mode::Attachments => (&mut self.attachment, self.attachments.len()),
+        let content = generated::screen(self.mode).content;
+        let chooser_length = if matches!(content, Content::Mailboxes | Content::Destinations) {
+            self.chooser_mailboxes(content == Content::Destinations)
+                .count()
+        } else {
+            0
+        };
+        let (cursor, length) = match content {
+            Content::Threads => (&mut self.selected, self.rows.len()),
+            Content::Mailboxes | Content::Destinations => (&mut self.chooser, chooser_length),
+            Content::Attachments => (&mut self.attachment, self.attachments.len()),
+            Content::Links => (&mut self.link, self.links.len()),
             _ => {
                 let limit = self
                     .text_lines()
@@ -670,14 +748,22 @@ impl App {
         Ok(())
     }
 
-    fn destinations(&self) -> impl Iterator<Item = &Mailbox> {
-        self.mailboxes.iter().filter(|view| view.account.is_some())
+    fn chooser_mailboxes(&self, physical_only: bool) -> impl Iterator<Item = (usize, &Mailbox)> {
+        self.mailboxes.iter().enumerate().filter(move |(_, view)| {
+            (!physical_only || view.physical.is_some())
+                && (self.chooser_filter.is_empty()
+                    || view.title.to_lowercase().contains(&self.chooser_filter)
+                    || view
+                        .physical
+                        .as_ref()
+                        .is_some_and(|path| path.to_lowercase().contains(&self.chooser_filter)))
+        })
     }
 
     fn choose_destination(&mut self) -> Result<()> {
         self.writable()?;
         ensure!(
-            self.destinations().next().is_some(),
+            self.mailboxes.iter().any(|view| view.physical.is_some()),
             "configure physical account folders first"
         );
         let mut sources = Vec::new();
@@ -690,26 +776,26 @@ impl App {
             sources.push(operations::MaildirSource::open(&path)?);
         }
         self.filing_sources = sources;
-        self.chooser = 0;
         self.enter(Mode::FileTo);
         Ok(())
     }
 
     fn file_messages(&mut self) -> Result<()> {
-        let selected = self
-            .destinations()
+        let (_, selected) = self
+            .chooser_mailboxes(true)
             .nth(self.chooser)
             .context("choose a destination folder")?;
-        let account = &self.config.accounts[selected.account.expect("physical view has account")];
-        let folder = account
-            .folder(selected.folder.expect("physical view has folder"))
-            .context("folder disappeared")?;
-        let destination = self
+        let folder = selected
+            .physical
+            .as_deref()
+            .context("choose a physical folder")?;
+        let root = self
             .config
             .mail_root
             .as_ref()
-            .context("configure mail_root")?
-            .join(folder);
+            .context("configure mail_root")?;
+        let destination = folders::filing_destination(root, folder, selected.discovered)?;
+        let status = format!("Moved to {folder}");
         while let Some(source) = self.filing_sources.last() {
             source.move_to(&destination)?;
             self.filing_sources.pop();
@@ -717,7 +803,7 @@ impl App {
         if self.previous.last() == Some(&Mode::Pager) {
             self.previous.pop();
         }
-        self.status = format!("Moved to {folder}");
+        self.status = status;
         Ok(())
     }
 
@@ -736,6 +822,10 @@ impl App {
                             self.limit = old;
                             return Err(error);
                         }
+                    }
+                    Prompt::FilterMailboxes => {
+                        self.chooser_filter = text.trim().to_lowercase();
+                        self.chooser = 0;
                     }
                     kind @ (Prompt::SaveRaw | Prompt::SaveAttachment) => {
                         let raw = match kind {
@@ -903,6 +993,7 @@ impl App {
                 self.send()
             }
             Some(External::OpenPath(path)) => operations::open_path(&path),
+            Some(External::OpenUrl(url)) => operations::open_url(&url),
             Some(External::Edit(job)) => job.finish().map(|text| {
                 if let Some(draft) = &mut self.draft {
                     draft.text = text;
@@ -921,11 +1012,12 @@ impl App {
     }
 
     fn text_lines(&self) -> Vec<String> {
-        let content = if self.mode == Mode::Pager && self.raw_pager.is_some() {
+        let view = generated::screen(self.mode).content;
+        let content = if view == Content::Message && self.raw_pager.is_some() {
             self.raw_pager.clone().unwrap_or_default()
         } else {
-            match self.mode {
-                Mode::Pager => self
+            match view {
+                Content::Message => self
                     .current_message()
                     .map(|message| {
                         format!(
@@ -938,12 +1030,12 @@ impl App {
                         )
                     })
                     .unwrap_or_default(),
-                Mode::Compose => self
+                Content::Draft => self
                     .draft
                     .as_ref()
                     .map(|draft| draft.text.clone())
                     .unwrap_or_default(),
-                Mode::Help => {
+                Content::Shortcuts => {
                     let mode = self.previous.last().copied().unwrap_or(Mode::Index);
                     generated::help(mode)
                         .iter()
@@ -963,26 +1055,27 @@ impl App {
 
     pub fn frame(&self) -> Frame {
         let mailbox = &self.mailboxes[self.mailbox];
-        let title = match self.mode {
-            Mode::Index => format!("Carta · {} · {} threads", mailbox.title, self.rows.len()),
-            Mode::Pager => "Carta · Message".into(),
-            Mode::Compose => self
-                .draft
-                .as_ref()
-                .map(|draft| {
+        let screen = generated::screen(self.mode);
+        let title = match screen.content {
+            Content::Threads => format!(
+                "{} · {} · {} threads",
+                screen.title,
+                mailbox.title,
+                self.rows.len()
+            ),
+            Content::Draft => self.draft.as_ref().map_or_else(
+                || screen.title.to_owned(),
+                |draft| {
                     format!(
-                        "Carta · Compose · {}",
-                        self.config.accounts[draft.account].name
+                        "{} · {}",
+                        screen.title, self.config.accounts[draft.account].name
                     )
-                })
-                .unwrap_or_default(),
-            Mode::Views => "Carta · Mailboxes".into(),
-            Mode::Attachments => "Carta · Attachments".into(),
-            Mode::FileTo => "Carta · Move to folder".into(),
-            Mode::Help => "Carta · Keyboard shortcuts".into(),
+                },
+            ),
+            _ => screen.title.into(),
         };
-        let (lines, selected) = match self.mode {
-            Mode::Index => (
+        let (lines, selected) = match screen.content {
+            Content::Threads => (
                 self.rows
                     .iter()
                     .map(|row| {
@@ -1005,29 +1098,26 @@ impl App {
                     .collect(),
                 Some(self.selected),
             ),
-            Mode::FileTo => (
-                self.destinations().map(|view| view.title.clone()).collect(),
+            Content::Destinations | Content::Mailboxes => (
+                self.chooser_mailboxes(screen.content == Content::Destinations)
+                    .map(|(_, view)| view.title.clone())
+                    .collect(),
                 Some(self.chooser),
             ),
-            Mode::Attachments => (
+            Content::Links => (self.links.clone(), Some(self.link)),
+            Content::Attachments => (
                 self.attachments
                     .iter()
                     .map(|part| format!("{} · {}", part.name, part.kind))
                     .collect(),
                 Some(self.attachment),
             ),
-            Mode::Views => (
-                self.mailboxes
-                    .iter()
-                    .map(|view| view.title.clone())
-                    .collect(),
-                Some(self.chooser),
-            ),
             _ => (self.text_lines(), None),
         };
         let prompt = self.prompt.as_ref().map(|(prompt, text)| {
             let label = match prompt {
                 Prompt::Limit => "Limit (Notmuch query)",
+                Prompt::FilterMailboxes => "Filter mailboxes",
                 Prompt::SaveRaw => "Save message to path",
                 Prompt::SaveAttachment => "Save attachment to path",
                 Prompt::ConfirmSend => "Type yes to send",
@@ -1175,6 +1265,8 @@ fn mailboxes(config: &Config) -> Vec<Mailbox> {
             query,
             account: None,
             folder: Some(view.folder),
+            physical: None,
+            discovered: false,
         });
     }
     for (index, account) in config.accounts.iter().enumerate() {
@@ -1189,11 +1281,37 @@ fn mailboxes(config: &Config) -> Vec<Mailbox> {
                     query: folder_query(folder),
                     account: Some(index),
                     folder: Some(view.folder),
+                    physical: Some(folder.to_owned()),
+                    discovered: false,
                 });
             }
         }
     }
+    append_discovered(config, &mut mailboxes);
     mailboxes
+}
+
+fn append_discovered(config: &Config, mailboxes: &mut Vec<Mailbox>) {
+    if let Some(root) = &config.mail_root {
+        let listed: BTreeSet<_> = mailboxes
+            .iter()
+            .filter_map(|view| view.physical.clone())
+            .collect();
+        for name in folders::discover(root)
+            .into_iter()
+            .filter(|name| !listed.contains(name))
+        {
+            mailboxes.push(Mailbox {
+                id: String::new(),
+                title: name.clone(),
+                query: folder_query(&name),
+                account: folders::owner(&name, &config.accounts),
+                folder: None,
+                physical: Some(name),
+                discovered: true,
+            });
+        }
+    }
 }
 
 fn key(event: &KeyEvent) -> Option<Key> {

@@ -10,14 +10,15 @@ helpers.
 nix develop
 cargo build --locked
 cargo test --locked --workspace --features carta-codegen/emit
-python3 tests/terminal_smoke.py target/debug/carta --exercise-writes --exercise-compose --exercise-archive
+python3 tests/terminal_smoke.py target/debug/carta --exercise-writes --exercise-compose --exercise-archive --exercise-move-safety --exercise-navigation --exercise-drafts
 ```
 
 The terminal test uses disposable Maildirs. The Rust backend tests use the
 Notmuch executable from the development shell.
 
-Edit [carta_spec.rs](carta_spec.rs) to change a binding, mailbox view, or command
-sequence. Cargo runs [the generator](codegen/src/emit.rs) and owns the generated
+Edit [carta_spec.rs](carta_spec.rs) to change a screen, mailbox view, binding, or
+workflow rule. The spec selects the Drafts reader or editor and declares which
+message the pager opens first. Cargo runs [the generator](codegen/src/emit.rs) and owns the generated
 module in `OUT_DIR`. The same declaration drives dispatch and context help.
 Local accounts and commands are runtime settings.
 
@@ -50,8 +51,10 @@ cargo run --locked -- --config /path/to/carta.toml --read-only
 
 Press `?` in any screen for commands. In the index, `j` and `k` select a thread,
 `o` opens it, `/` limits the current view with a Notmuch query, and `gf` opens the
-mailbox picker. In the pager, `n` and `p` move within the thread, the backtick
-toggles raw source, and `q` returns to the index. `--query` opens a one-off
+mailbox picker. Use `/` in a mailbox picker to filter folder names, including
+Maildirs discovered under the configured mail root. In the pager, `n` and `p`
+move within the thread, `L` lists links, the backtick toggles raw source, and `q`
+returns to the index. `--query` opens a one-off
 Notmuch query. Carta reads `$XDG_CONFIG_HOME/carta/config.toml` by default, with
 `~/.config/carta/config.toml` as the fallback.
 

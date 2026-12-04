@@ -3,7 +3,12 @@ mod spec;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo:rerun-if-changed=carta_spec.rs");
-    let generated = carta_codegen::generate(spec::INITIAL_VIEW, spec::VIEWS, spec::BINDINGS)?;
+    let generated = carta_codegen::generate(
+        spec::INITIAL_VIEW,
+        spec::VIEWS,
+        spec::SCREENS,
+        spec::BINDINGS,
+    )?;
     let path = std::path::PathBuf::from(std::env::var_os("OUT_DIR").ok_or("missing OUT_DIR")?);
     std::fs::write(path.join("carta.rs"), generated)?;
     Ok(())

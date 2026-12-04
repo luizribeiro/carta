@@ -25,13 +25,21 @@ from email.parser import BytesParser
 
 THREAD_SUBJECT = "Carta fixture conversation"
 FIRST_BODY = "First account fixture body"
+FIXTURE_URL = "https://example.test/carta/fixture?mode=links"
+PROJECT_SUBJECT = "Unconfigured Projects fixture thread"
+RESEARCH_SUBJECT = "Research fixture thread created during the session"
 SECOND_BODY = "Second account fixture body"
+DUPLICATE_BODY = "First account copy of second message"
 DECOY_SUBJECT = "Newer fixture thread"
 ATTACHMENT_NAME = "sample.bin"
 ATTACHMENT_BYTES = b"Carta\x00fixture\xff\r\n" + bytes(range(256))
 COMPOSE_SUBJECT = "Fixture edited subject"
 COMPOSE_BODY = "Fixture body edited outside Carta"
 PRIVATE_ADDRESS = "private@example.test"
+DRAFT_SUBJECT = "Persisted fixture draft"
+DRAFT_BODY = "Original editable text from the Drafts Maildir"
+DRAFT_HEADER = "X-Carta-Draft-Fixture: persisted"
+EDITOR_MARKER = "Fixture editor finished"
 ENTER_SCREEN = b"\x1b[?1049h"
 LEAVE_SCREEN = b"\x1b[?1049l"
 
@@ -55,7 +63,14 @@ def write_message(maildir, identifier, address, subject, day, body, parent=None,
     (maildir / "new" / identifier).write_bytes(message.as_bytes())
 
 
-def create_fixture(work, *, compose=False, archive=False):
+def create_maildir(folder):
+    for subdir in ("cur", "new", "tmp"):
+        (folder / subdir).mkdir(parents=True)
+
+
+def create_fixture(
+    work, *, compose=False, archive=False, duplicate=False, projects=False, drafts=False,
+):
     mail = work / "mail"
     accounts = {"one": "one@example.test", "two": "two@example.test"}
     notmuch_config = work / "notmuch.ini"
@@ -68,22 +83,20 @@ def create_fixture(work, *, compose=False, archive=False):
         encoding="utf-8",
     )
     profile = work / "carta.toml"
-    commands = create_compose_commands(work) if compose else {}
+    commands = create_compose_commands(work, persisted=drafts) if compose or drafts else {}
     settings = []
-    if compose:
+    if compose or drafts:
         editor = shlex.join(commands["editor"])
-        settings = [
-            f"editor = {json.dumps(editor)}",
-            f"move_command = {json.dumps(commands['move'])}",
-        ]
+        settings.append(f"editor = {json.dumps(editor)}")
+    if compose:
+        settings.append(f"move_command = {json.dumps(commands['move'])}")
     if archive:
         move = json.dumps(create_archive_hook(work))
         settings.append(f"move_command = {move}")
     account_tables = []
     for name, address in accounts.items():
         folder = f"{name}/Inbox"
-        for subdir in ("cur", "new", "tmp"):
-            (mail / folder / subdir).mkdir(parents=True)
+        create_maildir(mail / folder)
         account = (
             f'[[accounts]]\nname = "{name}"\naddress = "{address}"\n'
             f'inbox = "{folder}"\n'
@@ -96,6 +109,8 @@ def create_fixture(work, *, compose=False, archive=False):
             account += 'send_command = ["false"]\n'
         if archive:
             account += f'archive = "{name}/Archive"\n'
+        if drafts and name == "one":
+            account += 'drafts = "one/Drafts"\n'
         account_tables.append(account)
     profile.write_text(
         f"notmuch_config = {json.dumps(str(notmuch_config))}\n"
@@ -105,12 +120,41 @@ def create_fixture(work, *, compose=False, archive=False):
     )
 
     one, two = (mail / name / "Inbox" for name in accounts)
-    write_message(one, "first", accounts["one"], THREAD_SUBJECT, 1, FIRST_BODY, attachment=True)
+    write_message(
+        one, "first", accounts["one"], THREAD_SUBJECT, 1,
+        f"{FIRST_BODY}\n\nMore information: {FIXTURE_URL}",
+        attachment=True,
+    )
     write_message(
         two, "second", accounts["two"], f"Re: {THREAD_SUBJECT}", 2,
         SECOND_BODY, parent="first",
     )
     write_message(one, "decoy", accounts["one"], DECOY_SUBJECT, 3, "Separate fixture body")
+    if duplicate:
+        write_message(
+            one, "second", accounts["one"], f"Re: {THREAD_SUBJECT}", 2,
+            DUPLICATE_BODY, parent="first",
+        )
+
+    if projects:
+        folder = mail / "Projects"
+        create_maildir(folder)
+        write_message(
+            folder, "project", accounts["one"], PROJECT_SUBJECT, 4,
+            "Independent unconfigured folder content.",
+        )
+
+    if drafts:
+        draft = work / "mail" / "one" / "Drafts"
+        create_maildir(draft)
+        (draft / "cur" / "persisted:2,DS").write_text(
+            "From: one@example.test\n"
+            "To: fixture-recipient@example.test\n"
+            "Date: 6 Jan 2025 12:00:00 +0000\n"
+            "Message-ID: <persisted@example.test>\n"
+            f"Subject: {DRAFT_SUBJECT}\n{DRAFT_HEADER}\n\n{DRAFT_BODY}\n",
+            encoding="utf-8",
+        )
 
     env = os.environ.copy()
     for name in ("NOTMUCH_DATABASE", "NOTMUCH_PROFILE"):
@@ -136,13 +180,14 @@ def create_fixture(work, *, compose=False, archive=False):
     return profile, env
 
 
-def create_compose_commands(work):
+def create_compose_commands(work, *, persisted=False):
     editor = work / "editor.py"
     message = (
         "From: one@example.test\n"
         "To: fixture-recipient@example.test\n"
         f"Bcc: {PRIVATE_ADDRESS}\nSubject: {COMPOSE_SUBJECT}\n\n{COMPOSE_BODY}\n"
     )
+    expected = (DRAFT_HEADER, DRAFT_BODY) if persisted else ("From: one@example.test",)
     editor.write_text(
         f"""import os
 from pathlib import Path
@@ -153,9 +198,10 @@ assert all(os.isatty(fd) for fd in (0, 1, 2))
 flags = termios.tcgetattr(0)[3]
 assert flags & termios.ICANON and flags & termios.ECHO
 draft = Path(sys.argv[1])
-assert "From: one@example.test" in draft.read_text()
+original = draft.read_text()
+assert all(fragment in original for fragment in {expected!r})
 draft.write_text({message!r})
-print("Fixture editor finished", flush=True)
+print({EDITOR_MARKER!r}, flush=True)
 """,
         encoding="utf-8",
     )
@@ -390,9 +436,225 @@ def exercise_archive(terminal, open_key, work, env):
     ):
         raise AssertionError(f"Move hook observed archive before it was complete: {observed}")
     expect_count(env, 'id:second@example.test AND folder:"two/Archive"', 1)
+    expect_count(env, "id:second@example.test AND tag:to-archive", 0)
     expect_count(env, 'id:second@example.test AND folder:"two/Inbox"', 0)
     expect_count(env, 'id:first@example.test AND folder:"one/Inbox"', 1)
 
+    start = len(terminal.output)
+    terminal.send("q")
+    terminal.expect(LEAVE_SCREEN, after=start)
+
+
+def notmuch_json(env, output, query):
+    result = subprocess.run(
+        ["notmuch", "search", f"--output={output}", "--format=json", query],
+        env=env, check=True, capture_output=True, timeout=5,
+    )
+    return json.loads(result.stdout)
+
+
+def move_snapshot(env, query):
+    return {
+        Path(path): Path(path).read_bytes()
+        for path in notmuch_json(env, "files", query)
+    }, set(notmuch_json(env, "tags", query))
+
+
+def exercise_move_safety(terminal, open_key, work, env):
+    index = "Carta · two · Inbox · 1 threads"
+    refusal = "message has copies in multiple account inboxes"
+    query = "id:second@example.test"
+    terminal.expect(ENTER_SCREEN, "Carta · Inbox · 2 threads")
+    start = len(terminal.output)
+    terminal.send("gP")
+    terminal.expect(index, THREAD_SUBJECT, after=start)
+
+    start = len(terminal.output)
+    terminal.send(open_key)
+    terminal.expect("Message 1/1", SECOND_BODY, after=start)
+    original_files, original_tags = move_snapshot(env, query)
+    expected_folders = {work / "mail" / account / "Inbox" for account in ("one", "two")}
+    if len(original_files) != 2 or {path.parent.parent for path in original_files} != expected_folders:
+        raise AssertionError("The fixture must have two indexed copies in separate Inbox folders")
+
+    start = len(terminal.output)
+    terminal.send("e")
+    terminal.expect(refusal, after=start)
+    if move_snapshot(env, query) != (original_files, original_tags):
+        raise AssertionError("Refused staging changed a copy or message tags")
+
+    start = len(terminal.output)
+    terminal.send("q")
+    terminal.expect(index, after=start)
+    start = len(terminal.output)
+    terminal.send(open_key)
+    terminal.expect("Message 1/1", SECOND_BODY, after=start)
+
+    subprocess.run(
+        ["notmuch", "tag", "+to-archive", "--", query],
+        env=env, check=True, capture_output=True, timeout=5,
+    )
+    start = len(terminal.output)
+    terminal.send("A")
+    terminal.expect(refusal, after=start)
+    if move_snapshot(env, query) != (original_files, original_tags | {"to-archive"}):
+        raise AssertionError("Refused archive changed a copy or message tags")
+    if (work / "archive-hook.json").exists() or LEAVE_SCREEN in terminal.output[start:]:
+        raise AssertionError("Refused archive reached the automatic move hook")
+
+    start = len(terminal.output)
+    terminal.send("l")
+    terminal.expect("Carta · Move to folder", "two · Archive", after=start)
+    second_inbox = work / "mail" / "two" / "Inbox"
+    source = next(path for path in original_files if path.parent.parent == second_inbox)
+    held = work / "original-maildir-file"
+    source.rename(held)
+    replacement = b"Subject: replacement fixture message\n\nDistinct replacement.\n"
+    source.write_bytes(replacement)
+    try:
+        start = len(terminal.output)
+        terminal.send("jjj\r")
+        terminal.expect("selected Maildir file changed before filing", after=start)
+        if source.read_bytes() != replacement or held.read_bytes() != original_files[source]:
+            raise AssertionError("Refused filing changed the original or replacement bytes")
+        if list((work / "mail" / "two" / "Archive").glob("*/*")):
+            raise AssertionError("Refused filing created an Archive file")
+    finally:
+        held.replace(source)
+
+    start = len(terminal.output)
+    terminal.send("/")
+    terminal.expect("Filter mailboxes", after=start)
+    start = len(terminal.output)
+    terminal.send("Projects\r")
+    terminal.expect("Projects", after=start)
+    discovered = work / "mail" / "Projects"
+    original_folder = work / "original-projects"
+    outside = work / "outside-mail-root"
+    create_maildir(outside)
+    discovered.rename(original_folder)
+    discovered.symlink_to(outside, target_is_directory=True)
+    try:
+        start = len(terminal.output)
+        terminal.send("\r")
+        terminal.expect("destination folder changed or is not a directory", after=start)
+        if list(outside.glob("*/*")):
+            raise AssertionError("Refused filing wrote through the replacement symlink")
+        if move_snapshot(env, query) != (original_files, original_tags | {"to-archive"}):
+            raise AssertionError("Refused symlink filing changed a copy or message tags")
+    finally:
+        discovered.unlink()
+        original_folder.replace(discovered)
+
+    start = len(terminal.output)
+    terminal.send("q")
+    terminal.expect("Carta · Message", after=start)
+    start = len(terminal.output)
+    terminal.send("q")
+    terminal.expect(index, after=start)
+    start = len(terminal.output)
+    terminal.send("q")
+    terminal.expect(LEAVE_SCREEN, after=start)
+
+
+def exercise_navigation(terminal, open_key, work, env):
+    terminal.expect(ENTER_SCREEN, "Carta · Inbox · 2 threads", DECOY_SUBJECT, THREAD_SUBJECT)
+    terminal.send("j")
+    open_thread(terminal, open_key)
+
+    start = len(terminal.output)
+    terminal.send("L")
+    terminal.expect("Carta · Links", FIXTURE_URL, after=start)
+    start = len(terminal.output)
+    terminal.send("q")
+    terminal.expect("Carta · Message", "Message 1/2", FIRST_BODY, after=start)
+    return_to_index(terminal)
+
+    start = len(terminal.output)
+    terminal.send("gf")
+    terminal.expect("Carta · Mailboxes", "one · Inbox", "two · Inbox", "Projects", after=start)
+    start = len(terminal.output)
+    terminal.send("/")
+    terminal.expect("Filter mailboxes", after=start)
+    start = len(terminal.output)
+    terminal.send("Projects\r")
+    terminal.expect("Projects", after=start)
+    if b"one \xc2\xb7 Inbox" in terminal.output[start:] or b"two \xc2\xb7 Inbox" in terminal.output[start:]:
+        raise AssertionError("Filtered mailbox picker still lists configured Inbox rows")
+
+    start = len(terminal.output)
+    terminal.send("\r")
+    terminal.expect("Carta · Projects · 1 threads", PROJECT_SUBJECT, after=start)
+
+    research = work / "mail" / "Research"
+    create_maildir(research)
+    write_message(
+        research, "research", "one@example.test", RESEARCH_SUBJECT, 5,
+        "Research folder created after Carta started.",
+    )
+    subprocess.run(
+        ["notmuch", "new", "--no-hooks"],
+        cwd=work, env=env, check=True, capture_output=True, timeout=10,
+    )
+    start = len(terminal.output)
+    terminal.send("gf")
+    terminal.expect("Carta · Mailboxes", "Projects", "Research", after=start)
+    start = len(terminal.output)
+    terminal.send("/")
+    terminal.expect("Filter mailboxes", after=start)
+    start = len(terminal.output)
+    terminal.send("Research\r")
+    terminal.expect("Research", after=start)
+    start = len(terminal.output)
+    terminal.send("\r")
+    terminal.expect("Carta · Research · 1 threads", RESEARCH_SUBJECT, after=start)
+
+    start = len(terminal.output)
+    terminal.send("q")
+    terminal.expect(LEAVE_SCREEN, after=start)
+
+
+def expect_editor_return(terminal, start):
+    terminal.expect(
+        LEAVE_SCREEN, EDITOR_MARKER, ENTER_SCREEN,
+        "Carta · Compose · one", COMPOSE_SUBJECT, COMPOSE_BODY,
+        after=start,
+    )
+    leave = terminal.output.index(LEAVE_SCREEN, start)
+    edited = terminal.output.index(EDITOR_MARKER.encode(), start)
+    entered = terminal.output.index(ENTER_SCREEN, start)
+    if not leave < edited < entered:
+        raise AssertionError("The editor did not run between fullscreen sessions")
+
+
+def exercise_drafts(terminal, open_key, writable):
+    listing = "Carta · Drafts · 1 threads"
+    terminal.expect(ENTER_SCREEN, "Carta · Inbox · 2 threads")
+    start = len(terminal.output)
+    terminal.send("gd")
+    terminal.expect(listing, DRAFT_SUBJECT, after=start)
+
+    opened = len(terminal.output)
+    terminal.send(open_key)
+    if writable:
+        expect_editor_return(terminal, opened)
+        start = len(terminal.output)
+        terminal.send("d")
+        terminal.expect("Type discard to close the draft editor", after=start)
+        start = len(terminal.output)
+        terminal.send("discard\r")
+    else:
+        terminal.expect("Carta · Message", DRAFT_SUBJECT, DRAFT_BODY, after=opened)
+        start = len(terminal.output)
+        terminal.send("`")
+        terminal.expect(DRAFT_HEADER, DRAFT_BODY, after=start)
+        start = len(terminal.output)
+        terminal.send("q")
+    terminal.expect(listing, after=start)
+    if not writable and (
+        EDITOR_MARKER.encode() in terminal.output[opened:] or LEAVE_SCREEN in terminal.output[opened:]
+    ):
+        raise AssertionError("Opening Drafts read-only handed off to the editor")
     start = len(terminal.output)
     terminal.send("q")
     terminal.expect(LEAVE_SCREEN, after=start)
@@ -409,17 +671,7 @@ def exercise_compose(terminal, work):
 
     start = len(terminal.output)
     terminal.send("c")
-    terminal.expect(
-        LEAVE_SCREEN, "Fixture editor finished", ENTER_SCREEN,
-        "Carta · Compose · one", COMPOSE_SUBJECT, COMPOSE_BODY,
-        after=start,
-    )
-    editor_marker = b"Fixture editor finished"
-    leave = terminal.output.index(LEAVE_SCREEN, start)
-    edited = terminal.output.index(editor_marker, start)
-    entered = terminal.output.index(ENTER_SCREEN, start)
-    if not leave < edited < entered:
-        raise AssertionError("The editor did not run between fullscreen sessions")
+    expect_editor_return(terminal, start)
 
     start = len(terminal.output)
     terminal.send("y")
@@ -520,6 +772,18 @@ def main():
         "--exercise-archive", action="store_true",
         help="also check staged archive moves are reindexed before the configured move hook",
     )
+    parser.add_argument(
+        "--exercise-move-safety", action="store_true",
+        help="also check cross-account duplicate, replaced-file, and symlink move guards",
+    )
+    parser.add_argument(
+        "--exercise-navigation", action="store_true",
+        help="also check the Links screen and discovery and filtering of physical mailboxes",
+    )
+    parser.add_argument(
+        "--exercise-drafts", action="store_true",
+        help="also check persisted drafts open in the pager read-only and the editor when writable",
+    )
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
     with tempfile.TemporaryDirectory(prefix="carta-smoke-") as directory:
@@ -561,6 +825,38 @@ def main():
                 lambda terminal: exercise_archive(terminal, args.open_key, work, env),
                 writable=True,
             )
+    if args.exercise_move_safety:
+        with tempfile.TemporaryDirectory(prefix="carta-smoke-move-safety-") as directory:
+            work = Path(directory)
+            profile, env = create_fixture(work, archive=True, duplicate=True, projects=True)
+            smoke(
+                binary, work, profile, env,
+                lambda terminal: exercise_move_safety(terminal, args.open_key, work, env),
+                writable=True,
+            )
+    if args.exercise_navigation:
+        with tempfile.TemporaryDirectory(prefix="carta-smoke-navigation-") as directory:
+            work = Path(directory)
+            profile, env = create_fixture(work, projects=True)
+            smoke(
+                binary, work, profile, env,
+                lambda terminal: exercise_navigation(terminal, args.open_key, work, env),
+                writable=False,
+            )
+    if args.exercise_drafts:
+        for writable in (False, True):
+            with tempfile.TemporaryDirectory(prefix="carta-smoke-drafts-") as directory:
+                work = Path(directory)
+                profile, env = create_fixture(work, drafts=True)
+                draft = work / "mail" / "one" / "Drafts" / "cur" / "persisted:2,DS"
+                original = draft.read_bytes()
+                smoke(
+                    binary, work, profile, env,
+                    lambda terminal: exercise_drafts(terminal, args.open_key, writable),
+                    writable=writable,
+                )
+                if draft.read_bytes() != original:
+                    raise AssertionError("Opening a draft modified the persisted message")
     print("Carta PTY smoke test passed")
 
 
