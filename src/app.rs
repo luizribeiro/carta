@@ -2623,8 +2623,8 @@ impl App {
         let content = generated::screen(self.mode).1;
         if content == Content::Draft {
             if self.draft.is_some() && !matches!(self.pending_target(), Some(ReadTarget::Editor)) {
-                let width = terminal::content_width(self.width, self.sidebar) as u16;
-                let height = terminal::body_height(self.height, self.prompt.is_some()) as u16;
+                let (width, height) =
+                    terminal::primary_body_size(self.width, self.height, &self.frame_shell());
                 self.scroll = self
                     .text_preview
                     .clamp_scroll(width, height, self.scroll.shift(by));
@@ -3252,10 +3252,16 @@ impl App {
                 ),
             _ => heading.into(),
         };
-        let metadata = if content == Content::Message && !self.showing_raw() {
-            self.message_metadata()
-        } else {
-            Vec::new()
+        let metadata = match content {
+            Content::Message if !self.showing_raw() => self.message_metadata(),
+            Content::Draft => self
+                .draft
+                .as_ref()
+                .filter(|draft| !draft.attachments().is_empty())
+                .map_or_else(Vec::new, |draft| {
+                    vec![format!("Attachments: {}", draft.attachments().len())]
+                }),
+            _ => Vec::new(),
         };
         let split = (content == Content::Message && !self.showing_raw())
             .then(|| self.split_message(heading, metadata.clone()))
@@ -3677,6 +3683,24 @@ mod tests {
         app.draft = Some(DraftSession::new(0, DRAFT_TEXT.into()));
         app.enter(Mode::Compose)?;
         Ok(app)
+    }
+
+    #[test]
+    fn compose_shows_the_attachment_count_above_the_draft() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut app = compose_fixture(root.path())?;
+        assert!(app.frame_shell().metadata.is_empty());
+
+        let draft = app.draft.as_mut().unwrap();
+        draft.restore_attachments(vec![OutgoingAttachment {
+            name: "notes.txt".into(),
+            content_type: "text/plain".into(),
+            bytes: b"Meeting notes".to_vec(),
+        }])?;
+        assert_eq!(app.frame_shell().metadata, ["Attachments: 1"]);
+        app.draft.as_mut().unwrap().remove_attachment(0)?;
+        assert!(app.frame_shell().metadata.is_empty());
+        Ok(())
     }
 
     #[test]

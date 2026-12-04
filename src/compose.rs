@@ -149,6 +149,10 @@ impl DraftSession {
             .map(|attachment| attachment.name.as_str())
     }
 
+    pub fn attachments(&self) -> &[OutgoingAttachment] {
+        &self.attachments
+    }
+
     pub fn remove_attachment(&mut self, index: usize) -> Result<()> {
         self.ensure_editable()?;
         ensure!(
