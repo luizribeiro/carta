@@ -31,6 +31,7 @@ FIXTURE_URL = "https://example.test/carta/fixture?mode=links"
 PROJECT_SUBJECT = "Unconfigured Projects fixture thread"
 RESEARCH_SUBJECT = "Research fixture thread created during the session"
 SYNC_SUBJECT = "Message delivered by the synthetic sync command"
+REFRESH_SUBJECT = "Message found by timed read-only refresh"
 SECOND_BODY = "Second account fixture body"
 DUPLICATE_BODY = "First account copy of second message"
 DECOY_SUBJECT = "Newer fixture thread"
@@ -321,6 +322,37 @@ with source.open("rb") as incoming, target.open("xb") as received:
     return [sys.executable, str(hook), str(notmuch_config)]
 
 
+def watch_notmuch(work, env):
+    real_notmuch = shutil.which("notmuch", path=env["PATH"])
+    if real_notmuch is None:
+        raise RuntimeError("notmuch is required for the PTY fixture")
+    bin_dir = work / "bin"
+    bin_dir.mkdir()
+    log = work / "notmuch-calls"
+    wrapper = bin_dir / "notmuch"
+    wrapper.write_text(
+        f"""#!{sys.executable}
+import json
+import os
+import sys
+
+with open({str(log)!r}, "a", encoding="utf-8") as calls:
+    calls.write(json.dumps(sys.argv[1:]) + "\\n")
+os.execv({real_notmuch!r}, [{real_notmuch!r}, *sys.argv[1:]])
+""",
+        encoding="utf-8",
+    )
+    wrapper.chmod(0o700)
+    return dict(env, PATH=f"{bin_dir}{os.pathsep}{env['PATH']}"), log
+
+
+def notmuch_calls(log):
+    return [
+        json.loads(line)
+        for line in log.read_text(encoding="utf-8").split("\n")[:-1]
+    ]
+
+
 class Terminal:
     def __init__(self, master):
         self.master = master
@@ -473,6 +505,48 @@ def exercise(terminal, open_key, work, env, writable):
     start = len(terminal.output)
     terminal.send("q")
     terminal.expect(LEAVE_SCREEN, after=start)
+
+
+def exercise_refresh(terminal, open_key, work, env, log):
+    terminal.expect(ENTER_SCREEN, "Carta · Inbox · 2 threads", DECOY_SUBJECT, THREAD_SUBJECT)
+    start = len(terminal.output)
+    terminal.send("j")
+    terminal.expect(THREAD_SUBJECT, after=start)
+
+    inbox = work / "mail" / "one" / "Inbox"
+    write_message(
+        inbox, "refresh", "one@example.test", REFRESH_SUBJECT, 8,
+        "Maildir delivery predates external indexing.",
+    )
+    next_calls = len(notmuch_calls(log))
+    deadline = time.monotonic() + 5
+    while not any("search" in call for call in notmuch_calls(log)[next_calls:]):
+        if time.monotonic() >= deadline:
+            raise AssertionError("The timed refresh did not query the index")
+        time.sleep(0.05)
+
+    expect_count(env, "id:refresh@example.test", 0)
+    while select.select([terminal.master], [], [], 0)[0]:
+        terminal.output.extend(os.read(terminal.master, 65536))
+    if REFRESH_SUBJECT.encode() in terminal.output:
+        raise AssertionError("The timed refresh displayed an unindexed message")
+
+    start = len(terminal.output)
+    subprocess.run(
+        ["notmuch", "new", "--no-hooks"],
+        cwd=work, env=env, check=True, capture_output=True, timeout=10,
+    )
+    terminal.expect("Carta · Inbox · 3 threads", REFRESH_SUBJECT, after=start)
+    open_thread(terminal, open_key)
+
+    start = len(terminal.output)
+    terminal.send("q")
+    terminal.expect("Carta · Inbox · 3 threads", after=start)
+    start = len(terminal.output)
+    terminal.send("q")
+    terminal.expect(LEAVE_SCREEN, after=start)
+    if any("new" in call for call in notmuch_calls(log)):
+        raise AssertionError("The timed refresh ran notmuch new")
 
 
 def exercise_sync(terminal, work, env):
@@ -1067,6 +1141,10 @@ def main():
         "--exercise-sync", action="store_true",
         help="also check Ctrl-R runs the configured fake sync and reindexes its delivery",
     )
+    parser.add_argument(
+        "--exercise-refresh", action="store_true",
+        help="also check timed read-only refresh updates the index without running notmuch new",
+    )
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
     with tempfile.TemporaryDirectory(prefix="carta-smoke-") as directory:
@@ -1165,6 +1243,19 @@ def main():
                 binary, work, profile, launch_env,
                 lambda terminal: exercise_sync(terminal, work, env),
                 writable=True,
+            )
+    if args.exercise_refresh:
+        with tempfile.TemporaryDirectory(prefix="carta-smoke-refresh-") as directory:
+            work = Path(directory)
+            profile, env = create_fixture(work)
+            profile.write_text(
+                "refresh_seconds = 1\n" + profile.read_text(encoding="utf-8"), encoding="utf-8",
+            )
+            launch_env, log = watch_notmuch(work, env)
+            smoke(
+                binary, work, profile, launch_env,
+                lambda terminal: exercise_refresh(terminal, args.open_key, work, env, log),
+                writable=False,
             )
     print("Carta PTY smoke test passed")
 

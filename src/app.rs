@@ -151,6 +151,10 @@ impl App {
                 Ok(())
             }
             Input::Key(event) => self.handle_key(event),
+            Input::Tick if self.prompt.is_none() && self.prefix.is_empty() => {
+                generated::tick(self, self.mode)
+            }
+            Input::Tick => Ok(()),
         };
         if let Err(error) = result {
             self.status = format!("{error:#}");

@@ -19,6 +19,7 @@ pub struct Frame {
 pub enum Input {
     Key(iocraft::KeyEvent),
     Resize(u16, u16),
+    Tick,
 }
 
 pub enum Update {
@@ -55,6 +56,7 @@ impl Session {
 #[derive(Default, Props)]
 struct TerminalProps {
     initial: Frame,
+    interval: Option<Duration>,
     session: Option<Arc<Mutex<Session>>>,
 }
 
@@ -99,12 +101,26 @@ fn Terminal(props: &TerminalProps, mut hooks: Hooks) -> impl Into<AnyElement<'st
         };
         dispatch(display, &event_session, input);
     });
+    let resize_session = session.clone();
     hooks.use_future(async move {
         // iocraft's crossterm event stream can miss SIGWINCH in a PTY.
         loop {
             smol::Timer::after(Duration::from_millis(200)).await;
             if let Ok((width, height)) = crossterm::terminal::size() {
-                dispatch(display, &session, Input::Resize(width, height));
+                dispatch(display, &resize_session, Input::Resize(width, height));
+            }
+        }
+    });
+    let interval = props.interval.filter(|interval| !interval.is_zero());
+    hooks.use_future(async move {
+        let Some(interval) = interval else {
+            return;
+        };
+        loop {
+            smol::Timer::after(interval).await;
+            dispatch(display, &session, Input::Tick);
+            if display.read().frame.is_none() {
+                return;
             }
         }
     });
@@ -122,13 +138,15 @@ fn Terminal(props: &TerminalProps, mut hooks: Hooks) -> impl Into<AnyElement<'st
 
 pub fn run(
     initial: Frame,
+    interval: Option<Duration>,
     update: impl FnMut(Input) -> Update + Send + 'static,
 ) -> anyhow::Result<ExitReason> {
     let session = Arc::new(Mutex::new(Session {
         update: Box::new(update),
         exit: None,
     }));
-    let mut terminal = element!(Terminal(initial: initial, session: Some(session.clone())));
+    let mut terminal =
+        element!(Terminal(initial: initial, interval: interval, session: Some(session.clone())));
     smol::block_on(
         terminal
             .fullscreen()

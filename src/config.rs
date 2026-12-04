@@ -12,6 +12,7 @@ use std::{
 pub struct Config {
     pub notmuch_config: Option<PathBuf>,
     pub read_only: bool,
+    pub refresh_seconds: Option<u64>,
     pub mail_root: Option<PathBuf>,
     pub editor: Option<String>,
     pub move_command: Vec<String>,
@@ -52,23 +53,30 @@ impl Account {
 }
 
 impl Config {
-    pub fn load(explicit: Option<&Path>) -> Result<Self> {
+    pub fn load(explicit: Option<&Path>, read_only: bool) -> Result<Self> {
         let default = env::var_os("XDG_CONFIG_HOME")
             .map(PathBuf::from)
             .or_else(|| env::home_dir().map(|home| home.join(".config")))
             .map(|dir| dir.join("carta/config.toml"));
         let Some(path) = explicit.or(default.as_deref()) else {
-            return Ok(Self::default());
+            return Ok(Self {
+                read_only,
+                ..Self::default()
+            });
         };
         let content = match fs::read_to_string(path) {
             Ok(content) => content,
             Err(err) if explicit.is_none() && err.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(Self::default());
+                return Ok(Self {
+                    read_only,
+                    ..Self::default()
+                });
             }
             Err(err) => return Err(err).with_context(|| format!("read {}", path.display())),
         };
         let mut config: Self =
             toml::from_str(&content).with_context(|| format!("parse {}", path.display()))?;
+        config.read_only |= read_only;
         config.mail_root = config.mail_root.map(expand_home).transpose()?;
         config.notmuch_config = config.notmuch_config.map(expand_home).transpose()?;
         let mut names = HashSet::new();

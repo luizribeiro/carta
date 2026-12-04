@@ -15,6 +15,7 @@ use std::{
     io::IsTerminal,
     path::PathBuf,
     sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 use terminal::ExitReason;
 
@@ -55,8 +56,14 @@ fn main() -> Result<()> {
         }
     }
 
-    let config = Config::load(profile.as_deref())?;
-    let read_only = read_only || config.read_only;
+    let config = Config::load(profile.as_deref(), read_only)?;
+    let read_only = config.read_only;
+    let refresh = config.refresh_seconds.unwrap_or(generated::REFRESH_SECONDS);
+    let interval = (refresh != 0).then(|| Duration::from_secs(refresh));
+    ensure!(
+        interval.is_none_or(|interval| Instant::now().checked_add(interval).is_some()),
+        "refresh interval is too large"
+    );
     if check_config {
         println!(
             "Profile valid: {} accounts ({}).",
@@ -78,7 +85,7 @@ fn main() -> Result<()> {
         let first_frame = app.frame();
         let shared = Arc::new(Mutex::new(app));
         let callback_app = Arc::clone(&shared);
-        let result = terminal::run(first_frame, move |input| {
+        let result = terminal::run(first_frame, interval, move |input| {
             callback_app.lock().unwrap().update(input)
         })?;
         app = Arc::try_unwrap(shared)
