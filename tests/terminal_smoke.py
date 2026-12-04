@@ -2072,8 +2072,26 @@ def verify_outbound_part(message):
         raise AssertionError("MIME attachment filename or binary content changed")
 
 
-def exercise_outbound_attachment(terminal, open_key, attach_key, work):
+def exercise_outbound_attachment(terminal, open_key, attach_key, work, manager_key="v"):
     inbox = "Carta · Inbox · 2 threads"
+    compose = "Carta · Compose · one"
+    manager = "Carta · Draft attachments"
+    with (work / "editor.py").open("a", encoding="utf-8") as editor:
+        editor.write(
+            'with draft.open("a", encoding="utf-8") as output:\n'
+            '    output.write("A synthetic draft body row below the first screen.\\n" * 16384)\n'
+        )
+
+    def press(keys, *visible):
+        start = len(terminal.output)
+        terminal.send(keys)
+        terminal.expect(*visible, after=start)
+
+    def attach(name, contents, *visible):
+        (work / name).write_bytes(contents)
+        press(attach_key, "Attach file")
+        press(f"{name}\r", *visible)
+
     terminal.expect(ENTER_SCREEN, inbox)
     start = len(terminal.output)
     terminal.send("c")
@@ -2088,14 +2106,20 @@ def exercise_outbound_attachment(terminal, open_key, attach_key, work):
     terminal.send(f"{directory.name}\r")
     terminal.expect("attachment must be a regular file", after=start)
 
-    upload = work / OUTBOUND_ATTACHMENT_NAME
-    upload.write_bytes(ATTACHMENT_BYTES)
-    start = len(terminal.output)
-    terminal.send(attach_key)
-    terminal.expect("Attach file", after=start)
-    start = len(terminal.output)
-    terminal.send(f"{OUTBOUND_ATTACHMENT_NAME}\r")
-    terminal.expect(f"Attachment 1: {OUTBOUND_ATTACHMENT_NAME}", after=start)
+    keyboard_removal = "remove with keyboard.bin"
+    mouse_removal = "remove with mouse.bin"
+    keep_row = f"Attachment 1: {OUTBOUND_ATTACHMENT_NAME}"
+    attach(OUTBOUND_ATTACHMENT_NAME, ATTACHMENT_BYTES, "Attachments: 1")
+    attach(keyboard_removal, b"keyboard selection", "Attachments: 2")
+    press(manager_key, manager, keep_row, f"Attachment 2: {keyboard_removal}")
+    attach(mouse_removal, b"mouse selection", f"Attachment 3: {mouse_removal}")
+    press("jx", f"Removed attachment {keyboard_removal}", f"Attachment 2: {mouse_removal}")
+    press("q", compose, COMPOSE_BODY, "Attachments: 2")
+
+    press(manager_key, manager, keep_row, f"Attachment 2: {mouse_removal}")
+    terminal.send("\x1b[<0;8;3M\x1b[<0;8;3m")
+    press("x", f"Removed attachment {mouse_removal}")
+    press("q", compose, COMPOSE_BODY, "Attachments: 1")
 
     start = len(terminal.output)
     terminal.send("p")
@@ -2116,7 +2140,7 @@ def exercise_outbound_attachment(terminal, open_key, attach_key, work):
     )
     if parser.parsebytes(corrupt_bytes).get_all("X-Carta-Attachment-Count") != ["2"]:
         raise AssertionError("Could not corrupt the expected count in the saved fixture")
-    upload.unlink()
+    (work / OUTBOUND_ATTACHMENT_NAME).unlink()
 
     start = len(terminal.output)
     terminal.send("gd")
@@ -2139,7 +2163,7 @@ def exercise_outbound_attachment(terminal, open_key, attach_key, work):
     start = len(terminal.output)
     terminal.send(open_key)
     expect_editor_return(terminal, start)
-    terminal.expect(OUTBOUND_ATTACHMENT_NAME, after=start)
+    terminal.expect("Attachments: 1", after=start)
     if editor_calls.read_text().splitlines() != ["edited", "edited"]:
         raise AssertionError("Expected exactly one editor launch for Compose and one for Drafts")
 
@@ -2184,7 +2208,16 @@ def verify_neomutt_mime(raw, edit, *, sent=False, filed=False):
         raise AssertionError("Submission leaked private NeoMutt headers")
 
 
-def exercise_neomutt_drafts(terminal, open_key, work, source):
+def expect_draft_attachments(terminal, manager_key, *names):
+    start = len(terminal.output)
+    terminal.send(manager_key)
+    terminal.expect("Carta · Draft attachments", *names, after=start)
+    start = len(terminal.output)
+    terminal.send("q")
+    terminal.expect("Carta · Compose", after=start)
+
+
+def exercise_neomutt_drafts(terminal, open_key, work, source, manager_key="v"):
     terminal.expect(ENTER_SCREEN, "Inbox")
     listed = "Carta · Drafts · 1 threads"
     start = len(terminal.output)
@@ -2193,7 +2226,7 @@ def exercise_neomutt_drafts(terminal, open_key, work, source):
     start = len(terminal.output)
     terminal.send(open_key)
     expect_editor_return(terminal, start, subject=NEOMUTT_SUBJECT, body=NEOMUTT_POSTPONE)
-    terminal.expect(NEOMUTT_TEXT_NAME, NEOMUTT_BIN_NAME, after=start)
+    expect_draft_attachments(terminal, manager_key, NEOMUTT_TEXT_NAME, NEOMUTT_BIN_NAME)
 
     start = len(terminal.output)
     terminal.send("p")
@@ -2208,7 +2241,7 @@ def exercise_neomutt_drafts(terminal, open_key, work, source):
     start = len(terminal.output)
     terminal.send(open_key)
     expect_editor_return(terminal, start, subject=NEOMUTT_SUBJECT, body=NEOMUTT_SEND)
-    terminal.expect(NEOMUTT_TEXT_NAME, NEOMUTT_BIN_NAME, after=start)
+    expect_draft_attachments(terminal, manager_key, NEOMUTT_TEXT_NAME, NEOMUTT_BIN_NAME)
     if (work / "editor-calls").read_text().splitlines() != ["edited", "edited"]:
         raise AssertionError("Expected exactly one editor call per draft opening")
 
@@ -2322,6 +2355,9 @@ def main():
     parser.add_argument("binary", type=Path, help="path to the cargo-built Carta binary")
     parser.add_argument("--open-key", default="o", help="generated key binding for Open")
     parser.add_argument("--attach-key", default="a", help="generated key binding for AttachFile")
+    parser.add_argument(
+        "--attachment-manager-key", default="v", help="generated key for the attachment manager",
+    )
     parser.add_argument(
         "--exercise-writes", action="store_true",
         help="also check read, archive staging, and unread actions on a fresh fixture",
@@ -2497,7 +2533,7 @@ def main():
             smoke(
                 binary, work, profile, env,
                 lambda terminal: exercise_outbound_attachment(
-                    terminal, args.open_key, args.attach_key, work,
+                    terminal, args.open_key, args.attach_key, work, args.attachment_manager_key,
                 ),
                 writable=True,
             )
@@ -2581,7 +2617,9 @@ def main():
             profile, env, source = create_neomutt_fixture(work)
             smoke(
                 binary, work, profile, env,
-                lambda terminal: exercise_neomutt_drafts(terminal, args.open_key, work, source),
+                lambda terminal: exercise_neomutt_drafts(
+                    terminal, args.open_key, work, source, args.attachment_manager_key,
+                ),
                 writable=True,
             )
     if args.exercise_responsive_reader:

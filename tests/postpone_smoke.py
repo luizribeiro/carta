@@ -14,6 +14,7 @@ from terminal_smoke import (
     NEOMUTT_SUBJECT,
     NEOMUTT_TEXT_NAME,
     create_neomutt_fixture,
+    expect_draft_attachments,
     expect_editor_return,
     smoke,
     verify_neomutt_mime,
@@ -42,7 +43,7 @@ def exercise_retry(terminal, open_key, work, source, log):
     start = len(terminal.output)
     terminal.send(open_key)
     expect_editor_return(terminal, start, subject=NEOMUTT_SUBJECT, body=NEOMUTT_POSTPONE)
-    terminal.expect(NEOMUTT_TEXT_NAME, NEOMUTT_BIN_NAME, after=start)
+    expect_draft_attachments(terminal, "v", NEOMUTT_TEXT_NAME, NEOMUTT_BIN_NAME)
 
     original = source.read_bytes()
     held = work / "pinned-draft"
@@ -66,9 +67,8 @@ def exercise_retry(terminal, open_key, work, source, log):
         verify_write_order(log, [])
         start = len(terminal.output)
         terminal.resize(172, 28)
-        terminal.expect(
-            COMPOSE, NEOMUTT_POSTPONE, NEOMUTT_TEXT_NAME, NEOMUTT_BIN_NAME, after=start,
-        )
+        terminal.expect(COMPOSE, NEOMUTT_POSTPONE, "Attachments: 2", after=start)
+        expect_draft_attachments(terminal, "v", NEOMUTT_TEXT_NAME, NEOMUTT_BIN_NAME)
     finally:
         held.replace(source)
 
