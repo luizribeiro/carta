@@ -381,19 +381,25 @@ impl WrappedText {
 
     /// Reuse the same text until replacing this cache. Non-raw text must be terminal-safe.
     pub fn through(&mut self, text: &str, needed: usize) -> &[String] {
-        if self.rows.len() < needed {
-            let width = usize::from(self.width);
-            let needed = needed - self.rows.len();
-            match &mut self.source {
-                WrapSource::Body(cursor) => {
-                    let cursor = cursor.get_or_insert_with(|| TextRows::new(text));
-                    self.rows
-                        .extend(std::iter::from_fn(|| cursor.next_row(text, width)).take(needed));
-                }
-                WrapSource::Raw(raw) => self
-                    .rows
-                    .extend(std::iter::from_fn(|| raw.next_row(text, width)).take(needed)),
-            }
+        self.through_while(text, needed, || true)
+    }
+
+    pub fn through_while(
+        &mut self,
+        text: &str,
+        needed: usize,
+        mut keep_going: impl FnMut() -> bool,
+    ) -> &[String] {
+        let width = usize::from(self.width);
+        while self.rows.len() < needed && keep_going() {
+            let row = match &mut self.source {
+                WrapSource::Body(cursor) => cursor
+                    .get_or_insert_with(|| TextRows::new(text))
+                    .next_row(text, width),
+                WrapSource::Raw(raw) => raw.next_row(text, width),
+            };
+            let Some(row) = row else { break };
+            self.rows.push(row);
         }
         &self.rows[..self.rows.len().min(needed)]
     }
@@ -1036,6 +1042,26 @@ mod tests {
         let expected = ["ab", "e\u{301}f", ""];
         assert_eq!(WrappedText::new(2).through(&clean, 10), expected);
         assert_eq!(WrappedText::raw(2).through(input, 10), expected);
+    }
+
+    #[test]
+    fn wrapping_can_stop_between_rows_and_resume() {
+        for mut text in [WrappedText::new(4), WrappedText::raw(4)] {
+            let content = "abcdefghijk\n\nlast line";
+            let mut budget = 2;
+            let partial = text.through_while(content, usize::MAX, || {
+                if budget == 0 {
+                    return false;
+                }
+                budget -= 1;
+                true
+            });
+            assert_eq!(partial, ["abcd", "efgh"]);
+            assert_eq!(
+                text.through(content, usize::MAX),
+                ["abcd", "efgh", "ijk", "", "last", " lin", "e"]
+            );
+        }
     }
 
     #[test]

@@ -3875,12 +3875,8 @@ fn prepare_viewport(
     height: u16,
     cancel: &Cancellation,
 ) -> Result<terminal::WrappedText> {
-    for row in 1..=usize::from(height) {
-        ensure!(!cancel.is_cancelled(), "cancelled");
-        if wrapped.through(text, row).len() < row {
-            break;
-        }
-    }
+    wrapped.through_while(text, usize::from(height), || !cancel.is_cancelled());
+    ensure!(!cancel.is_cancelled(), "cancelled");
     Ok(wrapped)
 }
 
