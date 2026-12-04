@@ -33,9 +33,7 @@ impl MaildirWrite {
         flags.dedup();
         let flags: String = flags.into_iter().collect();
 
-        for directory in ["tmp", "new", "cur"] {
-            create_private_directory(&folder.join(directory))?;
-        }
+        prepare_maildir(folder)?;
         let staged = stage_message(folder, bytes)?;
         let mut name = staged
             .path()
@@ -56,6 +54,7 @@ impl MaildirWrite {
     }
 
     pub fn finish(&mut self) -> Result<()> {
+        validate_maildir(&self.folder, false)?;
         if let Some(staged) = self.staged.take() {
             if let Err(error) = staged.persist_noclobber(&self.path) {
                 self.staged = Some(error.file);
@@ -175,8 +174,9 @@ impl MaildirSource {
             return Ok(None);
         }
 
-        create_private_directory(&folder.join("tmp"))?;
+        prepare_maildir(folder)?;
         let staged = stage_message(folder, bytes)?;
+        validate_maildir(folder, false)?;
         self.ensure_current()?;
         staged
             .persist(&self.path)
@@ -228,7 +228,7 @@ fn move_selected_maildir(
         "selected Maildir file changed before filing"
     );
 
-    create_move_directories(destination)?;
+    prepare_maildir(destination)?;
     let target_directory = destination.join(mailbox_state);
     if target_directory
         .canonicalize()
@@ -317,23 +317,28 @@ fn hard_link(source: &Path, target: &Path) -> Result<()> {
     }
 }
 
-fn create_move_directories(destination: &Path) -> Result<()> {
-    for name in ["tmp", "new", "cur"] {
-        let directory = destination.join(name);
+const MAILDIR_DIRECTORIES: [&str; 3] = ["tmp", "new", "cur"];
+
+fn prepare_maildir(folder: &Path) -> Result<()> {
+    validate_maildir(folder, true)?;
+    for name in MAILDIR_DIRECTORIES {
+        create_private_directory(&folder.join(name))?;
+    }
+    validate_maildir(folder, false)
+}
+
+fn validate_maildir(folder: &Path, allow_missing: bool) -> Result<()> {
+    for name in MAILDIR_DIRECTORIES {
+        let directory = folder.join(name);
         match fs::symlink_metadata(&directory) {
-            Ok(_) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                create_private_directory(&directory)?;
-            }
+            Ok(metadata) => ensure!(
+                metadata.is_dir(),
+                "destination Maildir requires a real directory: {}",
+                directory.display()
+            ),
+            Err(error) if allow_missing && error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error).context("inspect destination Maildir directory"),
         }
-        let metadata =
-            fs::symlink_metadata(&directory).context("inspect destination Maildir directory")?;
-        ensure!(
-            metadata.is_dir(),
-            "destination Maildir requires a real directory: {}",
-            directory.display()
-        );
     }
     Ok(())
 }
@@ -455,6 +460,24 @@ pub fn pipe_with_notmuch_config(
     pipe_command(&mut command, input)
 }
 
+#[derive(Debug)]
+pub(crate) struct SpawnError {
+    program: String,
+    source: io::Error,
+}
+
+impl std::fmt::Display for SpawnError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "start {}", self.program)
+    }
+}
+
+impl std::error::Error for SpawnError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
 fn pipe_command(command: &mut Command, input: &[u8]) -> Result<Vec<u8>> {
     let program = command.get_program().to_string_lossy().into_owned();
     let mut child = command
@@ -462,7 +485,10 @@ fn pipe_command(command: &mut Command, input: &[u8]) -> Result<Vec<u8>> {
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .with_context(|| format!("start {program}"))?;
+        .map_err(|source| SpawnError {
+            program: program.clone(),
+            source,
+        })?;
     let mut stdin = child.stdin.take().context("missing command stdin")?;
 
     let (output, written) = std::thread::scope(|scope| {
@@ -539,6 +565,57 @@ mod tests {
         ] {
             assert!(browser_url(invalid).is_err(), "{invalid}");
         }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn writing_or_replacing_a_draft_refuses_symlinked_maildir_children() -> Result<()> {
+        use std::os::unix::fs::symlink;
+
+        for name in MAILDIR_DIRECTORIES {
+            let root = tempfile::tempdir()?;
+            let folder = root.path().join("Drafts");
+            let path = write_maildir(&folder, b"Original", "DS")?;
+            let source = MaildirSource::open(&path)?;
+            let outside = root.path().join("outside");
+            fs::rename(folder.join(name), &outside)?;
+            symlink(&outside, folder.join(name))?;
+            let before = fs::read_dir(&outside)?.count();
+
+            let error = MaildirWrite::stage(&folder, b"New", "DS").err().unwrap();
+            assert!(error.to_string().contains("requires a real directory"));
+            let error = source.replace_draft(&folder, b"Replacement").unwrap_err();
+            assert!(error.to_string().contains("requires a real directory"));
+            assert_eq!(fs::read(&path)?, b"Original");
+            assert_eq!(fs::read_dir(outside)?.count(), before);
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn sent_retry_keeps_staging_when_destination_is_temporarily_a_symlink() -> Result<()> {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir()?;
+        let folder = root.path().join("Sent");
+        let mut staged = MaildirWrite::stage(&folder, b"Sent message", "S")?;
+        let outside = root.path().join("outside");
+        let cur = folder.join("cur");
+        fs::rename(&cur, &outside)?;
+        symlink(&outside, &cur)?;
+
+        let error = staged.finish().unwrap_err();
+        assert!(error.to_string().contains("requires a real directory"));
+        assert_eq!(fs::read_dir(&outside)?.count(), 0);
+        fs::remove_file(&cur)?;
+        fs::rename(&outside, &cur)?;
+
+        staged.finish()?;
+        staged.finish()?;
+        assert_eq!(fs::read_dir(cur)?.count(), 1);
+        assert_eq!(fs::read(&staged.path)?, b"Sent message");
+        Ok(())
     }
 
     #[test]
