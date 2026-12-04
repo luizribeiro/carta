@@ -4581,6 +4581,27 @@ fn save_private(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+fn combined_folder_query(config: &Config, folder: Folder, filter: &str) -> Option<String> {
+    let folders = config
+        .accounts
+        .iter()
+        .filter_map(|account| account.folder(folder))
+        .map(folder_query)
+        .collect::<Vec<_>>();
+    if folders.is_empty() && !(config.accounts.is_empty() && folder == Folder::Inbox) {
+        return None;
+    }
+    let mut query = if folders.is_empty() {
+        "*".into()
+    } else {
+        format!("({})", folders.join(" OR "))
+    };
+    if !filter.is_empty() {
+        query = format!("{query} AND ({filter})");
+    }
+    Some(query)
+}
+
 fn mailboxes(config: &Config) -> Vec<Mailbox> {
     let mut mailboxes = Vec::new();
     for view in generated::VIEWS {
@@ -4602,23 +4623,9 @@ fn mailboxes(config: &Config) -> Vec<Mailbox> {
             }
             continue;
         };
-        let folders = config
-            .accounts
-            .iter()
-            .filter_map(|account| account.folder(folder))
-            .map(folder_query)
-            .collect::<Vec<_>>();
-        if folders.is_empty() && !(config.accounts.is_empty() && folder == Folder::Inbox) {
+        let Some(query) = combined_folder_query(config, folder, filter) else {
             continue;
-        }
-        let mut query = if folders.is_empty() {
-            "*".into()
-        } else {
-            format!("({})", folders.join(" OR "))
         };
-        if !filter.is_empty() {
-            query = format!("{query} AND ({filter})");
-        }
         mailboxes.push(Mailbox {
             id: view.id.into(),
             title: view.title.into(),
