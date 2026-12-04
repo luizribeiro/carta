@@ -79,9 +79,14 @@ impl Config {
         config.read_only |= read_only;
         config.mail_root = config.mail_root.map(expand_home).transpose()?;
         config.notmuch_config = config.notmuch_config.map(expand_home).transpose()?;
+        expand_executable(&mut config.move_command).context("expand move_command")?;
+        expand_executable(&mut config.sync_command).context("expand sync_command")?;
+        expand_executable(&mut config.browser_command).context("expand browser_command")?;
         let mut names = HashSet::new();
         let mut inboxes = HashSet::new();
-        for account in &config.accounts {
+        for account in &mut config.accounts {
+            expand_executable(&mut account.send_command)
+                .with_context(|| format!("expand send_command for {}", account.name))?;
             ensure!(
                 !account.name.trim().is_empty() && names.insert(&account.name),
                 "account names must be nonempty and unique"
@@ -128,6 +133,18 @@ impl Config {
     }
 }
 
+fn expand_executable(command: &mut [String]) -> Result<()> {
+    if let Some(executable) = command.first_mut()
+        && executable.starts_with("~/")
+    {
+        *executable = expand_home(PathBuf::from(executable.as_str()))?
+            .into_os_string()
+            .into_string()
+            .map_err(|_| anyhow::anyhow!("expanded executable path is not UTF-8"))?;
+    }
+    Ok(())
+}
+
 fn expand_home(path: PathBuf) -> Result<PathBuf> {
     if let Ok(relative) = path.strip_prefix("~") {
         return Ok(env::home_dir()
@@ -139,4 +156,56 @@ fn expand_home(path: PathBuf) -> Result<PathBuf> {
 
 pub fn folder_query(name: &str) -> String {
     format!("folder:\"{}\"", name.replace('"', "\"\""))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expands_only_the_executable_in_each_configured_command() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let profile = directory.path().join("carta.toml");
+        fs::write(
+            &profile,
+            r#"
+move_command = ["~/.neomutt/scripts/apply moves", "~/move-argument"]
+sync_command = ["~/.neomutt/scripts/mailsync", "~/sync-argument"]
+browser_command = ["~/.neomutt/scripts/browser", "~/browser-argument"]
+editor = "~/bin/editor"
+
+[[accounts]]
+name = "Work"
+address = "reader@example.invalid"
+inbox = "Inbox"
+send_command = ["~/.neomutt/scripts/send", "~/send-argument"]
+"#,
+        )?;
+        let config = Config::load(Some(&profile), false)?;
+        let home = env::home_dir().context("locate test home directory")?;
+        for (command, executable, argument) in [
+            (config.move_command, "apply moves", "~/move-argument"),
+            (config.sync_command, "mailsync", "~/sync-argument"),
+            (config.browser_command, "browser", "~/browser-argument"),
+            (
+                config.accounts.into_iter().next().unwrap().send_command,
+                "send",
+                "~/send-argument",
+            ),
+        ] {
+            assert_eq!(
+                Path::new(&command[0]),
+                home.join(".neomutt/scripts").join(executable)
+            );
+            assert_eq!(command[1..], [argument]);
+        }
+        assert_eq!(config.editor.as_deref(), Some("~/bin/editor"));
+
+        for executable in ["notmuch", "some/~", "~other/bin/tool", "~"] {
+            let mut command = [executable.to_owned()];
+            expand_executable(&mut command)?;
+            assert_eq!(command, [executable]);
+        }
+        Ok(())
+    }
 }
