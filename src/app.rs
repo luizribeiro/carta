@@ -13,7 +13,7 @@ use crate::{
         self, Frame, Input, Pointer, PointerAction, PointerPane, SplitPane, SplitPlacement,
         ThreadRows, one_line,
     },
-    viewport::{DraftPreview, PreviewResult},
+    viewport::{PreviewResult, ScrollPosition, TextPreview},
 };
 use anyhow::{Context, Result, ensure};
 use carta_codegen::{
@@ -24,7 +24,6 @@ use carta_codegen::{
 use iocraft::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use smol::channel::{self, Receiver, Sender};
 use std::{
-    cell::RefCell,
     collections::{BTreeMap, BTreeSet, VecDeque},
     fs,
     path::PathBuf,
@@ -292,8 +291,7 @@ pub enum ReaderResult {
     Body {
         message: Message,
         cleaned: Option<Arc<String>>,
-        wrapped: terminal::WrappedText,
-        height: u16,
+        page: FirstBodyPage,
     },
     Attachments(Vec<Attachment>),
     Links(Vec<String>),
@@ -311,8 +309,7 @@ pub enum ReaderResult {
     Editor(EditorJob),
     RawPager {
         text: Arc<String>,
-        wrapped: terminal::WrappedText,
-        height: u16,
+        page: FirstBodyPage,
     },
     MessageCommand(Vec<u8>),
 }
@@ -325,9 +322,26 @@ pub enum AppUpdate {
     Suspend,
 }
 
-struct AttachmentPreview {
-    text: Arc<String>,
-    wrapped: RefCell<Option<terminal::WrappedText>>,
+pub struct FirstBodyPage {
+    width: u16,
+    prepared_rows: u16,
+    lines: Vec<String>,
+}
+
+impl FirstBodyPage {
+    fn window(&self, width: u16, height: u16, offset: usize) -> Option<(usize, Vec<String>)> {
+        let rows = &self.lines;
+        let height = usize::from(height);
+        let complete = rows.len() < usize::from(self.prepared_rows);
+        if width != self.width || (!complete && offset.saturating_add(height) > rows.len()) {
+            return None;
+        }
+        let start = offset.min(rows.len().saturating_sub(height));
+        Some((
+            start,
+            rows.iter().skip(start).take(height).cloned().collect(),
+        ))
+    }
 }
 
 enum MailWrite {
@@ -568,15 +582,15 @@ pub struct App {
     decoded_messages: BTreeMap<usize, Option<Arc<String>>>,
     attachments: Vec<Attachment>,
     attachment: usize,
-    attachment_preview: Option<AttachmentPreview>,
-    draft_preview: DraftPreview,
+    attachment_preview: Option<Arc<String>>,
+    text_preview: TextPreview,
     links: Vec<String>,
     link: usize,
     preview_dirs: Vec<tempfile::TempDir>,
     message: usize,
-    scroll: usize,
+    scroll: ScrollPosition,
     raw_pager: Option<Arc<String>>,
-    wrapped_message: RefCell<Option<terminal::WrappedText>>,
+    first_body_page: Option<FirstBodyPage>,
     thread_scroll: Option<usize>,
     reading_layout: usize,
     revision: u64,
@@ -639,13 +653,12 @@ impl App {
                         MessageInput::Rewrap { message, cleaned } => (message, cleaned),
                     };
                     let text = cleaned.as_deref().unwrap_or(&message.body);
-                    let wrapped =
+                    let page =
                         prepare_viewport(terminal::WrappedText::new(width), text, height, &cancel)?;
                     Ok(ReaderResult::Body {
                         message,
                         cleaned,
-                        wrapped,
-                        height,
+                        page,
                     })
                 }
                 ReadRequest::Attachment { source, output } => match output {
@@ -706,17 +719,13 @@ impl App {
                         }
                         RawInput::Rewrap(text) => text,
                     };
-                    let wrapped = prepare_viewport(
+                    let page = prepare_viewport(
                         terminal::WrappedText::raw(width),
                         &text,
                         height,
                         &cancel,
                     )?;
-                    Ok(ReaderResult::RawPager {
-                        text,
-                        wrapped,
-                        height,
-                    })
+                    Ok(ReaderResult::RawPager { text, page })
                 }
                 ReadRequest::MessageCommand(source) => source
                     .read(&backend, &reader_config)
@@ -840,14 +849,14 @@ impl App {
             attachments: Vec::new(),
             attachment: 0,
             attachment_preview: None,
-            draft_preview: DraftPreview::new(),
+            text_preview: TextPreview::new(),
             links: Vec::new(),
             link: 0,
             preview_dirs: Vec::new(),
             message: 0,
-            scroll: 0,
+            scroll: ScrollPosition::Start(0),
             raw_pager: None,
-            wrapped_message: RefCell::new(None),
+            first_body_page: None,
             thread_scroll: None,
             reading_layout: 0,
             revision: 0,
@@ -978,29 +987,32 @@ impl App {
         self.outgoing_files.results()
     }
 
-    pub fn draft_preview_results(&self) -> Receiver<PreviewResult> {
-        self.draft_preview.results()
+    pub fn text_preview_results(&self) -> Receiver<PreviewResult> {
+        self.text_preview.results()
     }
 
-    pub fn draft_preview_loaded(&mut self, result: PreviewResult) -> AppUpdate {
-        match self.draft_preview.loaded(result) {
+    pub fn text_preview_loaded(&mut self, result: PreviewResult) -> AppUpdate {
+        match self.text_preview.loaded(result) {
             Ok(false) => AppUpdate::Keep,
             Ok(true) => {
-                if let Some(viewport) = self.draft_preview.viewport() {
+                if let Some(viewport) = self.text_preview.viewport() {
                     self.scroll = viewport.scroll;
                 }
                 self.terminal_update()
             }
             Err(error) => {
-                self.status = format!("Could not display draft: {error:#}");
+                self.status = format!("Could not wrap text: {error:#}");
                 self.terminal_update()
             }
         }
     }
 
-    pub fn draft_preview_worker_stopped(&mut self) -> AppUpdate {
-        self.draft_preview.clear();
-        if generated::screen(self.mode).1 == Content::Draft && self.draft.is_some() {
+    pub fn text_preview_worker_stopped(&mut self) -> AppUpdate {
+        self.text_preview.clear();
+        if matches!(
+            generated::screen(self.mode).1,
+            Content::Draft | Content::Message | Content::Preview
+        ) {
             self.terminal_update()
         } else {
             AppUpdate::Keep
@@ -1064,11 +1076,10 @@ impl App {
             ReaderResult::Body {
                 mut message,
                 cleaned,
-                wrapped,
-                height,
+                page,
             } => {
                 let viewport = self.body_viewport();
-                if viewport.0 != wrapped.width() || viewport.1 > height {
+                if viewport.0 != page.width || viewport.1 > page.prepared_rows {
                     pending.ticket = self.reader.request(ReadRequest::Message {
                         input: MessageInput::Rewrap { message, cleaned },
                         viewport,
@@ -1077,17 +1088,14 @@ impl App {
                 }
                 pending.apply_tags(&mut message);
                 self.install_message(&mut pending.target, message, cleaned)?;
-                *self.wrapped_message.get_mut() = Some(wrapped);
+                self.first_body_page = Some(page);
                 Ok(true)
             }
             ReaderResult::Preview(text) => {
                 let ReadTarget::Preview(mode) = pending.target else {
                     anyhow::bail!("received an attachment preview for a message request");
                 };
-                self.attachment_preview = Some(AttachmentPreview {
-                    text: Arc::new(text),
-                    wrapped: RefCell::new(None),
-                });
+                self.attachment_preview = Some(Arc::new(text));
                 self.enter(mode)?;
                 Ok(true)
             }
@@ -1152,26 +1160,23 @@ impl App {
                 self.external = Some(External::Edit(job));
                 Ok(true)
             }
-            ReaderResult::RawPager {
-                text,
-                wrapped,
-                height,
-            } => {
+            ReaderResult::RawPager { text, page } => {
                 ensure!(
                     matches!(pending.target, ReadTarget::RawPager),
                     "received unexpected raw message"
                 );
                 let viewport = self.raw_viewport();
-                if viewport.0 != wrapped.width() || viewport.1 > height {
+                if viewport.0 != page.width || viewport.1 > page.prepared_rows {
                     pending.ticket = self.reader.request(ReadRequest::RawPager {
                         input: RawInput::Rewrap(text),
                         viewport,
                     })?;
                     return Ok(false);
                 }
+                self.text_preview.clear();
                 self.raw_pager = Some(text);
-                *self.wrapped_message.get_mut() = Some(wrapped);
-                self.scroll = 0;
+                self.first_body_page = Some(page);
+                self.scroll = ScrollPosition::Start(0);
                 Ok(true)
             }
             ReaderResult::MessageCommand(bytes) => {
@@ -1269,10 +1274,11 @@ impl App {
     }
 
     fn select_message(&mut self, position: usize) {
+        self.text_preview.clear();
         self.message = position;
         self.raw_pager = None;
-        self.wrapped_message.get_mut().take();
-        self.scroll = 0;
+        self.first_body_page = None;
+        self.scroll = ScrollPosition::Start(0);
     }
 
     pub fn write_results(&self) -> Receiver<WriteResult> {
@@ -1805,7 +1811,7 @@ impl App {
             Action::Sidebar => self.sidebar = !self.sidebar,
             Action::CycleReadingLayout => {
                 self.reading_layout = (self.reading_layout + 1) % generated::READING_LAYOUTS.len();
-                self.scroll = 0;
+                self.scroll = ScrollPosition::Start(0);
                 self.status = match generated::READING_LAYOUTS[self.reading_layout] {
                     ReadingLayout::Adaptive { .. } => "Adaptive reading pane",
                     ReadingLayout::Right(_) => "Reading pane on the right",
@@ -2257,7 +2263,7 @@ impl App {
             self.prefix.clear();
             self.previous.clear();
             self.mode = generated::INITIAL_MODE;
-            self.scroll = 0;
+            self.scroll = ScrollPosition::Start(0);
             return generated::enter_screen(self, self.mode);
         }
 
@@ -2329,8 +2335,9 @@ impl App {
     fn toggle_raw_pager(&mut self) -> Result<()> {
         if self.raw_pager.take().is_some() {
             self.cancel_read();
-            self.wrapped_message.get_mut().take();
-            self.scroll = 0;
+            self.text_preview.clear();
+            self.first_body_page = None;
+            self.scroll = ScrollPosition::Start(0);
         } else if matches!(self.pending_target(), Some(ReadTarget::RawPager)) {
             self.cancel_read();
             self.status = "Raw message load cancelled".into();
@@ -2569,9 +2576,10 @@ impl App {
     }
 
     fn enter(&mut self, mode: Mode) -> Result<()> {
+        self.text_preview.clear();
         self.previous.push(self.mode);
         self.mode = mode;
-        self.scroll = 0;
+        self.scroll = ScrollPosition::Start(0);
         generated::enter_screen(self, mode)
     }
 
@@ -2600,13 +2608,14 @@ impl App {
             return Ok(());
         };
         let from = std::mem::replace(&mut self.mode, previous);
+        self.text_preview.clear();
         if generated::screen(from).1 == Content::Preview {
             self.attachment_preview = None;
         }
         if from == Mode::FileTo {
             self.filing_sources.clear();
         }
-        self.scroll = 0;
+        self.scroll = ScrollPosition::Start(0);
         generated::go_back(self, from, previous)
     }
 
@@ -2616,11 +2625,9 @@ impl App {
             if self.draft.is_some() && !matches!(self.pending_target(), Some(ReadTarget::Editor)) {
                 let width = terminal::content_width(self.width, self.sidebar) as u16;
                 let height = terminal::body_height(self.height, self.prompt.is_some()) as u16;
-                self.scroll = self.draft_preview.clamp_scroll(
-                    width,
-                    height,
-                    self.scroll.saturating_add_signed(by),
-                );
+                self.scroll = self
+                    .text_preview
+                    .clamp_scroll(width, height, self.scroll.shift(by));
             }
             return;
         }
@@ -2650,7 +2657,12 @@ impl App {
                     .text_lines()
                     .len()
                     .saturating_sub(terminal::body_height(self.height, false));
-                self.scroll = self.scroll.saturating_add_signed(by).min(limit);
+                self.scroll = match self.scroll.shift(by) {
+                    ScrollPosition::Start(offset) => ScrollPosition::Start(offset.min(limit)),
+                    ScrollPosition::End(distance) => {
+                        ScrollPosition::Start(limit.saturating_sub(distance))
+                    }
+                };
                 return;
             }
         };
@@ -3039,60 +3051,57 @@ impl App {
             .collect()
     }
 
-    fn wrapped_body<T>(&self, width: u16, needed: usize, read: impl FnOnce(&[String]) -> T) -> T {
-        let reader_text = if generated::screen(self.mode).1 == Content::Preview {
-            self.attachment_preview
-                .as_ref()
-                .map(|preview| (preview.text.as_str(), &preview.wrapped, false))
-        } else if let Some(text) = &self.raw_pager {
-            Some((text.as_str(), &self.wrapped_message, true))
-        } else {
-            self.current_message().ok().and_then(|message| {
-                let cleaned = self.decoded_messages.get(&self.message)?.as_deref();
-                Some((
-                    cleaned.unwrap_or(&message.body).as_str(),
-                    &self.wrapped_message,
-                    false,
-                ))
-            })
-        };
-        let Some((text, cache, raw)) = reader_text else {
-            return read(&[]);
-        };
-        let mut cache = cache.borrow_mut();
-        if cache.as_ref().is_none_or(|body| body.width() != width) {
-            *cache = Some(if raw {
-                terminal::WrappedText::raw(width)
-            } else {
-                terminal::WrappedText::new(width)
-            });
-        }
-        let lines = cache.as_mut().expect("wrapped body").through(text, needed);
-        read(lines)
-    }
-
-    fn visible_message(&self, width: u16, height: u16) -> Vec<String> {
+    fn visible_message(&mut self, content: Content, width: u16, height: u16) -> Vec<String> {
         if self.message_loading() {
+            self.text_preview.clear();
             return vec!["Loading body…".into()];
         }
-        let height = usize::from(height);
-        self.wrapped_body(width, self.scroll.saturating_add(height), |lines| {
-            let start = self.scroll.min(lines.len().saturating_sub(height));
-            lines.iter().skip(start).take(height).cloned().collect()
-        })
+        if content == Content::Message
+            && let ScrollPosition::Start(offset) = self.scroll
+            && let Some((start, lines)) = self
+                .first_body_page
+                .as_ref()
+                .and_then(|page| page.window(width, height, offset))
+        {
+            self.text_preview.cancel();
+            self.scroll = ScrollPosition::Start(start);
+            return lines;
+        }
+        let source = if content == Content::Preview {
+            self.attachment_preview.clone().map(|text| (text, false))
+        } else if let Some(text) = &self.raw_pager {
+            Some((text.clone(), true))
+        } else {
+            self.decoded_messages
+                .get(&self.message)
+                .and_then(|cleaned| {
+                    let message = self.messages.get(self.message)?;
+                    Some((cleaned.as_ref().unwrap_or(&message.body).clone(), false))
+                })
+        };
+        let Some((text, raw)) = source else {
+            self.text_preview.clear();
+            return Vec::new();
+        };
+        if let Err(error) = self
+            .text_preview
+            .request_text(&text, raw, width, height, self.scroll)
+        {
+            self.status = format!("Could not wrap text: {error:#}");
+        }
+        self.text_preview
+            .viewport()
+            .map_or_else(Vec::new, |page| page.lines.clone())
     }
 
     fn scroll_message(&mut self, amount: isize) {
         if self.message_loading() {
             return;
         }
-        let frame = self.frame_shell();
-        let (width, height) = self.message_size(&frame);
-        let height = usize::from(height);
-        let target = self.scroll.saturating_add_signed(amount);
-        self.scroll = self.wrapped_body(width, target.saturating_add(height), |lines| {
-            target.min(lines.len().saturating_sub(height))
-        });
+        let (width, height) = self.message_size(&self.frame_shell());
+        self.scroll = self
+            .text_preview
+            .clamp_scroll(width, height, self.scroll.shift(amount));
     }
 
     fn message_size(&self, frame: &Frame) -> (u16, u16) {
@@ -3301,21 +3310,19 @@ impl App {
         let draft = self.draft.as_ref().filter(|_| {
             content == Content::Draft && !matches!(self.pending_target(), Some(ReadTarget::Editor))
         });
+        let has_draft = draft.is_some();
+        let has_reading_body = matches!(content, Content::Message | Content::Preview);
         if let Some(draft) = draft {
             let (width, height) = terminal::primary_body_size(self.width, self.height, &frame);
-            if let Err(error) = self
-                .draft_preview
-                .request(draft, width, height, self.scroll)
-            {
+            if let Err(error) = self.text_preview.request(draft, width, height, self.scroll) {
                 self.status = format!("Could not display draft: {error:#}");
             }
-        } else {
-            self.draft_preview.clear();
+        } else if !has_reading_body {
+            self.text_preview.clear();
         }
-        let has_reading_body = matches!(content, Content::Message | Content::Preview);
         if has_reading_body {
             let (width, height) = self.message_size(&frame);
-            let visible = self.visible_message(width, height);
+            let visible = self.visible_message(content, width, height);
             if let Some(split) = &mut frame.split {
                 split.lines = visible;
             } else {
@@ -3338,8 +3345,8 @@ impl App {
                 .displayed_thread()
                 .checked_sub(start)
                 .filter(|&index| index < frame.lines.len());
-        } else if draft.is_some() {
-            if let Some(viewport) = self.draft_preview.viewport() {
+        } else if has_draft {
+            if let Some(viewport) = self.text_preview.viewport() {
                 frame.lines.clone_from(&viewport.lines);
             }
         } else if !has_reading_body {
@@ -3362,7 +3369,9 @@ impl App {
             };
             frame.lines = lines;
             frame.selected = selected;
-            frame.scroll = self.scroll;
+            if let ScrollPosition::Start(offset) = self.scroll {
+                frame.scroll = offset;
+            }
         }
         let help = generated::help(self.mode)
             .iter()
@@ -3407,6 +3416,8 @@ impl App {
             }
         } else if !self.status.is_empty() {
             self.status.clone()
+        } else if has_reading_body && self.text_preview.is_loading() {
+            "Wrapping body…".into()
         } else if let Some(write) = &self.active_draft_write {
             write.label().into()
         } else if let Some(filing) = &self.active_filing {
@@ -3684,14 +3695,14 @@ mod tests {
             preparation.stage(&cancel).map(ReaderResult::Editor)
         });
         let key = |code| Input::Key(KeyEvent::new(KeyEventKind::Press, code));
-        app.scroll = 3;
+        app.scroll = ScrollPosition::Start(3);
         assert_eq!(app.update(key(KeyCode::Char('e'))), AppUpdate::Redraw);
         let cancelled = observed.recv_timeout(timeout)?;
         let ticket = app.pending_read.as_ref().unwrap().ticket;
         assert_eq!(app.update(Input::Resize(120, 30)), AppUpdate::Redraw);
         assert_eq!(app.frame().status, "Preparing editor… · Esc cancels");
         app.act(Action::Move(1))?;
-        assert_eq!(app.scroll, 3);
+        assert_eq!(app.scroll, ScrollPosition::Start(3));
         assert_eq!(app.update(key(KeyCode::Esc)), AppUpdate::Redraw);
         assert!(cancelled.is_cancelled());
         assert_eq!(app.frame().status, "Editor preparation cancelled");
@@ -3916,10 +3927,14 @@ fn prepare_viewport(
     text: &str,
     height: u16,
     cancel: &Cancellation,
-) -> Result<terminal::WrappedText> {
+) -> Result<FirstBodyPage> {
     wrapped.through_while(text, usize::from(height), || !cancel.is_cancelled());
     ensure!(!cancel.is_cancelled(), "cancelled");
-    Ok(wrapped)
+    Ok(FirstBodyPage {
+        width: wrapped.width(),
+        prepared_rows: height,
+        lines: wrapped.into_rows(),
+    })
 }
 
 fn select_sender(

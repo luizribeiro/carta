@@ -379,11 +379,16 @@ impl WrappedText {
         self.width
     }
 
-    /// Reuse the same text until replacing this cache. Non-raw text must be terminal-safe.
-    pub fn through(&mut self, text: &str, needed: usize) -> &[String] {
+    pub fn into_rows(self) -> Vec<String> {
+        self.rows
+    }
+
+    #[cfg(test)]
+    fn through(&mut self, text: &str, needed: usize) -> &[String] {
         self.through_while(text, needed, || true)
     }
 
+    /// Reuse the same text until replacing this cache. Non-raw text must be terminal-safe.
     pub fn through_while(
         &mut self,
         text: &str,

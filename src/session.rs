@@ -17,8 +17,8 @@ enum Event {
     Reader(LoadResult<ReaderResult>),
     OutgoingAttachment(LoadResult<OutgoingAttachment>),
     OutgoingAttachmentWorkerStopped,
-    DraftPreview(PreviewResult),
-    DraftPreviewWorkerStopped,
+    TextPreview(PreviewResult),
+    TextPreviewWorkerStopped,
     Write(WriteResult),
     Closed,
 }
@@ -87,7 +87,7 @@ fn drive(mut app: App, inputs: Receiver<Input>, updates: Sender<Update>) -> App 
     let mailboxes = app.mailbox_results();
     let readers = app.reader_results();
     let mut attachments = Some(app.outgoing_attachment_results());
-    let mut drafts = Some(app.draft_preview_results());
+    let mut previews = Some(app.text_preview_results());
     let writes = app.write_results();
     let _ = updates.force_send(Update::Continue(app.frame()));
     smol::block_on(async {
@@ -105,18 +105,18 @@ fn drive(mut app: App, inputs: Receiver<Input>, updates: Sender<Update>) -> App 
                 }
             };
             let write = async { writes.recv().await.map_or(Event::Closed, Event::Write) };
-            let draft = async {
-                match &drafts {
+            let preview = async {
+                match &previews {
                     Some(results) => results
                         .recv()
                         .await
-                        .map_or(Event::DraftPreviewWorkerStopped, Event::DraftPreview),
+                        .map_or(Event::TextPreviewWorkerStopped, Event::TextPreview),
                     None => std::future::pending().await,
                 }
             };
             let background = smol::future::race(
                 smol::future::race(mailbox, thread),
-                smol::future::race(write, smol::future::race(attachment, draft)),
+                smol::future::race(write, smol::future::race(attachment, preview)),
             );
             let update = match smol::future::race(input, background).await {
                 Event::Input(input) => apply_inputs(input, &inputs, |input| app.update(input)),
@@ -127,10 +127,10 @@ fn drive(mut app: App, inputs: Receiver<Input>, updates: Sender<Update>) -> App 
                     attachments = None;
                     app.outgoing_attachment_worker_stopped()
                 }
-                Event::DraftPreview(result) => app.draft_preview_loaded(result),
-                Event::DraftPreviewWorkerStopped => {
-                    drafts = None;
-                    app.draft_preview_worker_stopped()
+                Event::TextPreview(result) => app.text_preview_loaded(result),
+                Event::TextPreviewWorkerStopped => {
+                    previews = None;
+                    app.text_preview_worker_stopped()
                 }
                 Event::Write(result) => app.write_finished(result),
                 Event::Closed => break,
