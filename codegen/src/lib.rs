@@ -269,6 +269,7 @@ pub enum Action {
     TagThread,
     TargetTagged,
     ToggleTag(&'static str, &'static [&'static str]),
+    ClearReviewTag,
     StageMove {
         tag: &'static str,
         remove: &'static [&'static str],
@@ -357,6 +358,7 @@ pub enum Condition {
     HasDraft,
     LoadingMailbox,
     SplitReader,
+    TagReview,
 }
 
 #[derive(Clone, Copy, Debug)]

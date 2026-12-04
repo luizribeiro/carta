@@ -579,15 +579,21 @@ pub const BINDINGS: &[Binding] = &[
         }],
         "Stage trash",
     ),
-    binding(
-        MAIL,
-        &[C('!')],
-        &[A::ToggleTag(
-            "spam-review",
-            &["to-archive", "to-trash", "unread"],
-        )],
-        "Flag for spam review",
-    ),
+    Binding {
+        alternative: Some(Alternative {
+            when: Condition::TagReview,
+            actions: &[A::ClearReviewTag],
+        }),
+        ..binding(
+            MAIL,
+            &[C('!')],
+            &[A::ToggleTag(
+                "spam-review",
+                &["to-archive", "to-trash", "unread"],
+            )],
+            "Toggle spam review flag",
+        )
+    },
     binding(
         MAIL,
         &[C('A')],

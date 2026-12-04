@@ -561,6 +561,7 @@ fn condition_tokens(condition: Condition) -> TokenStream {
         Condition::HasDraft => quote!(Condition::HasDraft),
         Condition::LoadingMailbox => quote!(Condition::LoadingMailbox),
         Condition::SplitReader => quote!(Condition::SplitReader),
+        Condition::TagReview => quote!(Condition::TagReview),
     }
 }
 

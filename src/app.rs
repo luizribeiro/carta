@@ -498,6 +498,7 @@ enum TagOperation {
     Stage(TagToggle<'static>),
     Toggle(TagToggle<'static>),
     Unread,
+    ClearReviewTag(&'static str),
 }
 
 struct TagJob {
@@ -1914,6 +1915,12 @@ impl App {
             Action::ToggleTag(tag, remove) => {
                 self.queue_triage(TagOperation::Toggle(TagToggle { tag, remove }))?;
             }
+            Action::ClearReviewTag => {
+                let Some(Review::Tag(tag)) = self.mailboxes[self.mailbox].review else {
+                    anyhow::bail!("Open a tag review to clear its flag");
+                };
+                self.queue_triage(TagOperation::ClearReviewTag(tag))?;
+            }
             Action::StageMove { tag, remove } => {
                 self.queue_triage(TagOperation::Stage(TagToggle { tag, remove }))?;
             }
@@ -2523,6 +2530,9 @@ impl App {
                     && generated::screen(self.mode).1 == Content::Message
                     && !self.showing_raw()
                     && self.split_message("", Vec::new()).is_some()
+            }
+            Condition::TagReview => {
+                matches!(self.mailboxes[self.mailbox].review, Some(Review::Tag(_)))
             }
             Condition::AttachmentMime(mime) => self
                 .attachments
@@ -3604,6 +3614,7 @@ fn changes_mail(action: Action) -> bool {
         action,
         Action::ToggleTag(..)
             | Action::StageMove { .. }
+            | Action::ClearReviewTag
             | Action::ToggleUnread
             | Action::Reindex
             | Action::ApplyMoves { .. }
@@ -3641,6 +3652,7 @@ fn waits_for_tag_updates(action: Action) -> bool {
             action,
             Action::ToggleTag(..)
                 | Action::StageMove { .. }
+                | Action::ClearReviewTag
                 | Action::ToggleUnread
                 | Action::ApplyMoves { .. }
                 | Action::Sync { .. }
@@ -3690,6 +3702,12 @@ fn run_tag_job(
         ),
         TagOperation::Toggle(toggle) => {
             mail_moves::toggle_tags(backend, &ids, inbox, toggle, changes)
+        }
+        TagOperation::ClearReviewTag(tag) => {
+            for id in ids {
+                TagDelta::remove(tag).write(backend, &id, changes)?;
+            }
+            Ok(())
         }
         TagOperation::Unread => mail_moves::toggle_tags(
             backend,

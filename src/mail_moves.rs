@@ -62,7 +62,7 @@ impl TagDelta {
         }
     }
 
-    fn write(
+    pub(crate) fn write(
         self,
         backend: &Backend,
         id: &str,
