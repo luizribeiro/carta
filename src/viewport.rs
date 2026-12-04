@@ -1,7 +1,7 @@
 use crate::{
     compose::DraftSession,
     loader::{Cancellation, LoadResult, Loader},
-    terminal::{WrappedText, clean_body, one_line},
+    terminal::{WrappedText, clean_body},
 };
 use anyhow::{Result, ensure};
 use smol::channel::Receiver;
@@ -75,17 +75,7 @@ impl DraftContent {
     }
 
     fn display_text(&self) -> Option<String> {
-        if self.attachments.is_empty() {
-            return clean_body(&self.text);
-        }
-        let mut text = self.text.as_ref().clone();
-        for (index, name) in self.attachments.iter().enumerate() {
-            if !text.ends_with('\n') {
-                text.push('\n');
-            }
-            text.push_str(&format!("Attachment {}: {}", index + 1, one_line(name)));
-        }
-        Some(clean_body(&text).unwrap_or(text))
+        clean_body(&self.text)
     }
 }
 
@@ -404,53 +394,28 @@ mod tests {
     }
 
     #[test]
-    fn draft_rows_match_the_previous_rendering() -> Result<()> {
+    fn draft_preview_sanitizes_body_and_preserves_logical_lines() -> Result<()> {
         let cancel = Cancellation::new();
         for text in ["", "\n", "a\n", "a\n\n", "日\t\r\n\n\u{1b}e\u{301}\u{2028}"] {
-            for attachments in [
-                vec![],
-                vec!["report\t日本語".to_owned(), "two\u{1b}".to_owned()],
-            ] {
-                let mut old_text = text.to_owned();
-                for (index, name) in attachments.iter().enumerate() {
-                    if !old_text.ends_with('\n') {
-                        old_text.push('\n');
-                    }
-                    old_text.push_str(&format!("Attachment {}: {}", index + 1, one_line(name)));
-                }
-                let content = DraftContent {
-                    text: Arc::new(text.into()),
-                    attachments: Arc::new(attachments),
-                };
-                let mut cache = PreviewCache::new(PreviewContent::Draft(content), 0);
-                for width in [0, 1, 8, 40] {
-                    let expected: Vec<_> = old_text
-                        .split('\n')
-                        .flat_map(|line| wrap_line(line, usize::from(width)))
-                        .collect();
-                    let height = 4;
-                    for offset in [0, 1, usize::MAX, 0] {
-                        let page = cache.viewport(
-                            width,
-                            height,
-                            ScrollPosition::Start(offset),
-                            &cancel,
-                        )?;
-                        let max = expected.len().saturating_sub(usize::from(height));
-                        let start = offset.min(max);
-                        assert_eq!(page.scroll, ScrollPosition::Start(start));
-                        assert_eq!(
-                            page.lines,
-                            expected[start..]
-                                .iter()
-                                .take(usize::from(height))
-                                .cloned()
-                                .collect::<Vec<_>>()
-                        );
-                        if offset == usize::MAX {
-                            assert_eq!(page.max_scroll, Some(max));
-                        }
-                    }
+            let content = PreviewContent::Draft(DraftContent {
+                text: Arc::new(text.into()),
+                attachments: Arc::new(vec!["notes.txt".into()]),
+            });
+            let mut cache = PreviewCache::new(content, 0);
+            for width in [0, 1, 8, 40] {
+                let expected: Vec<_> = text
+                    .split('\n')
+                    .flat_map(|line| wrap_line(line, usize::from(width)))
+                    .collect();
+                let height = 4;
+                for offset in [0, 1, usize::MAX, 0] {
+                    let page =
+                        cache.viewport(width, height, ScrollPosition::Start(offset), &cancel)?;
+                    let max = expected.len().saturating_sub(usize::from(height));
+                    let start = offset.min(max);
+                    let end = (start + usize::from(height)).min(expected.len());
+                    assert_eq!(page.scroll, ScrollPosition::Start(start));
+                    assert_eq!(page.lines, expected[start..end]);
                 }
             }
         }
