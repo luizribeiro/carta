@@ -454,7 +454,9 @@ fn validate_lifecycle(actions: &[Action], views: &BTreeSet<&str>) -> Result<()> 
 fn validate_actions(actions: &[Action], views: &BTreeSet<&str>) -> Result<()> {
     for (index, action) in actions.iter().enumerate() {
         match action {
-            Action::View(id) => ensure!(views.contains(id), "unknown mailbox {id}"),
+            Action::View(id) | Action::Sync { idle_view: id } => {
+                ensure!(views.contains(id), "unknown mailbox {id}")
+            }
             Action::PrepareDraft { sender, .. } => {
                 ensure!(!sender.is_empty(), "draft has no sender rules")
             }
@@ -565,6 +567,7 @@ fn action_tokens(action: &Action) -> TokenStream {
             quote!(Action::Send { sent_copy: #folder })
         }
         Action::Status(message) => quote!(Action::Status(#message)),
+        Action::Sync { idle_view } => quote!(Action::Sync { idle_view: #idle_view }),
         Action::SyncIndex { context } => quote!(Action::SyncIndex { context: #context }),
         Action::SkipOnBack(mode) => {
             let mode = unit(quote!(Mode), mode);
@@ -764,6 +767,25 @@ mod tests {
         assert!(timed.contains("Mode::Index => app.act(Action::Refresh)"));
         assert!(!timed.contains("Mode::Pager"));
         assert!(!timed.contains("Action::Reindex"));
+    }
+
+    #[test]
+    fn sync_requires_a_declared_completion_mailbox() {
+        let binding = Binding {
+            actions: &[Action::Sync {
+                idle_view: "missing",
+            }],
+            ..FIRST
+        };
+        let error = generate(&fixture(&screens(), &prompts(), &[binding])).unwrap_err();
+        assert_eq!(error.to_string(), "unknown mailbox missing");
+
+        let binding = Binding {
+            actions: &[Action::Sync { idle_view: "index" }],
+            ..FIRST
+        };
+        let source = generate(&fixture(&screens(), &prompts(), &[binding])).unwrap();
+        assert!(source.contains("app.act(Action::Sync { idle_view: \"index\" })"));
     }
 
     #[test]

@@ -1,4 +1,5 @@
 use anyhow::{Context, Result, bail, ensure};
+use smol::io::AsyncReadExt;
 use std::fs::{self, DirBuilder};
 use std::io::{self, Read, Seek, Write};
 use std::path::{Path, PathBuf};
@@ -457,12 +458,124 @@ pub fn pipe_with_notmuch_config(
     input: &[u8],
     config: Option<&Path>,
 ) -> Result<Vec<u8>> {
+    pipe_command(&mut mail_command(program, args, config), input)
+}
+
+fn mail_command(program: &str, args: &[String], config: Option<&Path>) -> Command {
     let mut command = Command::new(program);
     command.args(args);
     if let Some(config) = config {
         command.env("NOTMUCH_CONFIG", config);
     }
-    pipe_command(&mut command, input)
+    command
+}
+
+pub fn run_mail_hook(command: &[String], config: Option<&Path>) -> Result<()> {
+    let (program, args) = command
+        .split_first()
+        .context("mail hook command is empty")?;
+    let label = hook_excerpt(program.as_bytes());
+    let mut child = smol::process::Command::from(mail_command(program, args, config))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("start mail hook {label}"))?;
+    let mut stderr = child
+        .stderr
+        .take()
+        .expect("requested mail hook stderr pipe");
+    let mut diagnostics = Vec::with_capacity(HOOK_TAIL_BYTES);
+    let status = smol::block_on(async {
+        enum Progress {
+            Exited(io::Result<std::process::ExitStatus>),
+            Drained(io::Result<()>),
+        }
+        let mut wait = std::pin::pin!(child.status());
+        match smol::future::race(async { Progress::Exited(wait.as_mut().await) }, async {
+            Progress::Drained(drain_hook_stderr(&mut stderr, &mut diagnostics).await)
+        })
+        .await
+        {
+            Progress::Exited(status) => {
+                if status.as_ref().is_ok_and(|status| !status.success()) {
+                    // Descendants can inherit stderr after the command has exited.
+                    let mut buffer = [0; HOOK_TAIL_BYTES];
+                    for _ in 0..256 {
+                        let Some(Ok(count)) =
+                            smol::future::poll_once(stderr.read(&mut buffer)).await
+                        else {
+                            break;
+                        };
+                        if count == 0 {
+                            break;
+                        }
+                        append_hook_tail(&mut diagnostics, &buffer[..count]);
+                    }
+                }
+                status.with_context(|| format!("wait for mail hook {label}"))
+            }
+            Progress::Drained(drain) => {
+                drop(stderr);
+                let status = wait
+                    .await
+                    .with_context(|| format!("wait for mail hook {label}"))?;
+                drain.with_context(|| format!("read mail hook {label} stderr ({status})"))?;
+                Ok(status)
+            }
+        }
+    })?;
+    if !status.success() {
+        let excerpt = hook_excerpt(&diagnostics);
+        if excerpt.is_empty() {
+            bail!("mail hook {label} failed ({status})");
+        }
+        bail!("mail hook {label} failed ({status}): {excerpt}");
+    }
+    Ok(())
+}
+
+const HOOK_TAIL_BYTES: usize = 4096;
+
+async fn drain_hook_stderr(
+    stderr: &mut smol::process::ChildStderr,
+    tail: &mut Vec<u8>,
+) -> io::Result<()> {
+    let mut buffer = [0; HOOK_TAIL_BYTES];
+    loop {
+        let count = match stderr.read(&mut buffer).await {
+            Ok(0) => return Ok(()),
+            Ok(count) => count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        append_hook_tail(tail, &buffer[..count]);
+        smol::future::yield_now().await;
+    }
+}
+
+fn append_hook_tail(tail: &mut Vec<u8>, bytes: &[u8]) {
+    let discard = (tail.len() + bytes.len()).saturating_sub(HOOK_TAIL_BYTES);
+    tail.drain(..discard);
+    tail.extend_from_slice(bytes);
+}
+
+fn hook_excerpt(bytes: &[u8]) -> String {
+    const CHARACTERS: usize = 320;
+    let text = String::from_utf8_lossy(bytes);
+    let text: String = text.chars()
+        .filter(|&ch| {
+            (ch.is_whitespace() || !ch.is_control())
+                && !matches!(ch, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
+        .collect();
+    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if let Some((index, _)) = line.char_indices().rev().nth(CHARACTERS - 1)
+        && index != 0
+    {
+        return format!("…{}", &line[index..]);
+    }
+    line
 }
 
 #[derive(Debug)]
@@ -556,6 +669,75 @@ fn run_command(command: &mut Command) -> Result<()> {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    #[cfg(unix)]
+    fn mail_hook_preserves_arguments_and_child_config_with_closed_stdin() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let config = root.path().join("explicit notmuch config");
+        let recording = root.path().join("recorded arguments");
+        let argument = "spaces and literal $(printf substitution)";
+        let parent_config = std::env::var_os("NOTMUCH_CONFIG");
+        let command = vec![
+            "sh".into(),
+            "-c".into(),
+            r#"if IFS= read -r line; then exit 19; fi
+                [ "$NOTMUCH_CONFIG" = "$1" ] || exit 20
+                printf '%s' "$2" > "$3"
+                printf 'discarded standard output'
+                printf 'success diagnostics' >&2"#
+                .into(),
+            "test".into(),
+            config.to_string_lossy().into_owned(),
+            argument.into(),
+            recording.to_string_lossy().into_owned(),
+        ];
+
+        run_mail_hook(&command, Some(&config))?;
+        assert_eq!(fs::read_to_string(recording)?, argument);
+        assert_eq!(std::env::var_os("NOTMUCH_CONFIG"), parent_config);
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn mail_hook_drains_large_stderr_and_reports_only_a_safe_tail() {
+        let command = [
+            "sh".into(),
+            "-c".into(),
+            r#"printf 'discarded stdout: hidden'
+                printf 'discarded stderr prefix: hidden\n' >&2
+                i=0
+                while [ "$i" -lt 128 ]; do
+                    printf '%01024d' 0 >&2
+                    i=$((i+1))
+                done
+                printf '\nfinal\r\ndiagnostic\033\007\n' >&2
+                exit 23"#
+                .into(),
+        ];
+        let message = run_mail_hook(&command, None).unwrap_err().to_string();
+        assert!(message.contains("exit status: 23"), "{message}");
+        assert!(message.ends_with("final diagnostic"), "{message}");
+        assert!(!message.contains("hidden"));
+        assert!(!message.chars().any(char::is_control));
+        assert!(message.chars().count() < 380);
+        assert_eq!(hook_excerpt("a\u{202e}b\u{2028}c".as_bytes()), "ab c");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn mail_hook_reports_exit_without_waiting_for_inherited_stderr() {
+        let command = [
+            "sh".into(),
+            "-c".into(),
+            "sleep 5 >&2 & printf 'direct child error' >&2; exit 19".into(),
+        ];
+        let started = std::time::Instant::now();
+        let error = run_mail_hook(&command, None).unwrap_err().to_string();
+        assert!(error.ends_with("direct child error"), "{error}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(3));
+    }
 
     #[test]
     fn browser_opener_accepts_only_web_urls() {

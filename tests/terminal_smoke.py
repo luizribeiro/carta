@@ -35,6 +35,8 @@ FIXTURE_URL = "https://example.test/carta/fixture?mode=links"
 PROJECT_SUBJECT = "Unconfigured Projects fixture thread"
 RESEARCH_SUBJECT = "Research fixture thread created during the session"
 SYNC_SUBJECT = "Message delivered by the synthetic sync command"
+SYNC_FAILURE = "Fixture IMAP authentication failed"
+REINDEX_FAILURE = "Fixture Notmuch database write failed"
 REFRESH_SUBJECT = "Message found by timed read-only refresh"
 SECOND_BODY = "Second account fixture body"
 DUPLICATE_BODY = "First account copy of second message"
@@ -120,7 +122,7 @@ def create_fixture(
         move = json.dumps(create_archive_hook(work, duplicate=duplicate))
         settings.append(f"move_command = {move}")
     if sync:
-        command = json.dumps(create_sync_hook(work, notmuch_config))
+        command = json.dumps(create_sync_hook(work, notmuch_config, sync))
         settings.append(f"sync_command = {command}")
     account_tables = []
     for name, address in accounts.items():
@@ -411,7 +413,7 @@ assert not originals and seen["archive_exists"]
     return [sys.executable, str(hook), "duplicate" if duplicate else "single"]
 
 
-def create_sync_hook(work, notmuch_config):
+def create_sync_hook(work, notmuch_config, mode):
     incoming = work / "remote-fixture"
     create_maildir(incoming)
     write_message(
@@ -420,19 +422,31 @@ def create_sync_hook(work, notmuch_config):
     )
     hook = work / "fixture-sync.py"
     hook.write_text(
-        """import os
+        f"""import os
 from pathlib import Path
 import shutil
 import sys
+import time
 
 actual_config = os.environ.get("NOTMUCH_CONFIG")
 with Path("sync-calls").open("a") as calls:
     calls.write(repr(actual_config) + "\\n")
 assert actual_config == sys.argv[1]
+time.sleep(0.2)
+if {mode!r} == "hook-failure":
+    print({SYNC_FAILURE!r}, file=sys.stderr, flush=True)
+    raise SystemExit(23)
 source = Path("remote-fixture") / "new" / "synced"
 target = Path("mail") / "one" / "Inbox" / "new" / "synced"
 with source.open("rb") as incoming, target.open("xb") as received:
     shutil.copyfileobj(incoming, received)
+if {mode!r} == "gated":
+    Path("sync-waiting").touch()
+    deadline = time.monotonic() + 15
+    while not Path("release-sync").exists():
+        if time.monotonic() >= deadline:
+            raise SystemExit("sync fixture did not receive release marker")
+        time.sleep(0.02)
 """,
         encoding="utf-8",
     )
@@ -441,6 +455,7 @@ with source.open("rb") as incoming, target.open("xb") as received:
 
 def watch_notmuch(
     work, env, *, delay_query=None, delay_show=None, hold_tag=None, stream_query=None, hold_body=None,
+    fail_reindex=False,
 ):
     real_notmuch = shutil.which("notmuch", path=env["PATH"])
     if real_notmuch is None:
@@ -478,6 +493,9 @@ if "show" in arguments and "--part=0" in arguments and {hold_body!r} in argument
         if time.monotonic() >= deadline:
             raise SystemExit("body fixture did not receive release marker")
         time.sleep(0.02)
+if {fail_reindex!r} and "new" in arguments:
+    print({REINDEX_FAILURE!r}, file=sys.stderr, flush=True)
+    raise SystemExit(24)
 command = [{real_notmuch!r}, *arguments]
 if "search" in arguments and "--output=summary" in arguments and {stream_query!r} in arguments:
     result = subprocess.run(command, check=True, capture_output=True, timeout=5)
@@ -1129,28 +1147,137 @@ def exercise_background_read_mark(terminal, open_key, work, env, log):
     terminal.expect(LEAVE_SCREEN, after=start)
 
 
-def exercise_sync(terminal, work, env):
+def begin_sync(terminal):
     terminal.expect(ENTER_SCREEN, "Carta · Inbox · 2 threads", DECOY_SUBJECT, THREAD_SUBJECT)
-    expect_count(env, "id:synced@example.test", 0)
     start = len(terminal.output)
     terminal.send("gP")
     terminal.expect("Carta · two · Inbox · 1 threads", after=start)
-
-    start = len(terminal.output)
+    started = len(terminal.output)
     terminal.send("\x12")
-    terminal.expect(
-        LEAVE_SCREEN, "Carta · Synchronizing mail", ENTER_SCREEN,
-        "Carta · Inbox · 3 threads", SYNC_SUBJECT,
-        after=start,
-    )
-    expect_count(env, 'id:synced@example.test AND folder:"one/Inbox"', 1)
+    terminal.expect("Synchronizing mail…", after=started, timeout=3)
+    return started
+
+
+def verify_sync_calls(work, env, log, reindexes):
     calls = (work / "sync-calls").read_text().splitlines()
     if calls != [repr(env["NOTMUCH_CONFIG"])]:
         raise AssertionError(f"Expected one sync with the configured Notmuch path, got {calls!r}")
+    attempted = sum("new" in call for call in notmuch_calls(log))
+    if attempted != reindexes:
+        raise AssertionError(f"Expected {reindexes} reindex attempts, got {attempted}")
 
+
+def exit_after_background_sync(terminal, started):
+    if LEAVE_SCREEN in terminal.output[started:] or ENTER_SCREEN in terminal.output[started:]:
+        raise AssertionError("Background sync handed off the terminal")
     start = len(terminal.output)
     terminal.send("q")
     terminal.expect(LEAVE_SCREEN, after=start)
+
+
+def exercise_sync(terminal, work, env, log):
+    expect_count(env, "id:synced@example.test", 0)
+    started = begin_sync(terminal)
+    terminal.expect("Carta · Inbox · 3 threads", SYNC_SUBJECT, after=started)
+    expect_count(env, 'id:synced@example.test AND folder:"one/Inbox"', 1)
+    verify_sync_calls(work, env, log, reindexes=1)
+    exit_after_background_sync(terminal, started)
+
+
+def exercise_gated_sync(terminal, open_key, work, env, log):
+    started = begin_sync(terminal)
+    waiting = work / "sync-waiting"
+    deadline = time.monotonic() + 3
+    while not waiting.exists():
+        if time.monotonic() >= deadline:
+            raise AssertionError("The fake sync did not pause at its release marker")
+        time.sleep(0.02)
+    expect_count(env, "id:synced@example.test", 0)
+    verify_sync_calls(work, env, log, reindexes=0)
+
+    physical = "Carta · one · Inbox · 2 threads"
+    start = len(terminal.output)
+    terminal.send("gG")
+    terminal.expect(physical, DECOY_SUBJECT, after=start, timeout=3)
+    start = len(terminal.output)
+    terminal.send("\x12")
+    terminal.expect("Mail sync already running", after=start, timeout=3)
+    start = len(terminal.output)
+    terminal.send("$")
+    terminal.expect("Mail sync is running", after=start, timeout=3)
+    start = len(terminal.output)
+    terminal.send("q")
+    terminal.expect("Mail sync is running. Quit after it finishes", after=start, timeout=3)
+
+    start = len(terminal.output)
+    terminal.send("j" + open_key)
+    terminal.expect("Carta · Message", "Message 1/1", FIRST_BODY, after=start, timeout=3)
+    start = len(terminal.output)
+    terminal.send("L")
+    terminal.expect("Carta · Links", FIXTURE_URL, after=start, timeout=3)
+    start = len(terminal.output)
+    terminal.send("q")
+    terminal.expect("Carta · Message", FIRST_BODY, after=start, timeout=3)
+    start = len(terminal.output)
+    terminal.resize(108, 27)
+    terminal.expect("Carta · Message", FIRST_BODY, after=start, timeout=3)
+    start = len(terminal.output)
+    terminal.send("e")
+    terminal.expect("Mail sync is running", after=start, timeout=3)
+
+    stage = scoped_move_tag("one/Inbox", "to-archive")
+    expect_count(env, f"id:first@example.test AND tag:{stage}", 0)
+    expect_count(env, "id:first@example.test AND tag:unread", 1)
+    expect_count(env, "id:synced@example.test", 0)
+    verify_sync_calls(work, env, log, reindexes=0)
+    before_release = notmuch_calls(log)
+    if any("tag" in call for call in before_release):
+        raise AssertionError("A tag mutation started before the sync was released")
+
+    start = len(terminal.output)
+    (work / "release-sync").touch()
+    terminal.expect("Mail synchronized", after=start)
+    expect_count(env, 'id:synced@example.test AND folder:"one/Inbox"', 1)
+    expect_count(env, "id:first@example.test AND tag:unread", 0)
+    expect_count(env, f"id:first@example.test AND tag:{stage}", 0)
+    calls = notmuch_calls(log)[len(before_release):]
+    mutation_order = [
+        "reindex" if "new" in call else "mark-read"
+        for call in calls
+        if "new" in call or ("tag" in call and "-unread" in call)
+    ]
+    if mutation_order != ["reindex", "mark-read"]:
+        raise AssertionError(f"Sync and read-state writes ran out of order: {mutation_order!r}")
+    if "Carta · Inbox · 3 threads".encode() in terminal.output[start:]:
+        raise AssertionError("Finishing sync replaced the browsed physical mailbox")
+
+    start = len(terminal.output)
+    terminal.resize(110, 28)
+    terminal.expect("Carta · Message", FIRST_BODY, SYNC_SUBJECT, after=start)
+    start = len(terminal.output)
+    terminal.send("q")
+    terminal.expect("Carta · one · Inbox · 3 threads", after=start)
+    verify_sync_calls(work, env, log, reindexes=1)
+    exit_after_background_sync(terminal, started)
+
+
+def exercise_failed_sync(terminal, work, env, log, *, fail_reindex):
+    terminal.expect(ENTER_SCREEN, "Carta · Inbox · 2 threads")
+    start = len(terminal.output)
+    terminal.resize(200, 26)
+    terminal.expect("Carta · Inbox · 2 threads", after=start)
+    started = begin_sync(terminal)
+    phase = "Mail synchronized but reindexing failed" if fail_reindex else "Mail sync failed"
+    error = REINDEX_FAILURE if fail_reindex else SYNC_FAILURE
+    terminal.expect(phase, error, after=started)
+    expect_count(env, "id:synced@example.test", 0)
+    file_delivered = (work / "mail" / "one" / "Inbox" / "new" / "synced").is_file()
+    if file_delivered != fail_reindex:
+        raise AssertionError("The failure fixture delivered mail at the wrong stage")
+    if "Carta · Inbox · 3 threads".encode() in terminal.output[started:]:
+        raise AssertionError("A failed sync displayed the success mailbox")
+    verify_sync_calls(work, env, log, reindexes=int(fail_reindex))
+    exit_after_background_sync(terminal, started)
 
 
 def exercise_archive(terminal, open_key, work, env):
@@ -1935,15 +2062,22 @@ def main():
             )
             verify_sent(work, outbound=True)
     if args.exercise_sync:
-        with tempfile.TemporaryDirectory(prefix="carta-smoke-sync-") as directory:
-            work = Path(directory)
-            profile, env = create_fixture(work, sync=True)
-            launch_env = dict(env, NOTMUCH_CONFIG=str(work / "unused-notmuch.ini"))
-            smoke(
-                binary, work, profile, launch_env,
-                lambda terminal: exercise_sync(terminal, work, env),
-                writable=True,
-            )
+        for mode in ("healthy", "gated", "hook-failure", "reindex-failure"):
+            with tempfile.TemporaryDirectory(prefix=f"carta-smoke-sync-{mode}-") as directory:
+                work = Path(directory)
+                profile, env = create_fixture(work, archive=mode == "gated", sync=mode)
+                fail_reindex = mode == "reindex-failure"
+                launch_env, log = watch_notmuch(work, env, fail_reindex=fail_reindex)
+                launch_env["NOTMUCH_CONFIG"] = str(work / "unused-notmuch.ini")
+                if mode == "gated":
+                    scenario = lambda terminal: exercise_gated_sync(terminal, args.open_key, work, env, log)
+                elif mode == "healthy":
+                    scenario = lambda terminal: exercise_sync(terminal, work, env, log)
+                else:
+                    scenario = lambda terminal: exercise_failed_sync(
+                        terminal, work, env, log, fail_reindex=fail_reindex,
+                    )
+                smoke(binary, work, profile, launch_env, scenario, writable=True)
     if args.exercise_refresh:
         with tempfile.TemporaryDirectory(prefix="carta-smoke-refresh-") as directory:
             work = Path(directory)

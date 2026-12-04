@@ -1,5 +1,5 @@
 use crate::{
-    app::{App, MarkedRead, ReaderResult},
+    app::{App, ReaderResult, WriteResult},
     backend::Row,
     config::Config,
     loader::LoadResult,
@@ -13,7 +13,7 @@ enum Event {
     Input(Input),
     Mailbox(LoadResult<Vec<Row>>),
     Reader(LoadResult<ReaderResult>),
-    MarkedRead(MarkedRead),
+    Write(WriteResult),
     Closed,
 }
 
@@ -80,25 +80,20 @@ pub fn run(
 fn drive(mut app: App, inputs: Receiver<Input>, updates: Sender<Update>) -> App {
     let mailboxes = app.mailbox_results();
     let readers = app.reader_results();
-    let read_marks = app.read_mark_results();
+    let writes = app.write_results();
     let _ = updates.try_send(Update::Continue(app.frame()));
     smol::block_on(async {
         loop {
             let input = async { inputs.recv().await.map_or(Event::Closed, Event::Input) };
             let mailbox = async { mailboxes.recv().await.map_or(Event::Closed, Event::Mailbox) };
             let thread = async { readers.recv().await.map_or(Event::Closed, Event::Reader) };
-            let mark = async {
-                read_marks
-                    .recv()
-                    .await
-                    .map_or(Event::Closed, Event::MarkedRead)
-            };
-            let background = smol::future::race(smol::future::race(mailbox, thread), mark);
+            let write = async { writes.recv().await.map_or(Event::Closed, Event::Write) };
+            let background = smol::future::race(smol::future::race(mailbox, thread), write);
             let update = match smol::future::race(input, background).await {
                 Event::Input(input) => app.update(input),
                 Event::Mailbox(result) => app.mailbox_loaded(result),
                 Event::Reader(result) => app.reader_loaded(result),
-                Event::MarkedRead(mark) => app.read_mark_finished(mark),
+                Event::Write(result) => app.write_finished(result),
                 Event::Closed => break,
             };
             let finished = matches!(update, Update::Exit | Update::Suspend);

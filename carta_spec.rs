@@ -560,7 +560,7 @@ pub const BINDINGS: &[Binding] = &[
     binding(
         MAIL,
         &[Ctrl('r')],
-        &[A::Sync, A::Reindex, A::View("inbox")],
+        &[A::Sync { idle_view: "inbox" }],
         "Synchronize mail",
     ),
     binding(

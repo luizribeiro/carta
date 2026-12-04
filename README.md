@@ -55,10 +55,11 @@ absolute Notmuch config and Maildir root, the folders relative to that root,
 and the transport for each account. Command arrays take an executable and its
 individual arguments. Use `~/` in the executable path for a helper installed in
 your home directory. Keep credentials in the tools' own configuration.
-Set the sync command to the wrapper you already use, such as `mailsync`. The
-sample uses `mbsync -a` for an existing mbsync configuration. Carta reindexes
-after either command. Include any local classification hooks in your wrapper
-if your setup relies on them.
+Set the sync command to a noninteractive executable such as your existing
+`mailsync` wrapper. The sample uses `mbsync -a` with an existing mbsync
+configuration. The command should finish its Maildir updates before it exits.
+Carta reindexes after a successful exit. Include any local classification hooks
+your setup relies on in that executable.
 
 ```sh
 nix develop
@@ -92,9 +93,11 @@ With writes enabled, `e`, `#`, and `!` stage archive, trash, and spam review.
 Archive and trash marks name a physical Inbox. If a message appears in two
 account inboxes, open the intended account Inbox to stage its copy. `A` applies
 explicit moves first and then runs the configured automatic move command.
-`Ctrl-R` runs the configured sync command, and `l` files the selected copy
-directly. Carta still reads legacy archive and trash tags when only one account
-Inbox contains the message.
+`Ctrl-R` runs sync in the background. You can keep reading while sync runs, and
+mail writes are available again after reindexing. Carta returns to Inbox after
+an idle sync or refreshes the view you continued using. Use `l` to file the
+selected copy directly. Carta reads legacy archive and trash tags when only
+one account Inbox contains the message.
 `c` opens the external editor for a new message. In Compose, use `a` to attach
 a file, `x` to remove an attachment, `p` to postpone, and `y` to confirm sending.
 Postponed drafts retain their attachments. Reply and forward use the

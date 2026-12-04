@@ -104,9 +104,21 @@ pub enum ReaderResult {
     Message(Message),
 }
 
-pub struct MarkedRead {
-    id: String,
-    result: Result<()>,
+enum MailWrite {
+    MarkRead(String),
+    Sync,
+}
+
+pub enum WriteResult {
+    MarkedRead { id: String, result: Result<()> },
+    SyncReindexing,
+    SyncFinished(Result<()>),
+}
+
+struct ActiveSync {
+    return_to: Option<&'static str>,
+    reindexing: bool,
+    deferred_reads: BTreeSet<String>,
 }
 
 enum External {
@@ -130,8 +142,9 @@ pub struct App {
     backend: Backend,
     loader: Loader<String, Vec<Row>>,
     reader: Loader<ReadRequest, ReaderResult>,
-    mark_read: Sender<String>,
-    marked_read: Receiver<MarkedRead>,
+    writes: Sender<MailWrite>,
+    write_results: Receiver<WriteResult>,
+    active_sync: Option<ActiveSync>,
     marking_read: BTreeSet<String>,
     pending_write: Option<Action>,
     pending: Option<PendingMailbox>,
@@ -199,15 +212,24 @@ impl App {
                 }
             }
         });
-        let (mark_read, read_marks) = channel::unbounded::<String>();
-        let (read_done, marked_read) = channel::unbounded();
+        let (writes, jobs) = channel::unbounded();
+        let (finished, write_results) = channel::unbounded();
         let writer = backend.clone();
+        let write_config = config.clone();
         thread::Builder::new()
-            .name("carta-read-marks".into())
+            .name("carta-mail-writer".into())
             .spawn(move || {
-                while let Ok(id) = read_marks.recv_blocking() {
-                    let result = writer.mark_read(&id);
-                    if read_done.try_send(MarkedRead { id, result }).is_err() {
+                while let Ok(job) = jobs.recv_blocking() {
+                    let result = match job {
+                        MailWrite::MarkRead(id) => {
+                            let result = writer.mark_read(&id);
+                            WriteResult::MarkedRead { id, result }
+                        }
+                        MailWrite::Sync => {
+                            WriteResult::SyncFinished(sync_mail(&writer, &write_config, &finished))
+                        }
+                    };
+                    if finished.try_send(result).is_err() {
                         break;
                     }
                 }
@@ -235,8 +257,9 @@ impl App {
             backend,
             loader,
             reader,
-            mark_read,
-            marked_read,
+            writes,
+            write_results,
+            active_sync: None,
             marking_read: BTreeSet::new(),
             pending_write: None,
             pending: None,
@@ -306,6 +329,7 @@ impl App {
                     && self.prefix.is_empty()
                     && self.pending.is_none()
                     && self.pending_read.is_none()
+                    && self.active_sync.is_none()
                     && self.marking_read.is_empty() =>
             {
                 generated::tick(self, self.mode)
@@ -423,19 +447,28 @@ impl App {
         self.scroll = 0;
     }
 
-    pub fn read_mark_results(&self) -> Receiver<MarkedRead> {
-        self.marked_read.clone()
+    pub fn write_results(&self) -> Receiver<WriteResult> {
+        self.write_results.clone()
     }
 
-    pub fn read_mark_finished(&mut self, mark: MarkedRead) -> Update {
-        self.marking_read.remove(&mark.id);
-        match mark.result {
+    pub fn write_finished(&mut self, result: WriteResult) -> Update {
+        match result {
+            WriteResult::MarkedRead { id, result } => self.read_mark_finished(&id, result),
+            WriteResult::SyncReindexing => {
+                if let Some(sync) = &mut self.active_sync {
+                    sync.reindexing = true;
+                }
+            }
+            WriteResult::SyncFinished(result) => self.sync_finished(result),
+        }
+        self.terminal_update()
+    }
+
+    fn read_mark_finished(&mut self, id: &str, result: Result<()>) {
+        self.marking_read.remove(id);
+        match result {
             Ok(()) => {
-                if let Some(message) = self
-                    .messages
-                    .iter_mut()
-                    .find(|message| message.id == mark.id)
-                {
+                if let Some(message) = self.messages.iter_mut().find(|message| message.id == id) {
                     message.tags.retain(|tag| tag != "unread");
                 }
             }
@@ -448,7 +481,6 @@ impl App {
             let result = self.act(action);
             self.resume(result);
         }
-        self.terminal_update()
     }
 
     fn handle_key(&mut self, event: KeyEvent) -> Result<()> {
@@ -485,6 +517,9 @@ impl App {
     }
 
     fn handle_pointer(&mut self, pointer: Pointer) -> Result<()> {
+        if let Some(sync) = &mut self.active_sync {
+            sync.return_to = None;
+        }
         let pane = match pointer.pane {
             PointerPane::Primary => MousePane::Primary,
             PointerPane::Detail => MousePane::Detail,
@@ -574,6 +609,21 @@ impl App {
     }
 
     pub(crate) fn act(&mut self, action: Action) -> Result<()> {
+        if let Some(sync) = &mut self.active_sync {
+            if matches!(action, Action::Sync { .. }) {
+                anyhow::bail!("Mail sync already running");
+            }
+            if matches!(action, Action::Quit) {
+                anyhow::bail!("Mail sync is running. Quit after it finishes");
+            }
+            ensure!(
+                !changes_mail(action),
+                "Mail sync is running. Try again after it finishes"
+            );
+            if !matches!(action, Action::MarkRead) {
+                sync.return_to = None;
+            }
+        }
         let scrolls_body = matches!(
             action,
             Action::Move(_) | Action::Page(_) | Action::First | Action::Last
@@ -676,14 +726,7 @@ impl App {
                 );
                 self.quitting = true;
             }
-            Action::View(id) => {
-                let index = self
-                    .mailboxes
-                    .iter()
-                    .position(|view| view.id == id)
-                    .with_context(|| format!("mailbox {id} is unavailable"))?;
-                self.switch(index)?;
-            }
+            Action::View(id) => self.switch_view(id)?,
             Action::AccountFolder(account, folder) => {
                 let index = self
                     .mailboxes
@@ -839,17 +882,7 @@ impl App {
             }
             Action::ChooseDestination => self.choose_destination()?,
             Action::FileMessages => self.file_messages()?,
-            Action::Sync => {
-                self.writable()?;
-                ensure!(
-                    !self.config.sync_command.is_empty(),
-                    "configure sync_command first"
-                );
-                self.external = Some(External::Hook {
-                    label: "Synchronizing mail",
-                    command: self.config.sync_command.clone(),
-                });
-            }
+            Action::Sync { idle_view } => self.start_sync(idle_view)?,
             Action::PrepareDraft { source, sender } => self.prepare_draft(source, sender)?,
             Action::Edit => self.edit()?,
             Action::Postpone(folder) => self.postpone(folder)?,
@@ -892,12 +925,72 @@ impl App {
             && !self.marking_read.contains(&message.id)
         {
             let id = message.id.clone();
-            self.mark_read
-                .try_send(id.clone())
-                .context("read-state worker stopped")?;
-            self.marking_read.insert(id);
+            if let Some(sync) = &mut self.active_sync {
+                sync.deferred_reads.insert(id);
+            } else {
+                self.queue_read_mark(id)?;
+            }
         }
         Ok(())
+    }
+
+    fn queue_read_mark(&mut self, id: String) -> Result<()> {
+        self.writes
+            .try_send(MailWrite::MarkRead(id.clone()))
+            .context("read-state worker stopped")?;
+        self.marking_read.insert(id);
+        Ok(())
+    }
+
+    fn start_sync(&mut self, idle_view: &'static str) -> Result<()> {
+        self.writable()?;
+        ensure!(
+            !self.config.sync_command.is_empty(),
+            "configure sync_command first"
+        );
+        self.writes
+            .try_send(MailWrite::Sync)
+            .context("mail writer stopped")?;
+        self.active_sync = Some(ActiveSync {
+            return_to: Some(idle_view),
+            reindexing: false,
+            deferred_reads: BTreeSet::new(),
+        });
+        Ok(())
+    }
+
+    fn sync_finished(&mut self, result: Result<()>) {
+        let Some(sync) = self.active_sync.take() else {
+            return;
+        };
+        let reads = sync
+            .deferred_reads
+            .into_iter()
+            .try_for_each(|id| self.queue_read_mark(id));
+        let result = result.and_then(|()| {
+            self.refresh_after_sync(sync.return_to)
+                .context("Mail synchronized but the mailbox could not be refreshed")?;
+            reads.context("Mail synchronized but read state could not be queued")
+        });
+        self.status = match result {
+            Ok(()) => "Mail synchronized".into(),
+            Err(error) => format!("{error:#}"),
+        };
+    }
+
+    fn refresh_after_sync(&mut self, return_to: Option<&str>) -> Result<()> {
+        if let Some(id) = return_to {
+            return self.switch_view(id);
+        }
+        if let Some(request) = &self.pending {
+            let index = self
+                .mailboxes
+                .iter()
+                .position(|view| view == &request.view)
+                .context("requested mailbox is no longer available")?;
+            return self.request_mailbox(index, request.limit.clone(), request.switch);
+        }
+        self.refresh()
     }
 
     fn query(&self) -> String {
@@ -935,6 +1028,15 @@ impl App {
     fn switch(&mut self, index: usize) -> Result<()> {
         self.cancel_read();
         self.request_mailbox(index, String::new(), true)
+    }
+
+    fn switch_view(&mut self, id: &str) -> Result<()> {
+        let index = self
+            .mailboxes
+            .iter()
+            .position(|view| view.id == id)
+            .with_context(|| format!("mailbox {id} is unavailable"))?;
+        self.switch(index)
     }
 
     fn cancel_read(&mut self) {
@@ -2026,6 +2128,13 @@ impl App {
             }
         } else if !self.status.is_empty() {
             self.status.clone()
+        } else if let Some(sync) = &self.active_sync {
+            if sync.reindexing {
+                "Indexing synchronized mail…"
+            } else {
+                "Synchronizing mail…"
+            }
+            .into()
         } else if self.pending_write.is_some() {
             "Waiting for Notmuch to finish marking read… · Esc cancels".into()
         } else if !self.marking_read.is_empty() {
@@ -2041,7 +2150,7 @@ impl App {
     }
 }
 
-fn waits_for_read_mark(action: Action) -> bool {
+fn changes_mail(action: Action) -> bool {
     matches!(
         action,
         Action::ToggleTag(..)
@@ -2053,21 +2162,37 @@ fn waits_for_read_mark(action: Action) -> bool {
             | Action::ApplyMoves
             | Action::ChooseDestination
             | Action::FileMessages
-            | Action::Sync
+            | Action::Sync { .. }
             | Action::Postpone(_)
             | Action::Send { .. }
-            | Action::Attachments
-            | Action::OpenAttachment
-            | Action::ShowLinks
-            | Action::RawPager
-            | Action::OpenBrowser
-            | Action::PrepareDraft {
-                source: DraftSource::Stored(_)
-                    | DraftSource::Reply { .. }
-                    | DraftSource::Forward { .. },
-                ..
-            }
     )
+}
+
+fn waits_for_read_mark(action: Action) -> bool {
+    changes_mail(action)
+        || matches!(
+            action,
+            Action::Attachments
+                | Action::OpenAttachment
+                | Action::ShowLinks
+                | Action::RawPager
+                | Action::OpenBrowser
+                | Action::PrepareDraft {
+                    source: DraftSource::Stored(_)
+                        | DraftSource::Reply { .. }
+                        | DraftSource::Forward { .. },
+                    ..
+                }
+        )
+}
+
+fn sync_mail(backend: &Backend, config: &Config, finished: &Sender<WriteResult>) -> Result<()> {
+    operations::run_mail_hook(&config.sync_command, config.notmuch_config.as_deref())
+        .context("Mail sync failed")?;
+    let _ = finished.try_send(WriteResult::SyncReindexing);
+    backend
+        .reindex()
+        .context("Mail synchronized but reindexing failed")
 }
 
 fn scoped_messages(backend: &Backend, query: &str, thread: &str) -> Result<Vec<Message>> {

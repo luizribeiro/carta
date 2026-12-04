@@ -283,7 +283,9 @@ pub enum Action {
         select_current: bool,
     },
     FileMessages,
-    Sync,
+    Sync {
+        idle_view: &'static str,
+    },
     PrepareDraft {
         source: DraftSource,
         sender: &'static [SenderRule],
