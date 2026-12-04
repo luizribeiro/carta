@@ -4,6 +4,8 @@ mod compose;
 mod config;
 mod draft;
 mod folders;
+#[cfg(test)]
+mod loader;
 mod mail_moves;
 mod operations;
 mod terminal;
