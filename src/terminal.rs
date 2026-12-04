@@ -296,12 +296,31 @@ fn strip_terminal_char(ch: char) -> bool {
 }
 
 pub fn clean_body(text: &str) -> Option<String> {
+    clean_body_while(text, || true).expect("uncancellable body cleaning")
+}
+
+pub fn clean_body_while(
+    text: &str,
+    mut keep_going: impl FnMut() -> bool,
+) -> anyhow::Result<Option<String>> {
     let unsafe_char = |ch: char| ch != '\n' && strip_terminal_char(ch);
-    let start = text.find(unsafe_char)?;
-    let mut clean = String::with_capacity(text.len());
-    clean.push_str(&text[..start]);
-    clean.extend(text[start..].chars().filter(|&ch| !unsafe_char(ch)));
-    Some(clean)
+    let mut cleaned: Option<String> = None;
+    let mut start = 0;
+    while start < text.len() {
+        anyhow::ensure!(keep_going(), "cancelled");
+        let end = text.ceil_char_boundary(start.saturating_add(64 * 1024));
+        let chunk = &text[start..end];
+        if let Some(cleaned) = &mut cleaned {
+            cleaned.extend(chunk.chars().filter(|&ch| !unsafe_char(ch)));
+        } else if let Some(offset) = chunk.find(unsafe_char) {
+            let mut output = String::with_capacity(text.len());
+            output.push_str(&text[..start + offset]);
+            output.extend(chunk[offset..].chars().filter(|&ch| !unsafe_char(ch)));
+            cleaned = Some(output);
+        }
+        start = end;
+    }
+    Ok(cleaned)
 }
 
 fn clip_line(line: &str, width: usize) -> String {
@@ -1047,6 +1066,21 @@ mod tests {
         let expected = ["ab", "e\u{301}f", ""];
         assert_eq!(WrappedText::new(2).through(&clean, 10), expected);
         assert_eq!(WrappedText::raw(2).through(input, 10), expected);
+    }
+
+    #[test]
+    fn body_cleaning_can_stop_between_utf8_chunks() -> anyhow::Result<()> {
+        let prefix = format!("{}日", "a".repeat(64 * 1024 - 1));
+        let text = format!("{prefix}\u{1b}\r\nrest");
+        assert_eq!(
+            clean_body_while(&text, || true)?,
+            Some(format!("{prefix}\nrest"))
+        );
+
+        let mut first = true;
+        let error = clean_body_while(&text, || std::mem::take(&mut first)).unwrap_err();
+        assert_eq!(error.to_string(), "cancelled");
+        Ok(())
     }
 
     #[test]

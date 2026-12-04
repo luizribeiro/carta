@@ -681,7 +681,10 @@ impl App {
                         MessageInput::Read { view, id, files } => {
                             let message = read_body(&backend, &reader_config, &view, &id, &files)?;
                             ensure!(!cancel.is_cancelled(), "cancelled");
-                            let cleaned = terminal::clean_body(&message.body).map(Arc::new);
+                            let cleaned = terminal::clean_body_while(&message.body, || {
+                                !cancel.is_cancelled()
+                            })?
+                            .map(Arc::new);
                             (message, cleaned)
                         }
                         MessageInput::Rewrap { message, cleaned } => (message, cleaned),
