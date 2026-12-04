@@ -16,9 +16,10 @@ python3 tests/terminal_smoke.py target/debug/carta \
   --exercise-sync --exercise-refresh --exercise-reader-ui \
   --exercise-responsive-load --exercise-background-read-mark \
   --exercise-streaming-mailbox --exercise-neomutt-drafts --exercise-responsive-reader
+python3 -B tests/reader_preview_smoke.py target/debug/carta
 ```
 
-The terminal test uses disposable Maildirs. The Rust backend tests use the
+The terminal tests use disposable Maildirs. The Rust backend tests use the
 Notmuch executable from the development shell.
 
 Edit [carta_spec.rs](carta_spec.rs) to change a screen, mailbox view, binding,
@@ -86,8 +87,9 @@ one-off Notmuch query. Carta reads `$XDG_CONFIG_HOME/carta/config.toml` by defau
 With the split reader open, `j` and `k` open the next or previous thread in the
 index. Use the arrow keys, `Ctrl-d` or `Ctrl-u`, or Page Down and Page Up to
 scroll the message. In full-screen mode, `j` and `k` also scroll the body.
-The selection changes immediately while its body is loading. Press Escape to
-return to the previous loaded message.
+The selection changes immediately and the reader shows headers as soon as they
+arrive. You can use `n` and `p` while the body is loading. Escape returns to
+the previous loaded message or the index if you just opened the reader.
 
 With writes enabled, `e`, `#`, and `!` stage archive, trash, and spam review.
 Archive and trash marks name a physical Inbox. If a message appears in two

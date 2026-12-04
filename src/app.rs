@@ -53,7 +53,6 @@ enum MailboxOutput {
 }
 
 struct ThreadRequest {
-    view: Mailbox,
     query: String,
     thread: String,
     prefer_tag: &'static str,
@@ -72,6 +71,8 @@ struct PendingThread {
     mode: Mode,
     row: usize,
     id: String,
+    preview: Option<ThreadHeaders>,
+    opened: bool,
 }
 
 impl PendingThread {
@@ -94,13 +95,13 @@ struct PendingRead {
     target: ReadTarget,
 }
 
-pub struct LoadedThread {
+pub struct ThreadHeaders {
     messages: Vec<Message>,
     selected: usize,
 }
 
 pub enum ReaderResult {
-    Thread(LoadedThread),
+    Headers(ThreadHeaders),
     Message(Message),
 }
 
@@ -232,7 +233,7 @@ impl App {
             let backend = read_backend.with_cancel(cancel);
             match request {
                 ReadRequest::Thread(request) => {
-                    read_thread(&backend, &reader_config, request).map(ReaderResult::Thread)
+                    read_thread_headers(&backend, request).map(ReaderResult::Headers)
                 }
                 ReadRequest::Message { view, id, files } => {
                     read_body(&backend, &reader_config, &view, &id, &files)
@@ -440,44 +441,82 @@ impl App {
         if pending.ticket != result.ticket {
             return Update::Keep;
         }
-        let pending = self.pending_read.take().expect("active reader request");
-        let install = result
-            .result
-            .and_then(|loaded| self.install_reader(pending.target, loaded));
+        let mut pending = self.pending_read.take().expect("active reader request");
+        let install = result.result.and_then(|loaded| match loaded {
+            ReaderResult::Headers(headers) => {
+                let ReadTarget::Thread(thread) = &mut pending.target else {
+                    anyhow::bail!("received thread headers for a message request");
+                };
+                pending.ticket = self.preview_thread(thread, headers)?;
+                Ok(false)
+            }
+            ReaderResult::Message(message) => {
+                self.install_message(&mut pending.target, message)?;
+                Ok(true)
+            }
+        });
+        if matches!(install, Ok(false)) {
+            self.pending_read = Some(pending);
+            return self.terminal_update();
+        }
         if install.is_ok() {
             self.status.clear();
+        } else {
+            self.close_uncommitted_reader(&pending.target);
         }
-        self.resume(install);
+        self.resume(install.map(|_| ()));
         self.terminal_update()
     }
 
-    fn install_reader(&mut self, target: ReadTarget, loaded: ReaderResult) -> Result<()> {
-        match (target, loaded) {
-            (ReadTarget::Thread(target), ReaderResult::Thread(thread)) => {
-                self.selected = target
+    fn preview_thread(
+        &mut self,
+        pending: &mut PendingThread,
+        headers: ThreadHeaders,
+    ) -> Result<u64> {
+        if self.mode != pending.mode {
+            pending.opened = true;
+            self.enter(pending.mode)?;
+        }
+        let message = &headers.messages[headers.selected];
+        let ticket = self.request_body(message.id.clone(), message.files.clone())?;
+        pending.preview = Some(headers);
+        Ok(ticket)
+    }
+
+    fn install_message(&mut self, target: &mut ReadTarget, message: Message) -> Result<()> {
+        match target {
+            ReadTarget::Thread(target) => {
+                let row = target
                     .locate(&self.rows)
                     .context("thread is no longer in this mailbox")?;
-                self.messages = thread.messages;
-                self.decoded_messages = BTreeSet::from([thread.selected]);
-                self.select_message(thread.selected);
-                if self.mode != target.mode {
-                    self.enter(target.mode)?;
-                }
-            }
-            (ReadTarget::Message { position, id }, ReaderResult::Message(message)) => {
-                let current = self
-                    .messages
-                    .get_mut(position)
-                    .context("message is no longer in this thread")?;
+                let mut preview = target
+                    .preview
+                    .take()
+                    .context("thread headers are missing")?;
+                let current = &mut preview.messages[preview.selected];
                 ensure!(
-                    current.id == id && message.id == id,
+                    current.id == message.id,
                     "selected message changed while loading"
                 );
                 *current = message;
-                self.decoded_messages.insert(position);
-                self.select_message(position);
+                self.selected = row;
+                self.messages = preview.messages;
+                self.decoded_messages = BTreeSet::from([preview.selected]);
+                self.select_message(preview.selected);
             }
-            _ => anyhow::bail!("received a reader result for the wrong target"),
+            ReadTarget::Message { position, id } => {
+                let current = self
+                    .messages
+                    .get_mut(*position)
+                    .context("message is no longer in this thread")?;
+                ensure!(
+                    current.id == *id && message.id == *id,
+                    "selected message changed while loading"
+                );
+                *current = message;
+                self.decoded_messages.insert(*position);
+                self.select_message(*position);
+            }
         }
         Ok(())
     }
@@ -733,17 +772,23 @@ impl App {
                 | Action::Message(_)
                 | Action::Sidebar
                 | Action::CycleReadingLayout => {}
-                Action::Back
-                | Action::Quit
+                Action::Back => {
+                    if self.cancel_read() {
+                        return Ok(());
+                    }
+                }
+                Action::Quit
                 | Action::View(_)
                 | Action::AccountFolder(..)
                 | Action::CycleView(_)
                 | Action::OpenMailbox
-                | Action::Screen(_) => self.cancel_read(),
+                | Action::Screen(_) => {
+                    self.cancel_read();
+                }
                 Action::Move(_) | Action::Page(_) | Action::First | Action::Last
                     if self.mode == Mode::Index =>
                 {
-                    self.cancel_read()
+                    self.cancel_read();
                 }
                 _ => anyhow::bail!("Wait for the selected message to load or press Esc"),
             }
@@ -1162,10 +1207,25 @@ impl App {
         self.switch(index)
     }
 
-    fn cancel_read(&mut self) {
-        if self.pending_read.take().is_some() {
+    fn cancel_read(&mut self) -> bool {
+        if let Some(pending) = self.pending_read.take() {
             self.reader.cancel();
             self.continuations.clear();
+            self.close_uncommitted_reader(&pending.target)
+        } else {
+            false
+        }
+    }
+
+    fn close_uncommitted_reader(&mut self, target: &ReadTarget) -> bool {
+        if matches!(target, ReadTarget::Thread(thread) if thread.opened) {
+            self.mode = self
+                .previous
+                .pop()
+                .expect("opening reader pushed its parent");
+            true
+        } else {
+            false
         }
     }
 
@@ -1203,6 +1263,7 @@ impl App {
                 .position(|view| *view == request.view)
                 .context("requested mailbox is no longer available")?;
             self.cancel_pending_write();
+            self.cancel_read();
             self.mailbox = index;
             self.rows = rows;
             self.selected = 0;
@@ -1375,7 +1436,8 @@ impl App {
         };
         let id = self.rows.get(row).context("no thread selected")?.id.clone();
         self.cancel_pending_write();
-        self.cancel_read();
+        let opened =
+            matches!(self.pending_target(), Some(ReadTarget::Thread(thread)) if thread.opened);
         if self
             .pending
             .as_ref()
@@ -1385,11 +1447,11 @@ impl App {
             self.pending = None;
         }
         let ticket = self.reader.request(ReadRequest::Thread(ThreadRequest {
-            view: self.mailboxes[self.mailbox].clone(),
             query: self.query(),
             thread: id.clone(),
             prefer_tag,
         }))?;
+        self.continuations.clear();
         self.thread_scroll = None;
         self.status.clear();
         self.pending_read = Some(PendingRead {
@@ -1398,44 +1460,69 @@ impl App {
                 mode: target,
                 row,
                 id,
+                preview: None,
+                opened,
             }),
         });
         Ok(())
     }
 
     fn change_message(&mut self, step: isize) -> Result<()> {
-        let from = match self.pending_read.as_ref().map(|pending| &pending.target) {
-            Some(ReadTarget::Thread(_)) => {
-                anyhow::bail!("Wait for the selected thread to load or press Esc")
+        let (messages, from, staging_thread) = match self.pending_target() {
+            Some(ReadTarget::Thread(thread)) => {
+                let preview = thread
+                    .preview
+                    .as_ref()
+                    .context("Wait for the selected thread headers or press Esc")?;
+                (&preview.messages, preview.selected, true)
             }
-            Some(ReadTarget::Message { position, .. }) => *position,
-            None => self.message,
+            Some(ReadTarget::Message { position, .. }) => (&self.messages, *position, false),
+            None => (&self.messages, self.message, false),
         };
         let position = from
             .checked_add_signed(step)
-            .filter(|&position| position < self.messages.len())
+            .filter(|&position| position < messages.len())
             .context(if step < 0 {
                 "First message"
             } else {
                 "Last message"
             })?;
-        self.cancel_read();
-        let message = &self.messages[position];
-        if self.decoded_messages.contains(&position) && message.files.len() <= 1 {
+        let message = &messages[position];
+        if !staging_thread && self.decoded_messages.contains(&position) && message.files.len() <= 1
+        {
+            self.cancel_read();
             self.select_message(position);
             return Ok(());
         }
         let id = message.id.clone();
-        let ticket = self.reader.request(ReadRequest::Message {
-            view: self.mailboxes[self.mailbox].clone(),
-            id: id.clone(),
-            files: message.files.clone(),
-        })?;
-        self.pending_read = Some(PendingRead {
-            ticket,
-            target: ReadTarget::Message { position, id },
-        });
+        let ticket = self.request_body(id.clone(), message.files.clone())?;
+        self.continuations.clear();
+        if let Some(PendingRead {
+            ticket: active,
+            target: ReadTarget::Thread(thread),
+        }) = &mut self.pending_read
+        {
+            thread.preview.as_mut().expect("preview headers").selected = position;
+            *active = ticket;
+        } else {
+            self.pending_read = Some(PendingRead {
+                ticket,
+                target: ReadTarget::Message { position, id },
+            });
+        }
         Ok(())
+    }
+
+    fn pending_target(&self) -> Option<&ReadTarget> {
+        self.pending_read.as_ref().map(|pending| &pending.target)
+    }
+
+    fn request_body(&mut self, id: String, files: Vec<PathBuf>) -> Result<u64> {
+        self.reader.request(ReadRequest::Message {
+            view: self.mailboxes[self.mailbox].clone(),
+            id,
+            files,
+        })
     }
 
     fn enter(&mut self, mode: Mode) -> Result<()> {
@@ -1855,19 +1942,22 @@ impl App {
     }
 
     fn message_metadata(&self) -> Vec<String> {
-        let position = match self.pending_read.as_ref().map(|pending| &pending.target) {
+        let (messages, position) = match self.pending_target() {
             Some(ReadTarget::Thread(target)) => {
-                return target.locate(&self.rows).map_or_else(Vec::new, |row| {
-                    vec![format!("Subject: {}", one_line(&self.rows[row].subject))]
-                });
+                let Some(preview) = &target.preview else {
+                    return target.locate(&self.rows).map_or_else(Vec::new, |row| {
+                        vec![format!("Subject: {}", one_line(&self.rows[row].subject))]
+                    });
+                };
+                (&preview.messages, preview.selected)
             }
-            Some(ReadTarget::Message { position, .. }) => *position,
-            None => self.message,
+            Some(ReadTarget::Message { position, .. }) => (&self.messages, *position),
+            None => (&self.messages, self.message),
         };
-        let Some(message) = self.messages.get(position) else {
+        let Some(message) = messages.get(position) else {
             return Vec::new();
         };
-        let position_label = format!("Message {}/{}", position + 1, self.messages.len());
+        let position_label = format!("Message {}/{}", position + 1, messages.len());
         if self.pending_read.is_some() && message.files.len() > 1 {
             return vec![position_label];
         }
@@ -2008,7 +2098,7 @@ impl App {
     }
 
     fn displayed_thread(&self) -> usize {
-        match self.pending_read.as_ref().map(|pending| &pending.target) {
+        match self.pending_target() {
             Some(ReadTarget::Thread(thread)) => thread.locate(&self.rows).unwrap_or(self.selected),
             _ => self.selected,
         }
@@ -2341,17 +2431,15 @@ fn scoped_messages(backend: &Backend, query: &str, thread: &str) -> Result<Vec<M
         .collect())
 }
 
-fn read_thread(backend: &Backend, config: &Config, request: ThreadRequest) -> Result<LoadedThread> {
-    let mut messages =
+fn read_thread_headers(backend: &Backend, request: ThreadRequest) -> Result<ThreadHeaders> {
+    let messages =
         backend.thread_headers(&format!("({}) AND {}", request.query, request.thread))?;
     ensure!(!messages.is_empty(), "no messages match this view");
     let selected = messages
         .iter()
         .position(|message| message.tags.iter().any(|tag| tag == request.prefer_tag))
         .unwrap_or(messages.len() - 1);
-    let summary = &messages[selected];
-    messages[selected] = read_body(backend, config, &request.view, &summary.id, &summary.files)?;
-    Ok(LoadedThread { messages, selected })
+    Ok(ThreadHeaders { messages, selected })
 }
 
 fn read_body(
