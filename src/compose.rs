@@ -143,6 +143,7 @@ impl DraftSession {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn attachment_names(&self) -> impl Iterator<Item = &str> {
         self.attachments
             .iter()

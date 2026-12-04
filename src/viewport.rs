@@ -55,31 +55,6 @@ impl ScrollPosition {
 }
 
 #[derive(Clone)]
-struct DraftContent {
-    text: Arc<String>,
-    attachments: Arc<Vec<String>>,
-}
-
-impl DraftContent {
-    fn matches(&self, draft: &DraftSession) -> bool {
-        Arc::ptr_eq(&self.text, &draft.text)
-            && self
-                .attachments
-                .iter()
-                .map(String::as_str)
-                .eq(draft.attachment_names())
-    }
-
-    fn same_content(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.text, &other.text) && self.attachments == other.attachments
-    }
-
-    fn display_text(&self) -> Option<String> {
-        clean_body(&self.text)
-    }
-}
-
-#[derive(Clone)]
 struct PreviewRequest {
     content: PreviewContent,
     width: u16,
@@ -89,14 +64,14 @@ struct PreviewRequest {
 
 #[derive(Clone)]
 enum PreviewContent {
-    Draft(DraftContent),
+    Draft(Arc<String>),
     Text { text: Arc<String>, raw: bool },
 }
 
 impl PreviewContent {
     fn same_content(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::Draft(left), Self::Draft(right)) => left.same_content(right),
+            (Self::Draft(left), Self::Draft(right)) => Arc::ptr_eq(left, right),
             (
                 Self::Text { text, raw },
                 Self::Text {
@@ -110,8 +85,7 @@ impl PreviewContent {
 
     fn text(&self) -> &str {
         match self {
-            Self::Draft(draft) => &draft.text,
-            Self::Text { text, .. } => text,
+            Self::Draft(text) | Self::Text { text, .. } => text,
         }
     }
 
@@ -161,14 +135,12 @@ impl TextPreview {
         height: u16,
         scroll: ScrollPosition,
     ) -> Result<()> {
-        let content = match self.requested.as_ref().map(|(_, request)| &request.content) {
-            Some(PreviewContent::Draft(content)) if content.matches(draft) => content.clone(),
-            _ => DraftContent {
-                text: draft.text.clone(),
-                attachments: Arc::new(draft.attachment_names().map(str::to_owned).collect()),
-            },
-        };
-        self.request_content(PreviewContent::Draft(content), width, height, scroll)
+        self.request_content(
+            PreviewContent::Draft(draft.text.clone()),
+            width,
+            height,
+            scroll,
+        )
     }
 
     pub fn request_text(
@@ -285,7 +257,7 @@ impl PreviewCache {
     fn new(content: PreviewContent, width: u16) -> Self {
         Self {
             display_text: match &content {
-                PreviewContent::Draft(draft) => draft.display_text(),
+                PreviewContent::Draft(text) => clean_body(text),
                 PreviewContent::Text { .. } => None,
             },
             wrapped: content.wrapped(width),
@@ -397,10 +369,7 @@ mod tests {
     fn draft_preview_sanitizes_body_and_preserves_logical_lines() -> Result<()> {
         let cancel = Cancellation::new();
         for text in ["", "\n", "a\n", "a\n\n", "日\t\r\n\n\u{1b}e\u{301}\u{2028}"] {
-            let content = PreviewContent::Draft(DraftContent {
-                text: Arc::new(text.into()),
-                attachments: Arc::new(vec!["notes.txt".into()]),
-            });
+            let content = PreviewContent::Draft(Arc::new(text.into()));
             let mut cache = PreviewCache::new(content, 0);
             for width in [0, 1, 8, 40] {
                 let expected: Vec<_> = text
@@ -466,9 +435,8 @@ mod tests {
             bytes: b"notes".to_vec(),
         }])?;
         preview.request(&draft, 60, 2, ScrollPosition::Start(1))?;
-        assert!(preview.viewport().is_none());
-        let fourth = preview.requested.as_ref().unwrap().0;
-        assert!(preview.loaded(result(fourth, 1))?);
+        assert_eq!(preview.requested.as_ref().unwrap().0, third);
+        assert!(preview.viewport().is_some());
         draft.text = Arc::new(draft.text.as_ref().clone());
         preview.request(&draft, 60, 2, ScrollPosition::Start(1))?;
         assert!(preview.viewport().is_none());
