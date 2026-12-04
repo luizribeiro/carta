@@ -498,7 +498,7 @@ impl MailSelection {
             }
             Self::Threads { query, threads } => {
                 for thread in threads {
-                    ids.extend(backend.message_ids(&format!("({query}) AND {thread}"))?);
+                    ids.extend(backend.message_ids(&format!("({query}) AND {thread}"), false)?);
                 }
             }
         }
@@ -628,7 +628,9 @@ impl App {
         let search = backend.clone();
         let loader = Loader::stream(
             "carta-mailbox-loader",
-            move |query: String, cancel, publish| search.stream_rows(&query, &cancel, publish),
+            move |query: String, cancel, publish| {
+                search.stream_rows(&query, false, &cancel, publish)
+            },
         );
         let read_backend = backend.clone();
         let reader_config = config.clone();
@@ -3632,7 +3634,7 @@ fn run_tag_job(
         TagTargets::Selected(selection) => selection.resolve(backend)?,
         TagTargets::LastInThread { query, thread } => {
             let message = backend
-                .thread_headers(&format!("({query}) AND {thread}"))?
+                .thread_headers(&format!("({query}) AND {thread}"), false)?
                 .pop()
                 .context("no messages match this view")?;
             if job.view.physical.is_some() && message.files.len() <= 1 {
@@ -4282,8 +4284,10 @@ fn prepare_message_draft(
 }
 
 fn read_thread_headers(backend: &Backend, request: ThreadRequest) -> Result<Vec<Message>> {
-    let messages =
-        backend.thread_headers(&format!("({}) AND {}", request.query, request.thread))?;
+    let messages = backend.thread_headers(
+        &format!("({}) AND {}", request.query, request.thread),
+        false,
+    )?;
     ensure!(!messages.is_empty(), "no messages match this view");
     Ok(messages)
 }

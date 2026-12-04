@@ -178,34 +178,42 @@ impl Backend {
     pub fn stream_rows(
         &self,
         query: &str,
+        include_excluded: bool,
         cancel: &Cancellation,
         mut publish: impl FnMut(Vec<Row>),
     ) -> Result<Vec<Row>> {
-        let args =
-            JSON_FORMAT
-                .into_iter()
-                .chain(["--output=summary", "--sort=newest-first", "--", query]);
+        let args = JSON_FORMAT
+            .into_iter()
+            .chain(["--output=summary", "--sort=newest-first"])
+            .chain(exclusion_option(include_excluded))
+            .chain(["--", query]);
         let command = self.command("search", args);
         stream_search(command, cancel, &mut publish).context("run notmuch search")
     }
 
     #[cfg(test)]
     pub fn thread(&self, query: &str) -> Result<Vec<Message>> {
-        self.show_thread(query, false)
+        self.show_thread(query, false, false)
     }
 
-    pub fn thread_headers(&self, query: &str) -> Result<Vec<Message>> {
-        self.show_thread(query, true)
+    pub fn thread_headers(&self, query: &str, include_excluded: bool) -> Result<Vec<Message>> {
+        self.show_thread(query, true, include_excluded)
     }
 
-    fn show_thread(&self, query: &str, headers_only: bool) -> Result<Vec<Message>> {
+    fn show_thread(
+        &self,
+        query: &str,
+        headers_only: bool,
+        include_excluded: bool,
+    ) -> Result<Vec<Message>> {
         let body_option = if headers_only {
             "--body=false"
         } else {
             "--include-html"
         };
-        let threads: Vec<Vec<ThreadNode>> =
-            self.json("show", &["--entire-thread=true", body_option], query)?;
+        let mut options = vec!["--entire-thread=true", body_option];
+        options.extend(exclusion_option(include_excluded));
+        let threads: Vec<Vec<ThreadNode>> = self.json("show", &options, query)?;
         let mut messages = Vec::new();
         for thread in threads {
             collect_messages(thread, &mut messages, headers_only);
@@ -213,8 +221,10 @@ impl Backend {
         Ok(messages)
     }
 
-    pub fn message_ids(&self, query: &str) -> Result<Vec<String>> {
-        self.json("search", &["--output=messages"], query)
+    pub fn message_ids(&self, query: &str, include_excluded: bool) -> Result<Vec<String>> {
+        let mut options = vec!["--output=messages"];
+        options.extend(exclusion_option(include_excluded));
+        self.json("search", &options, query)
     }
 
     pub fn message_files(&self, id: &str) -> Result<Vec<PathBuf>> {
@@ -411,6 +421,10 @@ impl Backend {
         check_status(action, result.status, &result.stderr)?;
         Ok(result.stdout)
     }
+}
+
+fn exclusion_option(include_excluded: bool) -> Option<&'static str> {
+    include_excluded.then_some("--exclude=false")
 }
 
 fn check_status(action: &str, status: ExitStatus, stderr: &[u8]) -> Result<()> {
@@ -1220,7 +1234,7 @@ mod tests {
         fs::write(
             &config,
             format!(
-                "[database]\npath={}\n[user]\nname=Tester\nprimary_email=test@example.invalid\nother_email=alias@example.invalid\n[new]\ntags=inbox;unread\n[maildir]\nsynchronize_flags=false\n",
+                "[database]\npath={}\n[user]\nname=Tester\nprimary_email=test@example.invalid\nother_email=alias@example.invalid\n[new]\ntags=inbox;unread\n[maildir]\nsynchronize_flags=false\n[search]\nexclude_tags=spam;\n",
                 maildir.display()
             ),
         )?;
@@ -1245,7 +1259,7 @@ mod tests {
         let backend = Backend::new(Some(config));
         backend.reindex()?;
         let rows = backend.search("tag:inbox")?;
-        let streamed = backend.stream_rows("tag:inbox", &Cancellation::new(), |_| {
+        let streamed = backend.stream_rows("tag:inbox", false, &Cancellation::new(), |_| {
             panic!("single-row search should only return its tail");
         })?;
         assert_eq!(streamed, rows);
@@ -1275,7 +1289,7 @@ mod tests {
         assert_eq!(sample.attachment_count, 0);
         assert_eq!(sample.files, [file]);
         assert_eq!(
-            backend.message_ids(&rows[0].id)?,
+            backend.message_ids(&rows[0].id, false)?,
             ["sample@example.invalid"]
         );
         assert_eq!(backend.raw(&sample.id)?, message.as_bytes());
@@ -1439,7 +1453,7 @@ mod tests {
         assert!(updated_tags.iter().any(|tag| tag == "retained"));
         assert!(!updated_tags.iter().any(|tag| tag == "staged"));
         assert_eq!(backend.message_tags(other_id)?, other_tags);
-        let light = backend.thread_headers(&rows[0].id)?;
+        let light = backend.thread_headers(&rows[0].id, false)?;
         assert_eq!(
             light
                 .iter()
@@ -1458,8 +1472,27 @@ mod tests {
         }
         assert_eq!(light, full);
         let scoped_query = format!("({}) AND tag:archived", rows[0].id);
-        assert_eq!(backend.thread_headers(&scoped_query)?, [light[0].clone()]);
+        assert_eq!(
+            backend.thread_headers(&scoped_query, false)?,
+            [light[0].clone()]
+        );
         assert_eq!(backend.thread(&scoped_query)?.len(), 2);
+
+        backend.update_tags(&sample.id, &["spam", "spam-review"], &[])?;
+        let query = "tag:spam-review";
+        assert!(backend.message_ids(query, false)?.is_empty());
+        assert_eq!(backend.message_ids(query, true)?, [sample.id.clone()]);
+        assert!(backend.thread_headers(query, false)?.is_empty());
+        assert_eq!(backend.thread_headers(query, true)?[0].id, sample.id);
+        assert!(
+            backend
+                .stream_rows(query, false, &Cancellation::new(), |_| {})?
+                .is_empty()
+        );
+        assert_eq!(
+            backend.stream_rows(query, true, &Cancellation::new(), |_| {})?[0].matched,
+            1
+        );
         Ok(())
     }
 }

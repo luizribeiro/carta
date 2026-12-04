@@ -233,7 +233,7 @@ pub fn apply(backend: &Backend, config: &Config, routes: &[(&str, Folder)]) -> R
         inboxes.iter().map(|inbox| inbox.account.inbox.as_str()),
         routes,
     ) {
-        ids.extend(backend.message_ids(&query)?);
+        ids.extend(backend.message_ids(&query, false)?);
     }
 
     let mut planned = Vec::new();
