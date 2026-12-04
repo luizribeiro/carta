@@ -561,26 +561,29 @@ fn parse_streamed_rows(
 
 fn cancellable_output(command: Command, cancel: &Cancellation) -> Result<Output> {
     ensure!(!cancel.is_cancelled(), "cancelled");
-    let mut stdout = tempfile::tempfile().context("allocate command stdout")?;
     let mut stderr = tempfile::tempfile().context("allocate command stderr")?;
     let mut child = smol::process::Command::from(command)
         .stdin(Stdio::null())
-        .stdout(stdout.try_clone()?)
+        .stdout(Stdio::piped())
         .stderr(stderr.try_clone()?)
         .kill_on_drop(true)
         .spawn()?;
+    let mut stdout = child.stdout.take().context("missing command stdout")?;
+    let mut bytes = Vec::new();
+    if let Err(error) = wait_or_cancel(cancel, stdout.read_to_end(&mut bytes)) {
+        stop_child(&mut child)?;
+        ensure!(!cancel.is_cancelled(), "cancelled");
+        return Err(error).context("read command stdout");
+    }
     let status = wait_for_child(&mut child, cancel)?;
-    let mut output = Output {
-        status,
-        stdout: Vec::new(),
-        stderr: Vec::new(),
-    };
-    stdout.rewind()?;
-    stdout.read_to_end(&mut output.stdout)?;
-    ensure!(!cancel.is_cancelled(), "cancelled");
     stderr.rewind()?;
-    stderr.read_to_end(&mut output.stderr)?;
-    Ok(output)
+    let mut errors = Vec::new();
+    stderr.read_to_end(&mut errors)?;
+    Ok(Output {
+        status,
+        stdout: bytes,
+        stderr: errors,
+    })
 }
 
 fn message_query(id: &str) -> Result<String> {
