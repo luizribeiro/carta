@@ -72,6 +72,10 @@ enum ReadRequest {
         part: usize,
         format: AttachmentFormat,
     },
+    FilingSources {
+        view: Mailbox,
+        selection: MailSelection,
+    },
 }
 
 struct PendingThread {
@@ -96,6 +100,7 @@ enum ReadTarget {
     Thread(PendingThread),
     Message { position: usize, id: String },
     Preview(Mode),
+    FilingSources,
 }
 
 struct PendingRead {
@@ -115,6 +120,7 @@ pub enum ReaderResult {
         cleaned: Option<String>,
     },
     Preview(String),
+    FilingSources(Vec<operations::MaildirSource>),
 }
 
 struct AttachmentPreview {
@@ -125,6 +131,11 @@ struct AttachmentPreview {
 enum MailWrite {
     MarkRead(String),
     Maintain(Maintenance),
+    File {
+        folder: String,
+        discovered: bool,
+        sources: Vec<operations::MaildirSource>,
+    },
     Send {
         draft: Box<DraftSession>,
         sent_copy: Folder,
@@ -138,6 +149,11 @@ pub enum WriteResult {
     },
     MaintenanceReindexing,
     MaintenanceFinished(Result<()>),
+    FilingReindexing,
+    FilingFinished {
+        remaining: Vec<operations::MaildirSource>,
+        result: Result<()>,
+    },
     SendReindexing,
     Sent(Result<()>),
     SendFailed {
@@ -180,6 +196,12 @@ impl Maintenance {
 struct ActiveMaintenance {
     task: Maintenance,
     return_to: Option<&'static str>,
+    reindexing: bool,
+}
+
+struct ActiveFiling {
+    folder: String,
+    skip_on_back: Option<Mode>,
     reindexing: bool,
 }
 
@@ -239,6 +261,7 @@ pub struct App {
     writes: Sender<MailWrite>,
     write_results: Receiver<WriteResult>,
     active_maintenance: Option<ActiveMaintenance>,
+    active_filing: Option<ActiveFiling>,
     active_delivery: Option<ActiveDelivery>,
     write_notice: Option<String>,
     deferred_reads: BTreeSet<String>,
@@ -326,6 +349,10 @@ impl App {
                     .context("Could not preview calendar invitation")?;
                     Ok(ReaderResult::Preview(text))
                 }
+                ReadRequest::FilingSources { view, selection } => {
+                    prepare_filing_sources(&backend, &reader_config, &view, selection)
+                        .map(ReaderResult::FilingSources)
+                }
             }
         });
         let (writes, jobs) = channel::unbounded();
@@ -344,6 +371,24 @@ impl App {
                         MailWrite::Maintain(task) => WriteResult::MaintenanceFinished(
                             run_maintenance(task, &writer, &write_config, &finished),
                         ),
+                        MailWrite::File {
+                            folder,
+                            discovered,
+                            mut sources,
+                        } => {
+                            let result = run_filing(
+                                &writer,
+                                &write_config,
+                                &folder,
+                                discovered,
+                                &mut sources,
+                                &finished,
+                            );
+                            WriteResult::FilingFinished {
+                                remaining: sources,
+                                result,
+                            }
+                        }
                         MailWrite::Send {
                             mut draft,
                             sent_copy,
@@ -386,6 +431,7 @@ impl App {
             writes,
             write_results,
             active_maintenance: None,
+            active_filing: None,
             active_delivery: None,
             write_notice: None,
             deferred_reads: BTreeSet::new(),
@@ -460,6 +506,7 @@ impl App {
                     && self.pending.is_none()
                     && self.pending_read.is_none()
                     && self.active_maintenance.is_none()
+                    && self.active_filing.is_none()
                     && self.active_delivery.is_none()
                     && self.marking_read.is_empty() =>
             {
@@ -553,6 +600,14 @@ impl App {
                 self.enter(mode)?;
                 Ok(true)
             }
+            ReaderResult::FilingSources(sources) => {
+                ensure!(
+                    matches!(pending.target, ReadTarget::FilingSources),
+                    "received filing sources for an unrelated reader request"
+                );
+                self.filing_sources = sources;
+                Ok(true)
+            }
         });
         if matches!(install, Ok(false)) {
             self.pending_read = Some(pending);
@@ -621,7 +676,9 @@ impl App {
                 self.decoded_messages.insert(*position, cleaned);
                 self.select_message(*position);
             }
-            ReadTarget::Preview(_) => anyhow::bail!("received a message for an attachment request"),
+            ReadTarget::Preview(_) | ReadTarget::FilingSources => {
+                anyhow::bail!("received a body for a different reader request")
+            }
         }
         Ok(())
     }
@@ -646,6 +703,14 @@ impl App {
                 }
             }
             WriteResult::MaintenanceFinished(result) => self.maintenance_finished(result),
+            WriteResult::FilingReindexing => {
+                if let Some(filing) = &mut self.active_filing {
+                    filing.reindexing = true;
+                }
+            }
+            WriteResult::FilingFinished { remaining, result } => {
+                self.filing_finished(remaining, result)
+            }
             WriteResult::SendReindexing => {
                 if let Some(delivery) = &mut self.active_delivery {
                     delivery.reindexing = true;
@@ -812,6 +877,18 @@ impl App {
     }
 
     pub(crate) fn act(&mut self, action: Action) -> Result<()> {
+        if self.active_filing.is_some() {
+            if matches!(action, Action::FileMessages { .. }) {
+                anyhow::bail!("Filing already running");
+            }
+            if matches!(action, Action::Quit) {
+                anyhow::bail!("Filing is running. Quit after it finishes");
+            }
+            ensure!(
+                !changes_mail(action),
+                "Filing is running. Try again after it finishes"
+            );
+        }
         if self.active_delivery.is_some() {
             if matches!(action, Action::Quit) {
                 anyhow::bail!("Message delivery is still running. Quit after it finishes");
@@ -889,6 +966,11 @@ impl App {
                 | Action::Sidebar
                 | Action::CycleReadingLayout => {}
                 Action::PreviewAttachment { .. } if attachment_pending => {}
+                Action::ChooseDestination
+                    if matches!(self.pending_target(), Some(ReadTarget::FilingSources)) =>
+                {
+                    anyhow::bail!("Preparing messages to move… · Esc cancels");
+                }
                 Action::Move(_)
                 | Action::Page(_)
                 | Action::First
@@ -963,11 +1045,6 @@ impl App {
             Action::OpenMailbox => self.open_mailbox()?,
             Action::Message(by) => self.change_message(by)?,
             Action::Back => self.back()?,
-            Action::SkipOnBack(mode) => {
-                if self.previous.last() == Some(&mode) {
-                    self.previous.pop();
-                }
-            }
             Action::Quit => {
                 ensure!(
                     self.draft.is_none(),
@@ -1102,15 +1179,13 @@ impl App {
             }
             Action::CancelLoad => {
                 if self.pending_read.is_some() {
-                    let is_attachment =
-                        matches!(self.pending_target(), Some(ReadTarget::Preview(_)));
-                    self.cancel_read();
-                    self.status = if is_attachment {
-                        "Calendar preview cancelled"
-                    } else {
-                        "Message load cancelled"
+                    self.status = match self.pending_target() {
+                        Some(ReadTarget::Preview(_)) => "Calendar preview cancelled",
+                        Some(ReadTarget::FilingSources) => "Filing preparation cancelled",
+                        _ => "Message load cancelled",
                     }
                     .into();
+                    self.cancel_read();
                 } else {
                     self.loader.cancel();
                     self.pending = None;
@@ -1130,7 +1205,7 @@ impl App {
                 self.start_maintenance(Maintenance::ApplyMoves(routes), idle_view)?;
             }
             Action::ChooseDestination => self.choose_destination()?,
-            Action::FileMessages => self.file_messages()?,
+            Action::FileMessages { skip_on_back } => self.start_filing(skip_on_back)?,
             Action::Sync { idle_view } => self.start_maintenance(Maintenance::Sync, idle_view)?,
             Action::PrepareDraft { source, sender } => self.prepare_draft(source, sender)?,
             Action::Edit => self.edit()?,
@@ -1171,7 +1246,10 @@ impl App {
             && !self.marking_read.contains(&message.id)
         {
             let id = message.id.clone();
-            if self.active_maintenance.is_some() || self.active_delivery.is_some() {
+            if self.active_maintenance.is_some()
+                || self.active_filing.is_some()
+                || self.active_delivery.is_some()
+            {
                 self.deferred_reads.insert(id);
             } else {
                 self.queue_read_mark(id)?;
@@ -1641,7 +1719,9 @@ impl App {
                 (&preview.messages, preview.selected, true)
             }
             Some(ReadTarget::Message { position, .. }) => (&self.messages, *position, false),
-            Some(ReadTarget::Preview(_)) | None => (&self.messages, self.message, false),
+            Some(ReadTarget::Preview(_) | ReadTarget::FilingSources) | None => {
+                (&self.messages, self.message, false)
+            }
         };
         let position = from
             .checked_add_signed(step)
@@ -1681,6 +1761,13 @@ impl App {
 
     fn pending_target(&self) -> Option<&ReadTarget> {
         self.pending_read.as_ref().map(|pending| &pending.target)
+    }
+
+    fn message_loading(&self) -> bool {
+        matches!(
+            self.pending_target(),
+            Some(ReadTarget::Thread(_) | ReadTarget::Message { .. })
+        )
     }
 
     fn request_body(&mut self, id: String, files: Vec<PathBuf>) -> Result<u64> {
@@ -1725,6 +1812,9 @@ impl App {
         let from = std::mem::replace(&mut self.mode, previous);
         if generated::screen(from).1 == Content::Preview {
             self.attachment_preview = None;
+        }
+        if from == Mode::FileTo {
+            self.filing_sources.clear();
         }
         self.scroll = 0;
         generated::go_back(self, from, previous)
@@ -1889,41 +1979,83 @@ impl App {
             self.mailboxes.iter().any(|view| view.physical.is_some()),
             "configure physical account folders first"
         );
-        let mut sources = Vec::new();
-        for id in self.targeted_ids()? {
-            let message = self.backend.message(&id, None)?;
-            let path = self
-                .message_file(&message)?
-                .context("select a physical copy before moving this message")?
-                .1;
-            sources.push(operations::MaildirSource::open(&path)?);
-        }
-        self.filing_sources = sources;
+        let selection = self.mail_selection()?;
+        let ticket = self.reader.request(ReadRequest::FilingSources {
+            view: self.mailboxes[self.mailbox].clone(),
+            selection,
+        })?;
+        self.filing_sources.clear();
+        self.pending_read = Some(PendingRead {
+            ticket,
+            target: ReadTarget::FilingSources,
+        });
         Ok(())
     }
 
-    fn file_messages(&mut self) -> Result<()> {
+    fn start_filing(&mut self, skip_on_back: Option<Mode>) -> Result<()> {
+        self.writable()?;
+        ensure!(
+            !self.filing_sources.is_empty(),
+            "no messages selected for filing"
+        );
         let (_, selected) = self
             .chooser_mailboxes(true)
             .nth(self.chooser)
             .context("choose a destination folder")?;
         let folder = selected
             .physical
-            .as_deref()
+            .clone()
             .context("choose a physical folder")?;
-        let root = self
-            .config
-            .mail_root
-            .as_ref()
-            .context("configure mail_root")?;
-        let destination = folders::filing_destination(root, folder, selected.discovered)?;
-        let status = format!("Moved to {folder}");
-        while let Some(source) = self.filing_sources.last() {
-            source.move_to(&destination)?;
-            self.filing_sources.pop();
+        let discovered = selected.discovered;
+        let sources = std::mem::take(&mut self.filing_sources);
+        if let Err(error) = self.writes.try_send(MailWrite::File {
+            folder: folder.clone(),
+            discovered,
+            sources,
+        }) {
+            let MailWrite::File { sources, .. } = error.into_inner() else {
+                unreachable!()
+            };
+            self.filing_sources = sources;
+            anyhow::bail!("mail writer stopped");
         }
-        self.status = status;
+        self.active_filing = Some(ActiveFiling {
+            folder,
+            skip_on_back,
+            reindexing: false,
+        });
         Ok(())
+    }
+
+    fn filing_finished(&mut self, remaining: Vec<operations::MaildirSource>, result: Result<()>) {
+        let Some(filing) = self.active_filing.take() else {
+            return;
+        };
+        let mut leave = Ok(());
+        if remaining.is_empty() {
+            if self.mode == Mode::FileTo {
+                if filing
+                    .skip_on_back
+                    .is_some_and(|mode| self.previous.last() == Some(&mode))
+                {
+                    self.previous.pop();
+                }
+                leave = self.back();
+            }
+            self.previous.retain(|mode| *mode != Mode::FileTo);
+        } else if self.mode == Mode::FileTo || self.previous.contains(&Mode::FileTo) {
+            self.filing_sources = remaining;
+        }
+        let reads = self.flush_deferred_reads();
+        let refresh = self.refresh_open_mailbox();
+        let result = result
+            .and(leave.context("Could not close the folder picker"))
+            .and(refresh.context("Could not refresh the mailbox after filing"))
+            .and(reads.context("Could not queue read state after filing"));
+        self.write_notice = Some(match result {
+            Ok(()) => format!("Moved to {}", filing.folder),
+            Err(error) => format!("{error:#}"),
+        });
     }
 
     fn prompt_key(&mut self, event: KeyEvent) -> Result<()> {
@@ -2119,13 +2251,13 @@ impl App {
             }
             Some(ReadTarget::Message { position, .. }) => (&self.messages, *position),
             Some(ReadTarget::Preview(_)) => return Vec::new(),
-            None => (&self.messages, self.message),
+            Some(ReadTarget::FilingSources) | None => (&self.messages, self.message),
         };
         let Some(message) = messages.get(position) else {
             return Vec::new();
         };
         let position_label = format!("Message {}/{}", position + 1, messages.len());
-        if self.pending_read.is_some() && message.files.len() > 1 {
+        if self.message_loading() && message.files.len() > 1 {
             return vec![position_label];
         }
         generated::MESSAGE_COLUMNS
@@ -2191,7 +2323,7 @@ impl App {
     }
 
     fn visible_message(&self, width: u16, height: u16) -> Vec<String> {
-        if self.pending_read.is_some() {
+        if self.message_loading() {
             return vec!["Loading body…".into()];
         }
         let height = usize::from(height);
@@ -2202,7 +2334,7 @@ impl App {
     }
 
     fn scroll_message(&mut self, amount: isize) {
-        if self.pending_read.is_some() {
+        if self.message_loading() {
             return;
         }
         let frame = self.frame_shell();
@@ -2288,7 +2420,7 @@ impl App {
     }
 
     fn showing_raw(&self) -> bool {
-        self.raw_pager.is_some() && self.pending_read.is_none()
+        self.raw_pager.is_some() && !self.message_loading()
     }
 
     fn has_thread_list(&self, frame: &Frame) -> bool {
@@ -2502,11 +2634,12 @@ impl App {
             notice.clone()
         } else if self.pending_read.is_some() {
             if self.status.is_empty() {
-                if matches!(self.pending_target(), Some(ReadTarget::Preview(_))) {
-                    "Loading calendar invitation… · Esc cancels".into()
-                } else {
-                    "Loading message… · Esc cancels".into()
+                match self.pending_target() {
+                    Some(ReadTarget::Preview(_)) => "Loading calendar invitation… · Esc cancels",
+                    Some(ReadTarget::FilingSources) => "Preparing messages to move… · Esc cancels",
+                    _ => "Loading message… · Esc cancels",
                 }
+                .into()
             } else {
                 self.status.clone()
             }
@@ -2520,6 +2653,13 @@ impl App {
             self.status.clone()
         } else if let Some(delivery) = &self.active_delivery {
             delivery.label().into()
+        } else if let Some(filing) = &self.active_filing {
+            if filing.reindexing {
+                "Indexing moved messages…"
+            } else {
+                "Moving messages…"
+            }
+            .into()
         } else if let Some(maintenance) = &self.active_maintenance {
             maintenance.task.label(maintenance.reindexing).into()
         } else if self.pending_write.is_some() {
@@ -2547,7 +2687,7 @@ fn changes_mail(action: Action) -> bool {
             | Action::SyncIndex { .. }
             | Action::ApplyMoves { .. }
             | Action::ChooseDestination
-            | Action::FileMessages
+            | Action::FileMessages { .. }
             | Action::Sync { .. }
             | Action::Postpone(_)
             | Action::Send { .. }
@@ -2648,6 +2788,73 @@ fn read_thread_headers(backend: &Backend, request: ThreadRequest) -> Result<Thre
         .position(|message| message.tags.iter().any(|tag| tag == request.prefer_tag))
         .unwrap_or(messages.len() - 1);
     Ok(ThreadHeaders { messages, selected })
+}
+
+fn prepare_filing_sources(
+    backend: &Backend,
+    config: &Config,
+    view: &Mailbox,
+    selection: MailSelection,
+) -> Result<Vec<operations::MaildirSource>> {
+    selection
+        .resolve(backend)?
+        .into_iter()
+        .map(|id| {
+            let (_, path) = message_file(backend, config, view, &id)?
+                .context("select a physical copy before moving this message")?;
+            operations::MaildirSource::open(&path)
+        })
+        .collect()
+}
+
+fn run_filing(
+    backend: &Backend,
+    config: &Config,
+    folder: &str,
+    discovered: bool,
+    sources: &mut Vec<operations::MaildirSource>,
+    finished: &Sender<WriteResult>,
+) -> Result<()> {
+    let root = config.mail_root.as_ref().context("configure mail_root")?;
+    let destination = folders::filing_destination(root, folder, discovered)?;
+    for source in &*sources {
+        source
+            .ensure_current()
+            .context("selected Maildir file changed before filing")?;
+    }
+
+    let count = sources.len();
+    let moved = (|| -> Result<()> {
+        while let Some(source) = sources.last() {
+            let transfer = source.move_to(&destination);
+            if transfer.is_ok()
+                || transfer
+                    .as_ref()
+                    .is_err_and(|error| error.is::<operations::CommittedMoveError>())
+            {
+                sources.pop();
+            }
+            transfer?;
+        }
+        Ok(())
+    })();
+    let completed = count - sources.len();
+    let _ = finished.try_send(WriteResult::FilingReindexing);
+    let indexed = backend.reindex();
+    match (moved, indexed) {
+        (Ok(()), indexed) => {
+            indexed.with_context(|| format!("Moved to {folder}, but reindexing failed"))
+        }
+        (Err(error), indexed) => {
+            let error = error.context(format!("Filing stopped after {completed} of {count} moves"));
+            match indexed {
+                Ok(()) => Err(error),
+                Err(index_error) => {
+                    Err(error.context(format!("Reindexing also failed: {index_error:#}")))
+                }
+            }
+        }
+    }
 }
 
 fn read_attachment(

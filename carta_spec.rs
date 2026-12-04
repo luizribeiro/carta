@@ -774,13 +774,9 @@ pub const BINDINGS: &[Binding] = &[
     binding(
         FILE_TO,
         &[Key::Enter],
-        &[
-            A::FileMessages,
-            A::Reindex,
-            A::SkipOnBack(Mode::Pager),
-            A::Back,
-            A::Refresh,
-        ],
+        &[A::FileMessages {
+            skip_on_back: Some(Mode::Pager),
+        }],
         "Move here",
     ),
     binding(

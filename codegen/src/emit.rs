@@ -473,6 +473,10 @@ fn validate_actions(actions: &[Action], views: &BTreeSet<&str>) -> Result<()> {
                 index + 1 == actions.len(),
                 "send must be the last action in a route"
             ),
+            Action::FileMessages { .. } => ensure!(
+                index + 1 == actions.len(),
+                "file messages must be the last action in a route"
+            ),
             Action::PrepareDraft { sender, .. } => {
                 ensure!(!sender.is_empty(), "draft has no sender rules")
             }
@@ -591,9 +595,12 @@ fn action_tokens(action: &Action) -> TokenStream {
         Action::Status(message) => quote!(Action::Status(#message)),
         Action::Sync { idle_view } => quote!(Action::Sync { idle_view: #idle_view }),
         Action::SyncIndex { context } => quote!(Action::SyncIndex { context: #context }),
-        Action::SkipOnBack(mode) => {
-            let mode = unit(quote!(Mode), mode);
-            quote!(Action::SkipOnBack(#mode))
+        Action::FileMessages { skip_on_back } => {
+            let skip_on_back = skip_on_back.map_or(quote!(None), |mode| {
+                let mode = unit(quote!(Mode), mode);
+                quote!(Some(#mode))
+            });
+            quote!(Action::FileMessages { skip_on_back: #skip_on_back })
         }
         Action::PrepareChooser { select_current } => {
             quote!(Action::PrepareChooser { select_current: #select_current })
@@ -897,6 +904,15 @@ mod tests {
                 ][..],
                 "send",
             ),
+            (
+                &[
+                    Action::FileMessages {
+                        skip_on_back: Some(Mode::Pager),
+                    },
+                    Action::Refresh,
+                ][..],
+                "file messages",
+            ),
         ] {
             let binding = Binding { actions, ..FIRST };
             let error = generate(&fixture(&screens(), &prompts(), &[binding])).unwrap_err();
@@ -905,6 +921,29 @@ mod tests {
                 format!("{name} must be the last action in a route")
             );
         }
+    }
+
+    #[test]
+    fn generates_the_optional_mode_to_skip_after_filing() {
+        let binding = Binding {
+            modes: &[Mode::FileTo],
+            keys: &[Key::Enter],
+            actions: &[Action::FileMessages {
+                skip_on_back: Some(Mode::Pager),
+            }],
+            help: "Move here",
+            repeat: false,
+            alternative: None,
+        };
+        let source = generate(&fixture(&screens(), &prompts(), &[binding])).unwrap();
+        assert!(source.contains("skip_on_back: Some(Mode::Pager)"));
+
+        let binding = Binding {
+            actions: &[Action::FileMessages { skip_on_back: None }],
+            ..binding
+        };
+        let source = generate(&fixture(&screens(), &prompts(), &[binding])).unwrap();
+        assert!(source.contains("skip_on_back: None"));
     }
 
     #[test]

@@ -84,6 +84,21 @@ pub struct MaildirSource {
     file: fs::File,
 }
 
+#[derive(Debug)]
+pub(crate) struct CommittedMoveError(anyhow::Error);
+
+impl std::fmt::Display for CommittedMoveError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("message moved, but syncing its previous directory failed")
+    }
+}
+
+impl std::error::Error for CommittedMoveError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.0.as_ref())
+    }
+}
+
 impl MaildirSource {
     pub fn open(path: &Path) -> Result<Self> {
         let directory = path.parent().context("missing Maildir source directory")?;
@@ -264,8 +279,7 @@ fn move_selected_maildir(
     }
     fs::remove_file(&resolved_source)
         .context("unlink Maildir source after publishing destination")?;
-    sync_directory(&source_directory)
-        .context("message moved, but syncing its previous directory failed")?;
+    sync_directory(&source_directory).map_err(CommittedMoveError)?;
     Ok(target)
 }
 

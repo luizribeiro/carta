@@ -18,6 +18,7 @@ python3 tests/terminal_smoke.py target/debug/carta \
   --exercise-streaming-mailbox --exercise-neomutt-drafts --exercise-responsive-reader
 python3 -B tests/reader_preview_smoke.py target/debug/carta
 python3 -B tests/calendar_preview_smoke.py target/debug/carta
+python3 -B tests/filing_smoke.py target/debug/carta
 ```
 
 The terminal tests use disposable Maildirs. The Rust backend tests use the
@@ -104,9 +105,10 @@ background. Carta reports the result in the status line and returns to Inbox if
 you stay idle or refreshes the mailbox you continued using.
 `Ctrl-R` runs sync in the background. You can keep reading while sync runs, and
 mail writes are available again after reindexing. Carta returns to Inbox after
-an idle sync or refreshes the view you continued using. Use `l` to file the
-selected copy directly. Carta reads legacy archive and trash tags when only
-one account Inbox contains the message.
+an idle sync or refreshes the view you continued using. Use `l` to choose a
+folder for the selected copy. Press Enter to move it in the background. You can
+return to reading while Carta moves the files and reindexes. Carta reads legacy
+archive and trash tags when only one account Inbox contains the message.
 `c` opens the external editor for a new message. In Compose, use `a` to attach
 a file, `x` to remove an attachment, `p` to postpone, and `y` to confirm sending.
 After confirmation, delivery and Sent indexing run in the background. Press `q`

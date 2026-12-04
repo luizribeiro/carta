@@ -255,7 +255,6 @@ pub enum Action {
     OpenMailbox,
     Message(isize),
     Back,
-    SkipOnBack(Mode),
     Quit,
     View(&'static str),
     AccountFolder(usize, Folder),
@@ -296,7 +295,9 @@ pub enum Action {
     PrepareChooser {
         select_current: bool,
     },
-    FileMessages,
+    FileMessages {
+        skip_on_back: Option<Mode>,
+    },
     Sync {
         idle_view: &'static str,
     },
