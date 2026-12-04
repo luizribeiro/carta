@@ -1,5 +1,6 @@
 use carta_codegen::{
-    Action as A, Alternative, Binding, Condition, Content, Folder, Key, Mode, Screen, View,
+    Action as A, Alternative, BackRule, Binding, Condition, Content, DraftSource, Folder, Key,
+    Mode, Prompt, PromptAccept, PromptId, PromptInitial, Screen, SenderRule, TextInput, View,
 };
 
 const MAIL: &[Mode] = &[Mode::Index, Mode::Pager];
@@ -12,24 +13,49 @@ const COMPOSE: &[Mode] = &[Mode::Compose];
 const VIEWS_SCREEN: &[Mode] = &[Mode::Views];
 const ALL: &[Mode] = &Mode::ALL;
 
+pub const INITIAL_MODE: Mode = Mode::Index;
 pub const INITIAL_VIEW: &str = "inbox";
 
 pub const SCREENS: &[Screen] = &[
     screen(Mode::Index, "Carta", Content::Threads),
-    screen(Mode::Pager, "Carta · Message", Content::Message),
-    screen(Mode::Compose, "Carta · Compose", Content::Draft),
+    Screen {
+        on_back: Some(BackRule {
+            target: Some(Mode::Index),
+            when: None,
+            actions: &[A::Refresh],
+        }),
+        ..screen(Mode::Pager, "Carta · Message", Content::Message)
+    },
+    Screen {
+        on_back: Some(BackRule {
+            target: None,
+            when: Some(Condition::HasDraft),
+            actions: &[A::Status("Draft retained. Open compose to resume.")],
+        }),
+        ..screen(Mode::Compose, "Carta · Compose", Content::Draft)
+    },
     screen(
         Mode::Attachments,
         "Carta · Attachments",
         Content::Attachments,
     ),
     screen(Mode::Links, "Carta · Links", Content::Links),
-    screen(
-        Mode::FileTo,
-        "Carta · Move to folder",
-        Content::Destinations,
-    ),
-    screen(Mode::Views, "Carta · Mailboxes", Content::Mailboxes),
+    Screen {
+        on_enter: &[A::PrepareChooser {
+            select_current: false,
+        }],
+        ..screen(
+            Mode::FileTo,
+            "Carta · Move to folder",
+            Content::Destinations,
+        )
+    },
+    Screen {
+        on_enter: &[A::PrepareChooser {
+            select_current: true,
+        }],
+        ..screen(Mode::Views, "Carta · Mailboxes", Content::Mailboxes)
+    },
     screen(Mode::Help, "Carta · Keyboard shortcuts", Content::Shortcuts),
 ];
 
@@ -38,6 +64,96 @@ const fn screen(mode: Mode, title: &'static str, content: Content) -> Screen {
         mode,
         title,
         content,
+        on_enter: &[],
+        on_back: None,
+    }
+}
+
+pub const PROMPTS: &[Prompt] = &[
+    text_prompt(
+        PromptId::Limit,
+        "Limit (Notmuch query)",
+        PromptInitial::CurrentLimit,
+        TextInput::SetLimit,
+    ),
+    text_prompt(
+        PromptId::FilterMailboxes,
+        "Filter mailboxes",
+        PromptInitial::Empty,
+        TextInput::FilterMailboxes,
+    ),
+    text_prompt(
+        PromptId::SaveRaw,
+        "Save message to path",
+        PromptInitial::Empty,
+        TextInput::SaveRaw,
+    ),
+    text_prompt(
+        PromptId::SaveAttachment,
+        "Save attachment to path",
+        PromptInitial::AttachmentFilename,
+        TextInput::SaveAttachment,
+    ),
+    text_prompt(
+        PromptId::AttachFile,
+        "Attach file",
+        PromptInitial::Empty,
+        TextInput::AttachFile,
+    ),
+    text_prompt(
+        PromptId::RemoveAttachment,
+        "Remove attachment number",
+        PromptInitial::Empty,
+        TextInput::RemoveAttachment,
+    ),
+    Prompt {
+        id: PromptId::ConfirmSend,
+        label: "to send",
+        initial: PromptInitial::Empty,
+        accept: PromptAccept::Confirm {
+            word: "yes",
+            declined: "Send cancelled",
+        },
+        then: &[
+            A::Send {
+                sent_copy: Folder::Sent,
+            },
+            A::ClearDraft,
+            A::Back,
+            A::SyncIndex {
+                context: "message sent",
+            },
+            A::Status("Message sent"),
+        ],
+    },
+    Prompt {
+        id: PromptId::ConfirmDiscard,
+        label: "to close the draft editor",
+        initial: PromptInitial::Empty,
+        accept: PromptAccept::Confirm {
+            word: "discard",
+            declined: "Discard cancelled",
+        },
+        then: &[
+            A::ClearDraft,
+            A::Back,
+            A::Status("Editor session discarded"),
+        ],
+    },
+];
+
+const fn text_prompt(
+    id: PromptId,
+    label: &'static str,
+    initial: PromptInitial,
+    input: TextInput,
+) -> Prompt {
+    Prompt {
+        id,
+        label,
+        initial,
+        accept: PromptAccept::Text(input),
+        then: &[],
     }
 }
 
@@ -79,11 +195,43 @@ const fn binding(
 
 use Key::{Char as C, Ctrl};
 
+const MESSAGE_SENDERS: &[SenderRule] = &[
+    SenderRule::SelectedMailbox,
+    SenderRule::UniqueMessageFolder,
+    SenderRule::OnlyAccount,
+];
+const NEW_SENDERS: &[SenderRule] = &[SenderRule::SelectedMailbox, SenderRule::FirstAccount];
+
+const fn prepare(source: DraftSource, sender: &'static [SenderRule]) -> A {
+    A::PrepareDraft { source, sender }
+}
+
+const COMPOSE_NEW: &[A] = &[
+    prepare(DraftSource::New, NEW_SENDERS),
+    A::Screen(Mode::Compose),
+    A::Edit,
+];
+const COMPOSE_STORED: &[A] = &[
+    prepare(DraftSource::Stored(Folder::Drafts), MESSAGE_SENDERS),
+    A::Screen(Mode::Compose),
+    A::Edit,
+];
+
+const fn compose_message() -> Binding {
+    Binding {
+        alternative: Some(Alternative {
+            when: Condition::HasDraft,
+            actions: &[A::Screen(Mode::Compose)],
+        }),
+        ..binding(MAIL, &[C('c')], COMPOSE_NEW, "Compose")
+    }
+}
+
 const fn open_message(keys: &'static [Key]) -> Binding {
     Binding {
         alternative: Some(Alternative {
             when: Condition::WritableFolder(Folder::Drafts),
-            actions: &[A::ResumeDraft(Folder::Drafts)],
+            actions: COMPOSE_STORED,
         }),
         ..binding(
             INDEX,
@@ -167,7 +315,12 @@ pub const BINDINGS: &[Binding] = &[
         &[A::CycleView(-1)],
         "Previous mailbox",
     ),
-    binding(INDEX, &[C('/')], &[A::Limit], "Limit this mailbox"),
+    binding(
+        INDEX,
+        &[C('/')],
+        &[A::Prompt(PromptId::Limit)],
+        "Limit this mailbox",
+    ),
     binding(INDEX, &[C('x')], &[A::TagThread], "Select thread"),
     binding(
         INDEX,
@@ -225,10 +378,42 @@ pub const BINDINGS: &[Binding] = &[
         &[A::Reindex, A::Refresh],
         "Refresh mailbox",
     ),
-    binding(MAIL, &[C('c')], &[A::Compose], "Compose"),
-    binding(MAIL, &[C('r')], &[A::Reply(false)], "Reply"),
-    binding(MAIL, &[C('a')], &[A::Reply(true)], "Group reply"),
-    binding(MAIL, &[C('f')], &[A::Forward], "Forward"),
+    compose_message(),
+    binding(
+        MAIL,
+        &[C('r')],
+        &[
+            prepare(DraftSource::Reply { all: false }, MESSAGE_SENDERS),
+            A::Screen(Mode::Compose),
+            A::Edit,
+        ],
+        "Reply",
+    ),
+    binding(
+        MAIL,
+        &[C('a')],
+        &[
+            prepare(DraftSource::Reply { all: true }, MESSAGE_SENDERS),
+            A::Screen(Mode::Compose),
+            A::Edit,
+        ],
+        "Group reply",
+    ),
+    binding(
+        MAIL,
+        &[C('f')],
+        &[
+            prepare(
+                DraftSource::Forward {
+                    introduction: "---------- Forwarded message ----------",
+                },
+                MESSAGE_SENDERS,
+            ),
+            A::Screen(Mode::Compose),
+            A::Edit,
+        ],
+        "Forward",
+    ),
     binding(MAIL, &[C('O')], &[A::OpenBrowser], "Open in browser"),
     binding(
         PAGER,
@@ -243,7 +428,12 @@ pub const BINDINGS: &[Binding] = &[
         "Previous message in thread",
     ),
     binding(PAGER, &[C('o')], &[A::OpenBrowser], "Open in browser"),
-    binding(PAGER, &[C('s')], &[A::SaveRaw], "Save raw message"),
+    binding(
+        PAGER,
+        &[C('s')],
+        &[A::Prompt(PromptId::SaveRaw)],
+        "Save raw message",
+    ),
     binding(VIEWS_SCREEN, &[C('j')], &[A::Move(1)], "Next mailbox"),
     binding(VIEWS_SCREEN, &[C('k')], &[A::Move(-1)], "Previous mailbox"),
     binding(VIEWS_SCREEN, &[Key::Down], &[A::Move(1)], "Next mailbox"),
@@ -267,8 +457,38 @@ pub const BINDINGS: &[Binding] = &[
         "Up",
     ),
     binding(COMPOSE, &[C('e')], &[A::Edit], "Edit with editor"),
-    binding(COMPOSE, &[C('p')], &[A::Postpone], "Save draft"),
-    binding(COMPOSE, &[C('y')], &[A::Send], "Send"),
+    binding(
+        COMPOSE,
+        &[C('p')],
+        &[
+            A::Postpone(Folder::Drafts),
+            A::ClearDraft,
+            A::Back,
+            A::SyncIndex {
+                context: "draft saved",
+            },
+            A::Status("Draft saved"),
+        ],
+        "Save draft",
+    ),
+    binding(
+        COMPOSE,
+        &[C('a')],
+        &[A::Prompt(PromptId::AttachFile)],
+        "Attach file",
+    ),
+    binding(
+        COMPOSE,
+        &[C('x')],
+        &[A::Prompt(PromptId::RemoveAttachment)],
+        "Remove attachment",
+    ),
+    binding(
+        COMPOSE,
+        &[C('y')],
+        &[A::Prompt(PromptId::ConfirmSend)],
+        "Send",
+    ),
     binding(PAGER, &[C('`')], &[A::RawPager], "Toggle raw message"),
     binding(
         MAIL,
@@ -276,8 +496,18 @@ pub const BINDINGS: &[Binding] = &[
         &[A::ToggleUnread, A::Refresh],
         "Toggle unread",
     ),
-    binding(COMPOSE, &[C('d')], &[A::Discard], "Discard draft"),
-    binding(PAGER, &[C('v')], &[A::Attachments], "Attachments"),
+    binding(
+        COMPOSE,
+        &[C('d')],
+        &[A::Prompt(PromptId::ConfirmDiscard)],
+        "Discard draft",
+    ),
+    binding(
+        PAGER,
+        &[C('v')],
+        &[A::Attachments, A::Screen(Mode::Attachments)],
+        "Attachments",
+    ),
     binding(ATTACHMENTS, &[C('j')], &[A::Move(1)], "Next attachment"),
     binding(
         ATTACHMENTS,
@@ -307,7 +537,7 @@ pub const BINDINGS: &[Binding] = &[
     binding(
         ATTACHMENTS,
         &[C('s')],
-        &[A::SaveAttachment],
+        &[A::Prompt(PromptId::SaveAttachment)],
         "Save attachment",
     ),
     binding(
@@ -322,7 +552,12 @@ pub const BINDINGS: &[Binding] = &[
         &[A::AccountFolder(1, Folder::Inbox)],
         "Second account inbox",
     ),
-    binding(MAIL, &[C('l')], &[A::ChooseDestination], "Move to folder"),
+    binding(
+        MAIL,
+        &[C('l')],
+        &[A::ChooseDestination, A::Screen(Mode::FileTo)],
+        "Move to folder",
+    ),
     binding(FILE_TO, &[C('j')], &[A::Move(1)], "Next folder"),
     binding(FILE_TO, &[C('k')], &[A::Move(-1)], "Previous folder"),
     binding(FILE_TO, &[Key::Down], &[A::Move(1)], "Next folder"),
@@ -330,10 +565,21 @@ pub const BINDINGS: &[Binding] = &[
     binding(
         FILE_TO,
         &[Key::Enter],
-        &[A::FileMessages, A::Reindex, A::Back, A::Refresh],
+        &[
+            A::FileMessages,
+            A::Reindex,
+            A::SkipOnBack(Mode::Pager),
+            A::Back,
+            A::Refresh,
+        ],
         "Move here",
     ),
-    binding(MAIL, &[C('L')], &[A::ShowLinks], "List links"),
+    binding(
+        MAIL,
+        &[C('L')],
+        &[A::ShowLinks, A::Screen(Mode::Links)],
+        "List links",
+    ),
     binding(LINKS, &[C('j')], &[A::Move(1)], "Next link"),
     binding(LINKS, &[C('k')], &[A::Move(-1)], "Previous link"),
     binding(LINKS, &[Key::Down], &[A::Move(1)], "Next link"),
@@ -343,7 +589,7 @@ pub const BINDINGS: &[Binding] = &[
     binding(
         &[Mode::Views, Mode::FileTo],
         &[C('/')],
-        &[A::FilterMailboxes],
+        &[A::Prompt(PromptId::FilterMailboxes)],
         "Filter mailboxes",
     ),
 ];

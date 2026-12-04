@@ -28,10 +28,12 @@ FIRST_BODY = "First account fixture body"
 FIXTURE_URL = "https://example.test/carta/fixture?mode=links"
 PROJECT_SUBJECT = "Unconfigured Projects fixture thread"
 RESEARCH_SUBJECT = "Research fixture thread created during the session"
+SYNC_SUBJECT = "Message delivered by the synthetic sync command"
 SECOND_BODY = "Second account fixture body"
 DUPLICATE_BODY = "First account copy of second message"
 DECOY_SUBJECT = "Newer fixture thread"
 ATTACHMENT_NAME = "sample.bin"
+OUTBOUND_ATTACHMENT_NAME = "outbound fixture.bin"
 ATTACHMENT_BYTES = b"Carta\x00fixture\xff\r\n" + bytes(range(256))
 COMPOSE_SUBJECT = "Fixture edited subject"
 COMPOSE_BODY = "Fixture body edited outside Carta"
@@ -70,6 +72,7 @@ def create_maildir(folder):
 
 def create_fixture(
     work, *, compose=False, archive=False, duplicate=False, projects=False, drafts=False,
+    outbound=False, sync=False,
 ):
     mail = work / "mail"
     accounts = {"one": "one@example.test", "two": "two@example.test"}
@@ -83,7 +86,10 @@ def create_fixture(
         encoding="utf-8",
     )
     profile = work / "carta.toml"
-    commands = create_compose_commands(work, persisted=drafts) if compose or drafts else {}
+    commands = (
+        create_compose_commands(work, persisted=drafts, outbound=outbound)
+        if compose or drafts else {}
+    )
     settings = []
     if compose or drafts:
         editor = shlex.join(commands["editor"])
@@ -93,6 +99,9 @@ def create_fixture(
     if archive:
         move = json.dumps(create_archive_hook(work))
         settings.append(f"move_command = {move}")
+    if sync:
+        command = json.dumps(create_sync_hook(work, notmuch_config))
+        settings.append(f"sync_command = {command}")
     account_tables = []
     for name, address in accounts.items():
         folder = f"{name}/Inbox"
@@ -109,7 +118,7 @@ def create_fixture(
             account += 'send_command = ["false"]\n'
         if archive:
             account += f'archive = "{name}/Archive"\n'
-        if drafts and name == "one":
+        if (drafts or outbound) and name == "one":
             account += 'drafts = "one/Drafts"\n'
         account_tables.append(account)
     profile.write_text(
@@ -144,9 +153,10 @@ def create_fixture(
             "Independent unconfigured folder content.",
         )
 
-    if drafts:
+    if drafts or outbound:
         draft = work / "mail" / "one" / "Drafts"
         create_maildir(draft)
+    if drafts:
         (draft / "cur" / "persisted:2,DS").write_text(
             "From: one@example.test\n"
             "To: fixture-recipient@example.test\n"
@@ -180,7 +190,7 @@ def create_fixture(
     return profile, env
 
 
-def create_compose_commands(work, *, persisted=False):
+def create_compose_commands(work, *, persisted=False, outbound=False):
     editor = work / "editor.py"
     message = (
         "From: one@example.test\n"
@@ -193,6 +203,8 @@ def create_compose_commands(work, *, persisted=False):
 from pathlib import Path
 import sys
 import termios
+from email import policy
+from email.parser import Parser
 
 assert all(os.isatty(fd) for fd in (0, 1, 2))
 flags = termios.tcgetattr(0)[3]
@@ -200,6 +212,14 @@ assert flags & termios.ICANON and flags & termios.ECHO
 draft = Path(sys.argv[1])
 original = draft.read_text()
 assert all(fragment in original for fragment in {expected!r})
+if {outbound!r}:
+    calls = Path("editor-calls")
+    if calls.exists():
+        parsed = Parser(policy=policy.default).parsestr(original)
+        assert not parsed.is_multipart()
+        assert {COMPOSE_BODY!r} in original
+    with calls.open("a") as log:
+        log.write("edited\\n")
 draft.write_text({message!r})
 print({EDITOR_MARKER!r}, flush=True)
 """,
@@ -261,6 +281,34 @@ assert not originals and seen["archive_exists"]
         encoding="utf-8",
     )
     return [sys.executable, str(hook)]
+
+
+def create_sync_hook(work, notmuch_config):
+    incoming = work / "remote-fixture"
+    create_maildir(incoming)
+    write_message(
+        incoming, "synced", "one@example.test", SYNC_SUBJECT, 7,
+        "This fixture message was delivered only by the configured fake sync.",
+    )
+    hook = work / "fixture-sync.py"
+    hook.write_text(
+        """import os
+from pathlib import Path
+import shutil
+import sys
+
+actual_config = os.environ.get("NOTMUCH_CONFIG")
+with Path("sync-calls").open("a") as calls:
+    calls.write(repr(actual_config) + "\\n")
+assert actual_config == sys.argv[1]
+source = Path("remote-fixture") / "new" / "synced"
+target = Path("mail") / "one" / "Inbox" / "new" / "synced"
+with source.open("rb") as incoming, target.open("xb") as received:
+    shutil.copyfileobj(incoming, received)
+""",
+        encoding="utf-8",
+    )
+    return [sys.executable, str(hook), str(notmuch_config)]
 
 
 class Terminal:
@@ -403,6 +451,30 @@ def exercise(terminal, open_key, work, env, writable):
         open_thread(terminal, open_key)
         return_to_index(terminal)
         exercise_physical_folder(terminal, open_key)
+    start = len(terminal.output)
+    terminal.send("q")
+    terminal.expect(LEAVE_SCREEN, after=start)
+
+
+def exercise_sync(terminal, work, env):
+    terminal.expect(ENTER_SCREEN, "Carta · Inbox · 2 threads", DECOY_SUBJECT, THREAD_SUBJECT)
+    expect_count(env, "id:synced@example.test", 0)
+    start = len(terminal.output)
+    terminal.send("gP")
+    terminal.expect("Carta · two · Inbox · 1 threads", after=start)
+
+    start = len(terminal.output)
+    terminal.send("\x12")
+    terminal.expect(
+        LEAVE_SCREEN, "Carta · Synchronizing mail", ENTER_SCREEN,
+        "Carta · Inbox · 3 threads", SYNC_SUBJECT,
+        after=start,
+    )
+    expect_count(env, 'id:synced@example.test AND folder:"one/Inbox"', 1)
+    calls = (work / "sync-calls").read_text().splitlines()
+    if calls != [repr(env["NOTMUCH_CONFIG"])]:
+        raise AssertionError(f"Expected one sync with the configured Notmuch path, got {calls!r}")
+
     start = len(terminal.output)
     terminal.send("q")
     terminal.expect(LEAVE_SCREEN, after=start)
@@ -673,6 +745,14 @@ def exercise_compose(terminal, work):
     terminal.send("c")
     expect_editor_return(terminal, start)
 
+    confirm_send(terminal, work, "Carta · Inbox · 2 threads")
+
+    start = len(terminal.output)
+    terminal.send("q")
+    terminal.expect(LEAVE_SCREEN, after=start)
+
+
+def confirm_send(terminal, work, listing):
     start = len(terminal.output)
     terminal.send("y")
     terminal.expect("Type yes to send", after=start)
@@ -680,14 +760,90 @@ def exercise_compose(terminal, work):
         raise AssertionError("Carta sent before confirmation")
     start = len(terminal.output)
     terminal.send("yes\r")
-    terminal.expect("Message sent", "Carta · Inbox · 2 threads", after=start)
+    terminal.expect("Message sent", listing, after=start)
 
+
+def verify_outbound_part(message):
+    if message.get_content_type() != "multipart/mixed":
+        raise AssertionError("Expected multipart/mixed for a message with an attachment")
+    attachments = list(message.iter_attachments())
+    if (
+        len(attachments) != 1
+        or attachments[0].get_filename() != OUTBOUND_ATTACHMENT_NAME
+        or attachments[0].get_payload(decode=True) != ATTACHMENT_BYTES
+    ):
+        raise AssertionError("MIME attachment filename or binary content changed")
+
+
+def exercise_outbound_attachment(terminal, open_key, work):
+    inbox = "Carta · Inbox · 2 threads"
+    terminal.expect(ENTER_SCREEN, inbox)
+    start = len(terminal.output)
+    terminal.send("c")
+    expect_editor_return(terminal, start)
+
+    upload = work / OUTBOUND_ATTACHMENT_NAME
+    upload.write_bytes(ATTACHMENT_BYTES)
+    start = len(terminal.output)
+    terminal.send("a")
+    terminal.expect("Attach file", after=start)
+    start = len(terminal.output)
+    terminal.send(f"{OUTBOUND_ATTACHMENT_NAME}\r")
+    terminal.expect(OUTBOUND_ATTACHMENT_NAME, after=start)
+
+    start = len(terminal.output)
+    terminal.send("p")
+    terminal.expect("Draft saved", inbox, after=start)
+    draft_folder = work / "mail" / "one" / "Drafts"
+    drafts = [*draft_folder.glob("new/*"), *draft_folder.glob("cur/*")]
+    if len(drafts) != 1:
+        raise AssertionError(f"Expected a single persisted draft, found {len(drafts)}")
+    draft = drafts[0]
+    saved_bytes = draft.read_bytes()
+    parser = BytesParser(policy=policy.default)
+    saved_message = parser.parsebytes(saved_bytes)
+    verify_outbound_part(saved_message)
+    if saved_message.get_all("X-Carta-Attachment-Count") != ["1"]:
+        raise AssertionError("Persisted draft did not declare exactly one attachment")
+    corrupt_bytes = saved_bytes.replace(
+        b"X-Carta-Attachment-Count: 1", b"X-Carta-Attachment-Count: 2", 1,
+    )
+    if parser.parsebytes(corrupt_bytes).get_all("X-Carta-Attachment-Count") != ["2"]:
+        raise AssertionError("Could not corrupt the expected count in the saved fixture")
+    upload.unlink()
+
+    start = len(terminal.output)
+    terminal.send("gd")
+    terminal.expect("Carta · Drafts · 1 threads", COMPOSE_SUBJECT, after=start)
+    editor_calls = work / "editor-calls"
+    draft.write_bytes(corrupt_bytes)
+    try:
+        start = len(terminal.output)
+        terminal.send(open_key)
+        terminal.expect("saved draft declares 2 attachments but Notmuch decoded 1", after=start)
+        if (
+            editor_calls.read_text().splitlines() != ["edited"]
+            or LEAVE_SCREEN in terminal.output[start:]
+            or "Carta · Compose".encode() in terminal.output[start:]
+        ):
+            raise AssertionError("A draft with a mismatched count left Drafts for the editor")
+    finally:
+        draft.write_bytes(saved_bytes)
+
+    start = len(terminal.output)
+    terminal.send(open_key)
+    expect_editor_return(terminal, start)
+    terminal.expect(OUTBOUND_ATTACHMENT_NAME, after=start)
+    if editor_calls.read_text().splitlines() != ["edited", "edited"]:
+        raise AssertionError("Expected exactly one editor launch for Compose and one for Drafts")
+
+    confirm_send(terminal, work, "Carta · Drafts · 0 threads")
     start = len(terminal.output)
     terminal.send("q")
     terminal.expect(LEAVE_SCREEN, after=start)
 
 
-def verify_sent(work):
+def verify_sent(work, *, outbound=False):
     calls = (work / "send-calls").read_text().splitlines()
     if calls != ["one"]:
         raise AssertionError(f"Expected exactly one submission using account one, got {calls!r}")
@@ -708,13 +864,17 @@ def verify_sent(work):
     if PRIVATE_ADDRESS.encode() in copies[0].read_bytes():
         raise AssertionError("Private recipient unexpectedly appeared in Sent bytes")
     for message in [submitted, filed]:
+        body = message.get_body(preferencelist=("plain",))
         if (
             str(message["From"]) != "one@example.test"
             or str(message["To"]) != "fixture-recipient@example.test"
             or str(message["Subject"]) != COMPOSE_SUBJECT
-            or COMPOSE_BODY not in message.get_content()
+            or body is None
+            or COMPOSE_BODY not in body.get_content()
         ):
             raise AssertionError("Message did not preserve the selected account or edited content")
+        if outbound:
+            verify_outbound_part(message)
 
 
 def smoke(binary, work, profile, env, scenario, *, writable):
@@ -783,6 +943,14 @@ def main():
     parser.add_argument(
         "--exercise-drafts", action="store_true",
         help="also check persisted drafts open in the pager read-only and the editor when writable",
+    )
+    parser.add_argument(
+        "--exercise-outbound-attachment", action="store_true",
+        help="also check binary attachments survive postponing, resuming, and submitting a draft",
+    )
+    parser.add_argument(
+        "--exercise-sync", action="store_true",
+        help="also check Ctrl-R runs the configured fake sync and reindexes its delivery",
     )
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
@@ -857,6 +1025,26 @@ def main():
                 )
                 if draft.read_bytes() != original:
                     raise AssertionError("Opening a draft modified the persisted message")
+    if args.exercise_outbound_attachment:
+        with tempfile.TemporaryDirectory(prefix="carta-smoke-outbound-") as directory:
+            work = Path(directory)
+            profile, env = create_fixture(work, compose=True, outbound=True)
+            smoke(
+                binary, work, profile, env,
+                lambda terminal: exercise_outbound_attachment(terminal, args.open_key, work),
+                writable=True,
+            )
+            verify_sent(work, outbound=True)
+    if args.exercise_sync:
+        with tempfile.TemporaryDirectory(prefix="carta-smoke-sync-") as directory:
+            work = Path(directory)
+            profile, env = create_fixture(work, sync=True)
+            launch_env = dict(env, NOTMUCH_CONFIG=str(work / "unused-notmuch.ini"))
+            smoke(
+                binary, work, profile, launch_env,
+                lambda terminal: exercise_sync(terminal, work, env),
+                writable=True,
+            )
     print("Carta PTY smoke test passed")
 
 

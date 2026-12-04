@@ -46,6 +46,15 @@ pub struct Screen {
     pub mode: Mode,
     pub title: &'static str,
     pub content: Content,
+    pub on_enter: &'static [Action],
+    pub on_back: Option<BackRule>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct BackRule {
+    pub target: Option<Mode>,
+    pub when: Option<Condition>,
+    pub actions: &'static [Action],
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -64,6 +73,82 @@ pub enum Key {
     End,
 }
 
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum PromptId {
+    Limit,
+    FilterMailboxes,
+    SaveRaw,
+    SaveAttachment,
+    ConfirmSend,
+    ConfirmDiscard,
+    AttachFile,
+    RemoveAttachment,
+}
+
+impl PromptId {
+    pub const ALL: [Self; 8] = [
+        Self::Limit,
+        Self::FilterMailboxes,
+        Self::SaveRaw,
+        Self::SaveAttachment,
+        Self::ConfirmSend,
+        Self::ConfirmDiscard,
+        Self::AttachFile,
+        Self::RemoveAttachment,
+    ];
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum PromptInitial {
+    Empty,
+    CurrentLimit,
+    AttachmentFilename,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum TextInput {
+    SetLimit,
+    FilterMailboxes,
+    SaveRaw,
+    SaveAttachment,
+    AttachFile,
+    RemoveAttachment,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum PromptAccept {
+    Text(TextInput),
+    Confirm {
+        word: &'static str,
+        declined: &'static str,
+    },
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Prompt {
+    pub id: PromptId,
+    pub label: &'static str,
+    pub initial: PromptInitial,
+    pub accept: PromptAccept,
+    pub then: &'static [Action],
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum DraftSource {
+    New,
+    Reply { all: bool },
+    Forward { introduction: &'static str },
+    Stored(Folder),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum SenderRule {
+    SelectedMailbox,
+    UniqueMessageFolder,
+    OnlyAccount,
+    FirstAccount,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub enum Action {
     Move(isize),
@@ -75,17 +160,16 @@ pub enum Action {
         target: Mode,
     },
     OpenMailbox,
-    ResumeDraft(Folder),
     Message(isize),
     Back,
+    SkipOnBack(Mode),
     Quit,
     View(&'static str),
     AccountFolder(usize, Folder),
     CycleView(isize),
     Screen(Mode),
     Sidebar,
-    Limit,
-    FilterMailboxes,
+    Prompt(PromptId),
     TagThread,
     TargetTagged,
     ToggleTag(&'static str, &'static [&'static str]),
@@ -94,25 +178,33 @@ pub enum Action {
     RawPager,
     Attachments,
     OpenAttachment,
-    SaveAttachment,
     ShowLinks,
     OpenLink,
     Reindex,
+    SyncIndex {
+        context: &'static str,
+    },
     Refresh,
     MoveStaged(&'static [(&'static str, Folder)]),
     ApplyMoves,
     ChooseDestination,
+    PrepareChooser {
+        select_current: bool,
+    },
     FileMessages,
     Sync,
-    Compose,
-    Reply(bool),
-    Forward,
+    PrepareDraft {
+        source: DraftSource,
+        sender: &'static [SenderRule],
+    },
     Edit,
-    Postpone,
-    Discard,
-    Send,
+    Postpone(Folder),
+    ClearDraft,
+    Send {
+        sent_copy: Folder,
+    },
+    Status(&'static str),
     OpenBrowser,
-    SaveRaw,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -136,6 +228,7 @@ pub struct View {
 #[derive(Clone, Copy, Debug)]
 pub enum Condition {
     WritableFolder(Folder),
+    HasDraft,
 }
 
 #[derive(Clone, Copy, Debug)]

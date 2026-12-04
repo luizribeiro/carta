@@ -1,15 +1,20 @@
-use crate::{Action, Binding, Condition, Key, Mode, Screen, View};
+use crate::{
+    Action, Binding, Condition, DraftSource, Key, Mode, Prompt, PromptAccept, PromptId, Screen,
+    View,
+};
 use anyhow::{Result, ensure};
 use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub fn generate(
-    initial: &str,
+    initial: (&str, Mode),
     views: &[View],
     screens: &[Screen],
+    prompts: &[Prompt],
     bindings: &[Binding],
 ) -> Result<String> {
+    let (initial, initial_mode) = initial;
     let mut ids = BTreeSet::new();
     for view in views {
         ensure!(ids.insert(view.id), "duplicate mailbox view {}", view.id);
@@ -29,8 +34,38 @@ pub fn generate(
             screen.mode
         );
     }
+    for screen in screens {
+        validate_lifecycle(screen.on_enter, &ids)?;
+        if let Some(rule) = screen.on_back {
+            ensure!(
+                !rule.actions.is_empty(),
+                "empty back route for {:?}",
+                screen.mode
+            );
+            validate_lifecycle(rule.actions, &ids)?;
+        }
+    }
     for mode in Mode::ALL {
         ensure!(screen_modes.contains(&mode), "missing screen {mode:?}");
+    }
+    let mut prompt_ids = BTreeSet::new();
+    for prompt in prompts {
+        ensure!(!prompt.label.is_empty(), "empty prompt label");
+        ensure!(
+            prompt_ids.insert(prompt.id),
+            "duplicate prompt {:?}",
+            prompt.id
+        );
+        if let PromptAccept::Confirm { word, .. } = prompt.accept {
+            ensure!(
+                !word.is_empty() && !prompt.then.is_empty(),
+                "empty confirmation word or route"
+            );
+        }
+        validate_actions(prompt.then, &ids)?;
+    }
+    for id in PromptId::ALL {
+        ensure!(prompt_ids.contains(&id), "missing prompt {id:?}");
     }
     let mut routes = BTreeMap::new();
     let mut prefixes = BTreeSet::new();
@@ -48,10 +83,9 @@ pub fn generate(
                 binding.help
             );
         }
-        for action in binding_actions(binding) {
-            if let Action::View(id) = action {
-                ensure!(ids.contains(id), "unknown mailbox {id}");
-            }
+        validate_actions(binding.actions, &ids)?;
+        if let Some(alternative) = binding.alternative {
+            validate_actions(alternative.actions, &ids)?;
         }
         for &mode in binding.modes {
             ensure!(
@@ -111,19 +145,77 @@ pub fn generate(
         quote!(View { id: #id, title: #title, folder: #folder, filter: #filter })
     });
 
-    let screens = screens.iter().map(|screen| {
+    let mode_token = unit(quote!(Mode), initial_mode);
+    let screen_entries = screens.iter().map(|screen| {
         let Screen {
             mode,
             title,
             content,
+            ..
         } = screen;
         let mode = unit(quote!(Mode), mode);
         let content = unit(quote!(Content), content);
-        quote!(#mode => Screen { mode: #mode, title: #title, content: #content })
+        quote!(#mode => (#title, #content))
+    });
+    let enters = screens
+        .iter()
+        .filter(|screen| !screen.on_enter.is_empty())
+        .map(|screen| {
+            let mode = unit(quote!(Mode), screen.mode);
+            let flow = compile_actions(screen.on_enter);
+            quote!(#mode => #flow)
+        });
+    let backs = screens.iter().filter_map(|screen| {
+        let rule = screen.on_back?;
+        let mode = unit(quote!(Mode), screen.mode);
+        let target = rule
+            .target
+            .map_or(quote!(_), |target| unit(quote!(Mode), target));
+        let guard = rule.when.map(|condition| {
+            let condition = condition_tokens(condition);
+            quote!(if app.matches(#condition))
+        });
+        let flow = compile_actions(rule.actions);
+        Some(quote!((#mode, #target) #guard => #flow))
+    });
+    let prompt_info = prompts.iter().map(|prompt| {
+        let id = unit(quote!(PromptId), prompt.id);
+        let initial = unit(quote!(PromptInitial), prompt.initial);
+        let label = match prompt.accept {
+            PromptAccept::Text(_) => prompt.label.to_owned(),
+            PromptAccept::Confirm { word, .. } => format!("Type {word} {}", prompt.label),
+        };
+        quote!(#id => (#label, #initial))
+    });
+    let prompt_routes = prompts.iter().map(|prompt| {
+        let id = unit(quote!(PromptId), prompt.id);
+        let then = compile_actions(prompt.then);
+        let handler = match prompt.accept {
+            PromptAccept::Text(input) => {
+                let input = unit(quote!(TextInput), input);
+                if prompt.then.is_empty() {
+                    quote!(app.apply_text(#input, value))
+                } else {
+                    quote!({ app.apply_text(#input, value)?; app.after(|app| #then) })
+                }
+            }
+            PromptAccept::Confirm { word, declined } => quote! {
+                if value == #word { #then } else { app.act(Action::Status(#declined)) }
+            },
+        };
+        quote!(#id => #handler)
     });
     let move_tags: BTreeSet<_> = bindings
         .iter()
         .flat_map(binding_actions)
+        .chain(prompts.iter().flat_map(|prompt| prompt.then))
+        .chain(screens.iter().flat_map(|screen| screen.on_enter))
+        .chain(
+            screens
+                .iter()
+                .filter_map(|screen| screen.on_back)
+                .flat_map(|rule| rule.actions),
+        )
         .filter_map(|action| match action {
             Action::MoveStaged(routes) => Some(*routes),
             _ => None,
@@ -135,10 +227,27 @@ pub fn generate(
 
     let file = syn::parse2(quote! {
         pub const INITIAL_VIEW: &str = #initial;
+        pub const INITIAL_MODE: Mode = #mode_token;
         pub const VIEWS: &[View] = &[#(#views),*];
 
-        pub fn screen(mode: Mode) -> Screen {
-            match mode { #(#screens,)* }
+        pub fn screen(mode: Mode) -> (&'static str, Content) {
+            match mode { #(#screen_entries,)* }
+        }
+
+        pub fn enter_screen(app: &mut crate::app::App, mode: Mode) -> anyhow::Result<()> {
+            match mode { #(#enters,)* _ => Ok(()) }
+        }
+
+        pub fn go_back(app: &mut crate::app::App, from: Mode, to: Mode) -> anyhow::Result<()> {
+            match (from, to) { #(#backs,)* _ => Ok(()) }
+        }
+
+        pub fn prompt(id: PromptId) -> (&'static str, PromptInitial) {
+            match id { #(#prompt_info,)* }
+        }
+
+        pub fn submit_prompt(app: &mut crate::app::App, id: PromptId, value: String) -> anyhow::Result<()> {
+            match id { #(#prompt_routes,)* }
         }
 
         pub enum Lookup {
@@ -176,6 +285,33 @@ pub fn generate(
     ))
 }
 
+fn validate_lifecycle(actions: &[Action], views: &BTreeSet<&str>) -> Result<()> {
+    ensure!(
+        !actions
+            .iter()
+            .any(|action| matches!(action, Action::Prompt(_))),
+        "screen lifecycle cannot open a prompt; declare it in a key or prompt route"
+    );
+    validate_actions(actions, views)
+}
+
+fn validate_actions(actions: &[Action], views: &BTreeSet<&str>) -> Result<()> {
+    for (index, action) in actions.iter().enumerate() {
+        match action {
+            Action::View(id) => ensure!(views.contains(id), "unknown mailbox {id}"),
+            Action::PrepareDraft { sender, .. } => {
+                ensure!(!sender.is_empty(), "draft has no sender rules")
+            }
+            Action::Prompt(_) => ensure!(
+                index + 1 == actions.len(),
+                "prompt must be the last action in a route"
+            ),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 fn unit(ty: TokenStream, value: impl std::fmt::Debug) -> TokenStream {
     let variant = format_ident!("{value:?}");
     quote!(#ty::#variant)
@@ -202,9 +338,9 @@ fn binding_actions(binding: &Binding) -> impl Iterator<Item = &Action> {
 
 fn compile_actions(actions: &[Action]) -> TokenStream {
     let mut actions = actions.iter().rev().map(action_tokens);
-    let last = actions
-        .next()
-        .expect("validated nonempty operation sequence");
+    let Some(last) = actions.next() else {
+        return quote!(Ok(()));
+    };
     actions.fold(quote!(app.act(#last)), |rest, operation| {
         quote!({
             app.act(#operation)?;
@@ -219,6 +355,7 @@ fn condition_tokens(condition: Condition) -> TokenStream {
             let folder = unit(quote!(Folder), folder);
             quote!(Condition::WritableFolder(#folder))
         }
+        Condition::HasDraft => quote!(Condition::HasDraft),
     }
 }
 
@@ -228,9 +365,41 @@ fn action_tokens(action: &Action) -> TokenStream {
             let target = unit(quote!(Mode), target);
             quote!(Action::OpenThread { prefer_tag: #prefer_tag, target: #target })
         }
-        Action::ResumeDraft(folder) => {
+        Action::PrepareDraft { source, sender } => {
+            let source = match source {
+                DraftSource::New => quote!(DraftSource::New),
+                DraftSource::Reply { all } => quote!(DraftSource::Reply { all: #all }),
+                DraftSource::Forward { introduction } => {
+                    quote!(DraftSource::Forward { introduction: #introduction })
+                }
+                DraftSource::Stored(folder) => {
+                    let folder = unit(quote!(Folder), folder);
+                    quote!(DraftSource::Stored(#folder))
+                }
+            };
+            let sender = sender.iter().map(|rule| unit(quote!(SenderRule), rule));
+            quote!(Action::PrepareDraft { source: #source, sender: &[#(#sender),*] })
+        }
+        Action::Prompt(id) => {
+            let id = unit(quote!(PromptId), id);
+            quote!(Action::Prompt(#id))
+        }
+        Action::Postpone(folder) => {
             let folder = unit(quote!(Folder), folder);
-            quote!(Action::ResumeDraft(#folder))
+            quote!(Action::Postpone(#folder))
+        }
+        Action::Send { sent_copy } => {
+            let folder = unit(quote!(Folder), sent_copy);
+            quote!(Action::Send { sent_copy: #folder })
+        }
+        Action::Status(message) => quote!(Action::Status(#message)),
+        Action::SyncIndex { context } => quote!(Action::SyncIndex { context: #context }),
+        Action::SkipOnBack(mode) => {
+            let mode = unit(quote!(Mode), mode);
+            quote!(Action::SkipOnBack(#mode))
+        }
+        Action::PrepareChooser { select_current } => {
+            quote!(Action::PrepareChooser { select_current: #select_current })
         }
         Action::Message(amount) => quote!(Action::Message(#amount)),
         Action::Move(amount) => quote!(Action::Move(#amount)),
@@ -253,7 +422,6 @@ fn action_tokens(action: &Action) -> TokenStream {
             quote!(Action::Screen(#mode))
         }
         Action::ToggleTag(tag, remove) => quote!(Action::ToggleTag(#tag, &[#(#remove),*])),
-        Action::Reply(all) => quote!(Action::Reply(#all)),
         other => unit(quote!(Action), other),
     }
 }
@@ -269,7 +437,7 @@ fn label(key: &Key) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Content, Folder};
+    use crate::{Content, Folder, PromptInitial, TextInput};
 
     const VIEWS: &[View] = &[View {
         id: "index",
@@ -282,6 +450,17 @@ mod tests {
             mode,
             title: "Carta inbox",
             content: Content::Threads,
+            on_enter: &[],
+            on_back: None,
+        })
+    }
+    fn prompts() -> [Prompt; PromptId::ALL.len()] {
+        PromptId::ALL.map(|id| Prompt {
+            id,
+            label: "Enter a value",
+            initial: PromptInitial::Empty,
+            accept: PromptAccept::Text(TextInput::SetLimit),
+            then: &[],
         })
     }
     const FIRST: Binding = Binding {
@@ -299,14 +478,28 @@ mod tests {
 
     #[test]
     fn generates_a_prefix_and_contextual_help() {
-        let source = generate("index", VIEWS, &screens(), &[FIRST]).unwrap();
+        let source = generate(
+            ("index", Mode::Index),
+            VIEWS,
+            &screens(),
+            &prompts(),
+            &[FIRST],
+        )
+        .unwrap();
         assert!(source.contains("[Key::Char('g')]"));
         assert!(source.contains("Lookup::Prefix"));
         assert!(source.contains("Carta inbox"));
         assert!(source.contains(r#"("gg", "First")"#));
         assert_eq!(
             source,
-            generate("index", VIEWS, &screens(), &[FIRST]).unwrap()
+            generate(
+                ("index", Mode::Index),
+                VIEWS,
+                &screens(),
+                &prompts(),
+                &[FIRST]
+            )
+            .unwrap()
         );
     }
 
@@ -315,35 +508,123 @@ mod tests {
         let binding = Binding {
             alternative: Some(crate::Alternative {
                 when: Condition::WritableFolder(Folder::Drafts),
-                actions: &[Action::ResumeDraft(Folder::Drafts)],
+                actions: &[Action::Screen(Mode::Compose)],
             }),
             ..FIRST
         };
-        let source = generate("index", VIEWS, &screens(), &[binding]).unwrap();
+        let source = generate(
+            ("index", Mode::Index),
+            VIEWS,
+            &screens(),
+            &prompts(),
+            &[binding],
+        )
+        .unwrap();
         assert!(source.contains("if app.matches(Condition::WritableFolder(Folder::Drafts))"));
-        assert!(source.contains("app.act(Action::ResumeDraft(Folder::Drafts))"));
+        assert!(source.contains("app.act(Action::Screen(Mode::Compose))"));
         assert!(source.contains("app.act(Action::First)"));
     }
 
     #[test]
+    fn generates_confirmation_text_and_gate_from_one_word() {
+        let mut prompts = prompts();
+        let prompt = &mut prompts[0];
+        prompt.label = "to send";
+        prompt.accept = PromptAccept::Confirm {
+            word: "deliver",
+            declined: "Not sent",
+        };
+        prompt.then = &[Action::Status("Delivered")];
+        let source = generate(
+            ("index", Mode::Index),
+            VIEWS,
+            &screens(),
+            &prompts,
+            &[FIRST],
+        )
+        .unwrap();
+        assert!(source.contains("Type deliver to send"));
+        assert!(source.contains("if value == \"deliver\""));
+        assert!(source.contains("Action::Status(\"Delivered\")"));
+        assert!(source.contains("Action::Status(\"Not sent\")"));
+    }
+
+    #[test]
+    fn rejects_actions_that_could_run_past_an_unanswered_prompt() {
+        let binding = Binding {
+            actions: &[
+                Action::Prompt(PromptId::ConfirmSend),
+                Action::Send {
+                    sent_copy: Folder::Sent,
+                },
+            ],
+            ..FIRST
+        };
+        let error = generate(
+            ("index", Mode::Index),
+            VIEWS,
+            &screens(),
+            &prompts(),
+            &[binding],
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("prompt must be the last action"));
+
+        let mut screens = screens();
+        screens[0].on_enter = &[Action::Prompt(PromptId::ConfirmSend)];
+        let error = generate(
+            ("index", Mode::Index),
+            VIEWS,
+            &screens,
+            &prompts(),
+            &[FIRST],
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("screen lifecycle cannot open a prompt")
+        );
+    }
+
+    #[test]
     fn rejects_missing_screens_during_generation() {
-        let error = generate("index", VIEWS, &screens()[..1], &[FIRST]).unwrap_err();
+        let error = generate(
+            ("index", Mode::Index),
+            VIEWS,
+            &screens()[..1],
+            &prompts(),
+            &[FIRST],
+        )
+        .unwrap_err();
         assert!(error.to_string().contains("missing screen Pager"));
     }
 
     #[test]
     fn rejects_ambiguous_or_duplicate_bindings() {
         assert!(
-            generate("index", VIEWS, &screens(), &[FIRST, PREFIX])
-                .unwrap_err()
-                .to_string()
-                .contains("prefix")
+            generate(
+                ("index", Mode::Index),
+                VIEWS,
+                &screens(),
+                &prompts(),
+                &[FIRST, PREFIX]
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("prefix")
         );
         assert!(
-            generate("index", VIEWS, &screens(), &[FIRST, FIRST])
-                .unwrap_err()
-                .to_string()
-                .contains("duplicate")
+            generate(
+                ("index", Mode::Index),
+                VIEWS,
+                &screens(),
+                &prompts(),
+                &[FIRST, FIRST]
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("duplicate")
         );
     }
 }

@@ -1,15 +1,22 @@
 use crate::generated::Lookup;
 use crate::{
     backend::{Attachment, Backend, Message, Row},
-    compose::{DraftSession, EditorJob},
+    compose::{DraftSession, EditorJob, OutgoingAttachment},
     config::{Config, folder_query},
     folders, generated, mail_moves, operations,
     terminal::{self, Frame, Input, Update},
 };
 use anyhow::{Context, Result, ensure};
-use carta_codegen::{Action, Condition, Content, Folder, Key, Mode};
+use carta_codegen::{
+    Action, Condition, Content, DraftSource, Folder, Key, Mode, PromptId, PromptInitial,
+    SenderRule, TextInput,
+};
 use iocraft::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use std::{collections::BTreeSet, fs, path::PathBuf};
+use std::{
+    collections::{BTreeSet, VecDeque},
+    fs,
+    path::PathBuf,
+};
 
 struct Mailbox {
     id: String,
@@ -21,15 +28,6 @@ struct Mailbox {
     discovered: bool,
 }
 
-enum Prompt {
-    Limit,
-    FilterMailboxes,
-    SaveRaw,
-    SaveAttachment,
-    ConfirmSend,
-    ConfirmDiscard,
-}
-
 enum External {
     Edit(EditorJob),
     Browser(Vec<String>, Vec<u8>),
@@ -39,7 +37,9 @@ enum External {
         label: &'static str,
         command: Vec<String>,
     },
-    Send,
+    Send {
+        sent_copy: Folder,
+    },
 }
 
 type Continuation = fn(&mut App) -> Result<()>;
@@ -71,12 +71,12 @@ pub struct App {
     prefix: Vec<Key>,
     tagged: BTreeSet<String>,
     target_tagged: bool,
-    prompt: Option<(Prompt, String)>,
+    prompt: Option<(PromptId, String)>,
     draft: Option<DraftSession>,
     read_only: bool,
     quitting: bool,
     external: Option<External>,
-    continuation: Option<Continuation>,
+    continuations: VecDeque<Continuation>,
     width: u16,
     height: u16,
 }
@@ -107,7 +107,7 @@ impl App {
             backend,
             mailboxes,
             mailbox,
-            mode: Mode::Index,
+            mode: generated::INITIAL_MODE,
             previous: Vec::new(),
             rows: Vec::new(),
             selected: 0,
@@ -134,11 +134,12 @@ impl App {
             read_only,
             quitting: false,
             external: None,
-            continuation: None,
+            continuations: VecDeque::new(),
             width: 80,
             height: 24,
         };
         app.refresh()?;
+        generated::enter_screen(&mut app, generated::INITIAL_MODE)?;
         Ok(app)
     }
 
@@ -198,7 +199,7 @@ impl App {
 
     pub(crate) fn after(&mut self, next: Continuation) -> Result<()> {
         if self.external.is_some() {
-            self.continuation = Some(next);
+            self.continuations.push_back(next);
             Ok(())
         } else {
             next(self)
@@ -219,7 +220,6 @@ impl App {
             Action::Last => self.move_cursor(isize::MAX),
             Action::OpenThread { prefer_tag, target } => self.open_thread(prefer_tag, target)?,
             Action::OpenMailbox => self.open_mailbox()?,
-            Action::ResumeDraft(folder) => self.resume_draft(folder)?,
             Action::Message(by) => {
                 self.raw_pager = None;
                 self.message = self
@@ -229,7 +229,12 @@ impl App {
                 self.scroll = 0;
                 self.load_current_copy()?;
             }
-            Action::Back => self.back(),
+            Action::Back => self.back()?,
+            Action::SkipOnBack(mode) => {
+                if self.previous.last() == Some(&mode) {
+                    self.previous.pop();
+                }
+            }
             Action::Quit => {
                 ensure!(
                     self.draft.is_none(),
@@ -258,10 +263,26 @@ impl App {
                     (self.mailbox as isize + amount).rem_euclid(self.mailboxes.len() as isize);
                 self.switch(index as usize)?;
             }
-            Action::Screen(mode) => self.enter(mode),
+            Action::Screen(mode) => self.enter(mode)?,
+            Action::PrepareChooser { select_current } => {
+                self.refresh_folders();
+                self.chooser_filter.clear();
+                self.chooser = if select_current { self.mailbox } else { 0 };
+            }
             Action::Sidebar => self.sidebar = !self.sidebar,
-            Action::Limit => self.prompt = Some((Prompt::Limit, self.limit.clone())),
-            Action::FilterMailboxes => self.prompt = Some((Prompt::FilterMailboxes, String::new())),
+            Action::Prompt(id) => {
+                let (_, initial) = generated::prompt(id);
+                let input = match initial {
+                    PromptInitial::Empty => String::new(),
+                    PromptInitial::CurrentLimit => self.limit.clone(),
+                    PromptInitial::AttachmentFilename => self
+                        .attachments
+                        .get(self.attachment)
+                        .map(|attachment| safe_basename(&attachment.name))
+                        .context("no attachment selected")?,
+                };
+                self.prompt = Some((id, input));
+            }
             Action::TagThread => {
                 let id = self.selected_thread()?.to_string();
                 if !self.tagged.remove(&id) {
@@ -300,7 +321,6 @@ impl App {
                 let duplicate = self.message_file(message)?.map(|(index, _)| index);
                 self.attachments = self.backend.attachments(&message.id, duplicate)?;
                 self.attachment = 0;
-                self.enter(Mode::Attachments);
             }
             Action::OpenAttachment => {
                 let (filename, bytes) = self.attachment_bytes()?;
@@ -310,19 +330,11 @@ impl App {
                 self.preview_dirs.push(directory);
                 self.external = Some(External::OpenPath(path));
             }
-            Action::SaveAttachment => {
-                let attachment = self
-                    .attachments
-                    .get(self.attachment)
-                    .context("no attachment selected")?;
-                self.prompt = Some((Prompt::SaveAttachment, safe_basename(&attachment.name)));
-            }
             Action::ShowLinks => {
                 let message = self.target_message()?;
                 let duplicate = self.message_file(&message)?.map(|(index, _)| index);
                 self.links = self.backend.links(&message.id, duplicate)?;
                 self.link = 0;
-                self.enter(Mode::Links);
                 if self.links.is_empty() {
                     self.status = "No links found".into();
                 }
@@ -347,6 +359,14 @@ impl App {
                 self.backend.reindex()?;
             }
             Action::Refresh => self.refresh()?,
+            Action::SyncIndex { context } => {
+                self.writable()?;
+                self.backend
+                    .reindex()
+                    .with_context(|| format!("{context}, but reindexing failed"))?;
+                self.refresh()
+                    .with_context(|| format!("{context}, but refreshing the mailbox failed"))?;
+            }
             Action::MoveStaged(routes) => {
                 self.writable()?;
                 mail_moves::apply(&self.backend, &self.config, routes)?;
@@ -373,36 +393,14 @@ impl App {
                     command: self.config.sync_command.clone(),
                 });
             }
-            Action::Compose => self.start_draft(None)?,
-            Action::Reply(all) => {
-                let message = self.target_message()?;
-                let account = self
-                    .account_for(Some(&message))
-                    .context("choose a physical account mailbox to reply")?;
-                let duplicate = self.message_file(&message)?.map(|(index, _)| index);
-                let reply = self.backend.reply_duplicate(&message.id, all, duplicate)?;
-                let text = set_from(
-                    &String::from_utf8(reply)?,
-                    &self.config.accounts[account].address,
-                );
-                self.start_draft(Some((message, text)))?;
-            }
-            Action::Forward => {
-                let message = self.target_message()?;
-                let text = format!(
-                    "To: \nSubject: Fwd: {}\n\n---------- Forwarded message ----------\nFrom: {}\n\n{}",
-                    one_line(&message.subject),
-                    one_line(&message.from),
-                    message.body
-                );
-                self.start_draft(Some((message, text)))?;
-            }
+            Action::PrepareDraft { source, sender } => self.prepare_draft(source, sender)?,
             Action::Edit => self.edit()?,
-            Action::Postpone => self.postpone()?,
-            Action::Discard => self.prompt = Some((Prompt::ConfirmDiscard, String::new())),
-            Action::Send => {
+            Action::Postpone(folder) => self.postpone(folder)?,
+            Action::ClearDraft => self.draft = None,
+            Action::Status(message) => self.status = message.into(),
+            Action::Send { sent_copy } => {
                 self.writable()?;
-                self.prompt = Some((Prompt::ConfirmSend, String::new()));
+                self.external = Some(External::Send { sent_copy });
             }
             Action::OpenBrowser => {
                 let message = self.target_message()?;
@@ -413,7 +411,6 @@ impl App {
                 );
                 self.external = Some(External::Browser(self.config.browser_command.clone(), raw));
             }
-            Action::SaveRaw => self.prompt = Some((Prompt::SaveRaw, String::new())),
         }
         Ok(())
     }
@@ -453,9 +450,9 @@ impl App {
         self.tagged.clear();
         self.target_tagged = false;
         self.previous.clear();
-        self.mode = Mode::Index;
+        self.mode = generated::INITIAL_MODE;
         self.scroll = 0;
-        Ok(())
+        generated::enter_screen(self, self.mode)
     }
 
     fn selected_thread(&self) -> Result<&str> {
@@ -576,6 +573,7 @@ impl App {
             Condition::WritableFolder(folder) => {
                 !self.read_only && self.mailboxes[self.mailbox].folder == Some(folder)
             }
+            Condition::HasDraft => self.draft.is_some(),
         }
     }
 
@@ -588,21 +586,20 @@ impl App {
         self.switch(index)
     }
 
-    fn resume_draft(&mut self, role: Folder) -> Result<()> {
-        self.writable()?;
-        let message = self.scoped_messages()?.pop().context("draft is missing")?;
-        let path = self
+    fn stored_draft(
+        &self,
+        mut message: Message,
+        account: usize,
+        role: Folder,
+    ) -> Result<DraftSession> {
+        let (duplicate, path) = self
             .message_file(&message)?
-            .context("select a physical Drafts mailbox")?
-            .1;
+            .context("select a physical Drafts mailbox")?;
         let root = self
             .config
             .mail_root
             .as_ref()
             .context("configure mail_root for Drafts")?;
-        let account = self
-            .account_for(Some(&message))
-            .context("select a physical Drafts mailbox")?;
         let folder = self.config.accounts[account]
             .folder(role)
             .context("configure a Drafts folder")?;
@@ -613,7 +610,35 @@ impl App {
         );
         let source = operations::MaildirSource::open(&path)?;
         let raw = source.read_text()?;
-        self.open_draft(Some((message, raw)), Some(source))
+        if message.files.len() > 1 {
+            message = self.backend.message(&message.id, Some(duplicate))?;
+        }
+        let Some((text, expected)) = crate::draft::editable_attachment_draft(&raw, &message.body)?
+        else {
+            return Ok(DraftSession::new(account, raw).with_source(source));
+        };
+        let attachments = self.backend.attachments(&message.id, Some(duplicate))?;
+        ensure!(
+            attachments.len() == expected,
+            "saved draft declares {expected} attachments but Notmuch decoded {}",
+            attachments.len()
+        );
+        let attachments = attachments
+            .into_iter()
+            .map(|part| {
+                Ok(OutgoingAttachment {
+                    bytes: self
+                        .backend
+                        .attachment(&message.id, Some(duplicate), part.part)?,
+                    name: part.name,
+                    content_type: part.kind,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        source.ensure_current()?;
+        let mut draft = DraftSession::new(account, text).with_source(source);
+        draft.restore_attachments(attachments)?;
+        Ok(draft)
     }
 
     fn open_thread(&mut self, prefer_tag: &str, target: Mode) -> Result<()> {
@@ -626,27 +651,14 @@ impl App {
         self.messages = messages;
         self.load_current_copy()?;
         self.raw_pager = None;
-        self.enter(target);
-        Ok(())
+        self.enter(target)
     }
 
-    fn enter(&mut self, mode: Mode) {
+    fn enter(&mut self, mode: Mode) -> Result<()> {
         self.previous.push(self.mode);
         self.mode = mode;
         self.scroll = 0;
-        match mode {
-            Mode::Views => {
-                self.refresh_folders();
-                self.chooser_filter.clear();
-                self.chooser = self.mailbox;
-            }
-            Mode::FileTo => {
-                self.refresh_folders();
-                self.chooser_filter.clear();
-                self.chooser = 0;
-            }
-            _ => {}
-        }
+        generated::enter_screen(self, mode)
     }
 
     fn refresh_folders(&mut self) {
@@ -669,24 +681,17 @@ impl App {
             .expect("active mailbox retained");
     }
 
-    fn back(&mut self) {
-        let old = self.mode;
-        if let Some(previous) = self.previous.pop() {
-            self.mode = previous;
-            self.scroll = 0;
-        }
-        if old == Mode::Pager && self.mode == Mode::Index {
-            if let Err(error) = self.refresh() {
-                self.status = error.to_string();
-            }
-        }
-        if old == Mode::Compose && self.mode != Mode::Compose {
-            self.status = "Draft retained. Open compose to resume.".into();
-        }
+    fn back(&mut self) -> Result<()> {
+        let Some(previous) = self.previous.pop() else {
+            return Ok(());
+        };
+        let from = std::mem::replace(&mut self.mode, previous);
+        self.scroll = 0;
+        generated::go_back(self, from, previous)
     }
 
     fn move_cursor(&mut self, by: isize) {
-        let content = generated::screen(self.mode).content;
+        let content = generated::screen(self.mode).1;
         let chooser_length = if matches!(content, Content::Mailboxes | Content::Destinations) {
             self.chooser_mailboxes(content == Content::Destinations)
                 .count()
@@ -776,7 +781,6 @@ impl App {
             sources.push(operations::MaildirSource::open(&path)?);
         }
         self.filing_sources = sources;
-        self.enter(Mode::FileTo);
         Ok(())
     }
 
@@ -800,9 +804,6 @@ impl App {
             source.move_to(&destination)?;
             self.filing_sources.pop();
         }
-        if self.previous.last() == Some(&Mode::Pager) {
-            self.previous.pop();
-        }
         self.status = status;
         Ok(())
     }
@@ -815,36 +816,7 @@ impl App {
             (_, Some(Key::Escape), _) => self.prompt = None,
             (_, Some(Key::Enter), _) => {
                 let (prompt, text) = self.prompt.take().unwrap();
-                match prompt {
-                    Prompt::Limit => {
-                        let old = std::mem::replace(&mut self.limit, text.trim().into());
-                        if let Err(error) = self.refresh() {
-                            self.limit = old;
-                            return Err(error);
-                        }
-                    }
-                    Prompt::FilterMailboxes => {
-                        self.chooser_filter = text.trim().to_lowercase();
-                        self.chooser = 0;
-                    }
-                    kind @ (Prompt::SaveRaw | Prompt::SaveAttachment) => {
-                        let raw = match kind {
-                            Prompt::SaveRaw => self.raw_message(&self.target_message()?)?,
-                            _ => self.attachment_bytes()?.1,
-                        };
-                        let path = PathBuf::from(text);
-                        save_private(&path, &raw)?;
-                        self.status = format!("Saved {}", path.display());
-                    }
-                    Prompt::ConfirmSend if text == "yes" => self.external = Some(External::Send),
-                    Prompt::ConfirmSend => self.status = "Send cancelled".into(),
-                    Prompt::ConfirmDiscard if text == "discard" => {
-                        self.draft = None;
-                        self.back();
-                        self.status = "Editor session discarded".into();
-                    }
-                    Prompt::ConfirmDiscard => self.status = "Discard cancelled".into(),
-                }
+                generated::submit_prompt(self, prompt, text)?;
             }
             (_, _, KeyCode::Backspace) => {
                 text.pop();
@@ -855,69 +827,124 @@ impl App {
         Ok(())
     }
 
+    pub(crate) fn apply_text(&mut self, action: TextInput, value: String) -> Result<()> {
+        match action {
+            TextInput::SetLimit => {
+                let old = std::mem::replace(&mut self.limit, value.trim().into());
+                if let Err(error) = self.refresh() {
+                    self.limit = old;
+                    return Err(error);
+                }
+            }
+            TextInput::FilterMailboxes => {
+                self.chooser_filter = value.trim().to_lowercase();
+                self.chooser = 0;
+            }
+            kind @ (TextInput::SaveRaw | TextInput::SaveAttachment) => {
+                let raw = match kind {
+                    TextInput::SaveRaw => self.raw_message(&self.target_message()?)?,
+                    _ => self.attachment_bytes()?.1,
+                };
+                let path = PathBuf::from(value);
+                save_private(&path, &raw)?;
+                self.status = format!("Saved {}", path.display());
+            }
+            TextInput::AttachFile => {
+                self.writable()?;
+                let draft = self.draft.as_mut().context("no draft")?;
+                draft.attach_path(std::path::Path::new(&value))?;
+            }
+            TextInput::RemoveAttachment => {
+                self.writable()?;
+                let index = value
+                    .trim()
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|n| n.checked_sub(1))
+                    .context("enter an attachment number from the draft")?;
+                self.draft
+                    .as_mut()
+                    .context("no draft")?
+                    .remove_attachment(index)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn unique_owner(&self, message: &Message) -> Option<usize> {
+        let root = self.config.mail_root.as_ref()?;
+        let mut matches = self
+            .config
+            .accounts
+            .iter()
+            .enumerate()
+            .filter(|(_, account)| {
+                message
+                    .files
+                    .iter()
+                    .any(|file| account_owns(root, account, file))
+            });
+        let first = matches.next()?.0;
+        matches.next().is_none().then_some(first)
+    }
+
     fn account_for(&self, message: Option<&Message>) -> Option<usize> {
-        if let Some(account) = self.mailboxes[self.mailbox].account {
-            return Some(account);
-        }
-        if let (Some(root), Some(message)) = (&self.config.mail_root, message) {
-            let matches: Vec<_> = self
-                .config
-                .accounts
-                .iter()
-                .enumerate()
-                .filter(|(_, account)| {
-                    message
-                        .files
-                        .iter()
-                        .any(|file| account_owns(root, account, file))
-                })
-                .map(|(index, _)| index)
-                .collect();
-            if matches.len() == 1 {
-                return Some(matches[0]);
-            }
-            if matches.len() > 1 {
-                return None;
-            }
-        }
-        (message.is_none() || self.config.accounts.len() == 1)
-            .then_some(0)
-            .filter(|_| !self.config.accounts.is_empty())
+        self.mailboxes[self.mailbox]
+            .account
+            .or_else(|| message.and_then(|message| self.unique_owner(message)))
+            .or_else(|| (self.config.accounts.len() == 1).then_some(0))
     }
 
-    fn start_draft(&mut self, source: Option<(Message, String)>) -> Result<()> {
-        self.open_draft(source, None)
+    fn sender(&self, rules: &[SenderRule], message: Option<&Message>) -> Result<usize> {
+        rules
+            .iter()
+            .find_map(|rule| match rule {
+                SenderRule::SelectedMailbox => self.mailboxes[self.mailbox].account,
+                SenderRule::UniqueMessageFolder => self.unique_owner(message?),
+                SenderRule::OnlyAccount => (self.config.accounts.len() == 1).then_some(0),
+                SenderRule::FirstAccount => (!self.config.accounts.is_empty()).then_some(0),
+            })
+            .context("select a physical account mailbox to choose a sender")
     }
 
-    fn open_draft(
-        &mut self,
-        source: Option<(Message, String)>,
-        file: Option<operations::MaildirSource>,
-    ) -> Result<()> {
+    fn prepare_draft(&mut self, source: DraftSource, rules: &[SenderRule]) -> Result<()> {
         self.writable()?;
-        if self.draft.is_some() {
-            ensure!(
-                source.is_none(),
-                "a draft is open. Send or postpone it first"
-            );
-            self.enter(Mode::Compose);
-            return Ok(());
-        }
-        let index = self
-            .account_for(source.as_ref().map(|(message, _)| message))
-            .context("select a physical account mailbox to choose a sender")?;
-        let account = &self.config.accounts[index];
-        let text = source
-            .map(|(_, text)| text)
-            .unwrap_or_else(|| crate::draft::new_message(&account.address));
-        let draft = DraftSession::new(index, text);
-        self.draft = Some(if let Some(file) = file {
-            draft.with_source(file)
-        } else {
-            draft
-        });
-        self.enter(Mode::Compose);
-        self.edit()
+        ensure!(
+            self.draft.is_none(),
+            "a draft is open. Send or postpone it first"
+        );
+        let message = match source {
+            DraftSource::New => None,
+            DraftSource::Stored(_) => {
+                Some(self.scoped_messages()?.pop().context("draft is missing")?)
+            }
+            _ => Some(self.target_message()?),
+        };
+        let account = self.sender(rules, message.as_ref())?;
+        let address = &self.config.accounts[account].address;
+        let draft = match (source, message) {
+            (DraftSource::New, _) => DraftSession::new(account, crate::draft::new_message(address)),
+            (DraftSource::Stored(role), Some(message)) => {
+                self.stored_draft(message, account, role)?
+            }
+            (DraftSource::Reply { all }, Some(message)) => {
+                let duplicate = self.message_file(&message)?.map(|(index, _)| index);
+                let reply = self.backend.reply_duplicate(&message.id, all, duplicate)?;
+                DraftSession::new(account, set_from(&String::from_utf8(reply)?, address))
+            }
+            (DraftSource::Forward { introduction }, Some(message)) => {
+                let text = format!(
+                    "To: \nSubject: Fwd: {}\n\n{introduction}\nFrom: {}\n\n{}",
+                    one_line(&message.subject),
+                    one_line(&message.from),
+                    message.body
+                );
+                DraftSession::new(account, text)
+            }
+            _ => anyhow::bail!("no message selected"),
+        };
+        self.draft = Some(draft);
+        Ok(())
     }
 
     fn edit(&mut self) -> Result<()> {
@@ -933,64 +960,53 @@ impl App {
         Ok(())
     }
 
-    fn postpone(&mut self) -> Result<()> {
+    fn postpone(&mut self, folder: Folder) -> Result<()> {
         self.writable()?;
         let draft = self.draft.as_ref().context("no draft")?;
         let account = &self.config.accounts[draft.account];
-        let folder = self
+        let root = self
             .config
             .mail_root
             .as_ref()
-            .context("configure mail_root")?
-            .join(
-                account
-                    .drafts
-                    .as_ref()
-                    .context("configure a Drafts folder")?,
-            );
-        draft.postpone(&folder)?;
-        self.draft = None;
-        self.back();
-        self.status = "Draft saved".into();
-        self.backend.reindex()?;
-        self.refresh()?;
+            .context("configure mail_root")?;
+        let name = account
+            .folder(folder)
+            .context("configure a Drafts folder")?;
+        draft.postpone(&folders::filing_destination(root, name, false)?)?;
         Ok(())
     }
 
-    fn send(&mut self) -> Result<()> {
+    fn send(&mut self, sent_copy: Folder) -> Result<()> {
         let draft = self.draft.as_mut().context("no draft")?;
+        if draft.finish_accepted()? {
+            return Ok(());
+        }
         let account = &self.config.accounts[draft.account];
         let copy = if account.copy_sent {
-            Some(
-                self.config
-                    .mail_root
-                    .as_ref()
-                    .context("configure mail_root for Sent copies")?
-                    .join(account.sent.as_ref().context("configure a Sent folder")?),
-            )
+            let root = self
+                .config
+                .mail_root
+                .as_ref()
+                .context("configure mail_root for Sent copies")?;
+            let folder = account
+                .folder(sent_copy)
+                .context("configure a Sent folder")?;
+            Some(folders::filing_destination(root, folder, false)?)
         } else {
             None
         };
-        draft.submit(account, copy.as_deref())?;
-        self.draft = None;
-        self.back();
-        self.status = "Message sent".into();
-        self.backend
-            .reindex()
-            .context("message sent, but reindexing Maildir failed")?;
-        self.refresh()
-            .context("message sent, but refreshing the mailbox failed")
+        draft.submit(account, copy.as_deref())
     }
 
     pub fn run_external(&mut self) {
-        let result = match self.external.take() {
+        let mut result = match self.external.take() {
             Some(External::Hook { label, command }) => {
                 eprintln!("Carta · {label}");
                 run_hook(label, &command, self.config.notmuch_config.as_deref())
             }
-            Some(External::Send) => {
+            Some(External::Send { sent_copy }) => {
                 eprintln!("Carta · Sending message");
-                self.send()
+                self.send(sent_copy)
             }
             Some(External::OpenPath(path)) => operations::open_path(&path),
             Some(External::OpenUrl(url)) => operations::open_url(&url),
@@ -1005,14 +1021,22 @@ impl App {
             }
             None => Ok(()),
         };
-        let next = self.continuation.take();
-        if let Err(error) = result.and_then(|()| next.map_or(Ok(()), |step| step(self))) {
+        while result.is_ok() && self.external.is_none() {
+            let Some(next) = self.continuations.pop_front() else {
+                break;
+            };
+            let later = std::mem::take(&mut self.continuations);
+            result = next(self);
+            self.continuations.extend(later);
+        }
+        if let Err(error) = result {
+            self.continuations.clear();
             self.status = format!("{error:#}");
         }
     }
 
     fn text_lines(&self) -> Vec<String> {
-        let view = generated::screen(self.mode).content;
+        let view = generated::screen(self.mode).1;
         let content = if view == Content::Message && self.raw_pager.is_some() {
             self.raw_pager.clone().unwrap_or_default()
         } else {
@@ -1033,10 +1057,23 @@ impl App {
                 Content::Draft => self
                     .draft
                     .as_ref()
-                    .map(|draft| draft.text.clone())
+                    .map(|draft| {
+                        let mut text = draft.text.clone();
+                        for (index, name) in draft.attachment_names().enumerate() {
+                            if !text.ends_with('\n') {
+                                text.push('\n');
+                            }
+                            text.push_str(&format!("Attachment {}: {}", index + 1, one_line(name)));
+                        }
+                        text
+                    })
                     .unwrap_or_default(),
                 Content::Shortcuts => {
-                    let mode = self.previous.last().copied().unwrap_or(Mode::Index);
+                    let mode = self
+                        .previous
+                        .last()
+                        .copied()
+                        .unwrap_or(generated::INITIAL_MODE);
                     generated::help(mode)
                         .iter()
                         .map(|(key, label)| format!("{key:>12}  {label}"))
@@ -1055,26 +1092,21 @@ impl App {
 
     pub fn frame(&self) -> Frame {
         let mailbox = &self.mailboxes[self.mailbox];
-        let screen = generated::screen(self.mode);
-        let title = match screen.content {
+        let (heading, content) = generated::screen(self.mode);
+        let title = match content {
             Content::Threads => format!(
                 "{} · {} · {} threads",
-                screen.title,
+                heading,
                 mailbox.title,
                 self.rows.len()
             ),
             Content::Draft => self.draft.as_ref().map_or_else(
-                || screen.title.to_owned(),
-                |draft| {
-                    format!(
-                        "{} · {}",
-                        screen.title, self.config.accounts[draft.account].name
-                    )
-                },
+                || heading.to_owned(),
+                |draft| format!("{} · {}", heading, self.config.accounts[draft.account].name),
             ),
-            _ => screen.title.into(),
+            _ => heading.into(),
         };
-        let (lines, selected) = match screen.content {
+        let (lines, selected) = match content {
             Content::Threads => (
                 self.rows
                     .iter()
@@ -1099,7 +1131,7 @@ impl App {
                 Some(self.selected),
             ),
             Content::Destinations | Content::Mailboxes => (
-                self.chooser_mailboxes(screen.content == Content::Destinations)
+                self.chooser_mailboxes(content == Content::Destinations)
                     .map(|(_, view)| view.title.clone())
                     .collect(),
                 Some(self.chooser),
@@ -1115,14 +1147,7 @@ impl App {
             _ => (self.text_lines(), None),
         };
         let prompt = self.prompt.as_ref().map(|(prompt, text)| {
-            let label = match prompt {
-                Prompt::Limit => "Limit (Notmuch query)",
-                Prompt::FilterMailboxes => "Filter mailboxes",
-                Prompt::SaveRaw => "Save message to path",
-                Prompt::SaveAttachment => "Save attachment to path",
-                Prompt::ConfirmSend => "Type yes to send",
-                Prompt::ConfirmDiscard => "Type discard to close the draft editor",
-            };
+            let (label, _) = generated::prompt(*prompt);
             format!("{label}: {text}")
         });
         let help = generated::help(self.mode)
