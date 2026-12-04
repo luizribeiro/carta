@@ -2,12 +2,34 @@ use anyhow::{Context, Result, anyhow};
 use smol::channel::{self, Receiver, Sender};
 use std::{
     io,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex},
     thread,
 };
+
+#[derive(Clone)]
+pub struct Cancellation {
+    signal: Sender<()>,
+    cancelled: Receiver<()>,
+}
+
+impl Cancellation {
+    pub fn new() -> Self {
+        let (signal, cancelled) = channel::bounded(1);
+        Self { signal, cancelled }
+    }
+
+    pub fn cancel(&self) {
+        self.signal.close();
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.signal.is_closed()
+    }
+
+    pub async fn cancelled(&self) {
+        let _ = self.cancelled.recv().await;
+    }
+}
 
 pub struct LoadResult<T> {
     pub ticket: u64,
@@ -24,27 +46,27 @@ pub struct Loader<Q, T> {
 
 struct Latest<Q> {
     pending: Option<Request<Q>>,
-    cancel: Option<Arc<AtomicBool>>,
+    cancel: Option<Cancellation>,
     wake_pending: bool,
 }
 
 struct Request<Q> {
     query: Q,
     ticket: u64,
-    cancel: Arc<AtomicBool>,
+    cancel: Cancellation,
 }
 
 impl<Q: Send + 'static, T: Send + 'static> Loader<Q, T> {
     pub fn start(
         name: &str,
-        search: impl Fn(Q, Arc<AtomicBool>) -> Result<T> + Send + 'static,
+        search: impl Fn(Q, Cancellation) -> Result<T> + Send + 'static,
     ) -> Self {
         Self::stream(name, move |query, cancel, _| search(query, cancel))
     }
 
     pub fn stream(
         name: &str,
-        search: impl Fn(Q, Arc<AtomicBool>, &mut dyn FnMut(T)) -> Result<T> + Send + 'static,
+        search: impl Fn(Q, Cancellation, &mut dyn FnMut(T)) -> Result<T> + Send + 'static,
     ) -> Self {
         let (wake, wakes) = channel::unbounded();
         let (completed, results) = channel::unbounded();
@@ -66,12 +88,12 @@ impl<Q: Send + 'static, T: Send + 'static> Loader<Q, T> {
                     let Some(job) = job else {
                         continue;
                     };
-                    if job.cancel.load(Ordering::Acquire) {
+                    if job.cancel.is_cancelled() {
                         continue;
                     }
                     let publish = |result, complete| {
                         let _latest = worker_latest.lock().expect("mailbox lookup state");
-                        job.cancel.load(Ordering::Acquire)
+                        job.cancel.is_cancelled()
                             || completed
                                 .try_send(LoadResult {
                                     ticket: job.ticket,
@@ -112,7 +134,7 @@ impl<Q: Send + 'static, T: Send + 'static> Loader<Q, T> {
         }
 
         latest.cancel();
-        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel = Cancellation::new();
         latest.cancel = Some(cancel.clone());
         latest.pending = Some(Request {
             query,
@@ -143,7 +165,7 @@ impl<Q: Send + 'static, T: Send + 'static> Loader<Q, T> {
 impl<Q> Latest<Q> {
     fn cancel(&mut self) {
         if let Some(cancel) = self.cancel.take() {
-            cancel.store(true, Ordering::Release);
+            cancel.cancel();
         }
         self.pending = None;
     }
@@ -164,6 +186,21 @@ mod tests {
     use std::{sync::mpsc, time::Duration};
 
     const TIMEOUT: Duration = Duration::from_secs(2);
+
+    #[test]
+    fn cancellation_reaches_existing_and_late_waiters() {
+        let cancellation = Cancellation::new();
+        smol::block_on(async {
+            let mut waiting = std::pin::pin!(cancellation.cancelled());
+            assert_eq!(smol::future::poll_once(waiting.as_mut()).await, None);
+            cancellation.cancel();
+            assert_eq!(smol::future::poll_once(waiting).await, Some(()));
+            assert_eq!(
+                smol::future::poll_once(cancellation.cancelled()).await,
+                Some(())
+            );
+        });
+    }
 
     fn result<T>(receiver: &Receiver<LoadResult<T>>) -> LoadResult<T> {
         smol::block_on(smol::future::race(
@@ -188,7 +225,7 @@ mod tests {
             started.send(query.to_owned())?;
             if query == "first" {
                 blocked.recv_timeout(TIMEOUT)?;
-                assert!(cancelled.load(Ordering::Acquire));
+                assert!(cancelled.is_cancelled());
             }
             Ok(())
         });
@@ -216,7 +253,7 @@ mod tests {
         let mut loader = Loader::start("test-load", move |query: String, cancelled| {
             started.send(query.to_owned())?;
             blocked.recv_timeout(TIMEOUT)?;
-            finished.send(cancelled.load(Ordering::Acquire))?;
+            finished.send(cancelled.is_cancelled())?;
             Ok(())
         });
         let receiver = loader.results();

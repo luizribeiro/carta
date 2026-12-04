@@ -382,9 +382,7 @@ impl App {
                     .mail_root
                     .as_deref()
                     .map_or_else(Vec::new, |root| {
-                        folders::discover_until(root, || {
-                            cancel.load(std::sync::atomic::Ordering::Relaxed)
-                        })
+                        folders::discover_until(root, || cancel.is_cancelled())
                     })
             };
             match request {

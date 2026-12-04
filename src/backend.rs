@@ -4,10 +4,8 @@ use std::future::Future;
 use std::io::{self, BufReader, Read, Seek};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Output, Stdio};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
 
+use crate::loader::Cancellation;
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use serde::de::{DeserializeOwned, Deserializer, SeqAccess, Visitor};
@@ -20,7 +18,7 @@ const REPLY_HTML_PLACEHOLDER: &str = "Non-text part: text/html";
 #[derive(Clone)]
 pub struct Backend {
     config: Option<PathBuf>,
-    cancel: Option<Arc<AtomicBool>>,
+    cancel: Option<Cancellation>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -159,7 +157,7 @@ impl Backend {
         }
     }
 
-    pub fn with_cancel(&self, cancel: Arc<AtomicBool>) -> Self {
+    pub fn with_cancel(&self, cancel: Cancellation) -> Self {
         Self {
             config: self.config.clone(),
             cancel: Some(cancel),
@@ -179,7 +177,7 @@ impl Backend {
     pub fn stream_rows(
         &self,
         query: &str,
-        cancel: &AtomicBool,
+        cancel: &Cancellation,
         mut publish: impl FnMut(Vec<Row>),
     ) -> Result<Vec<Row>> {
         let args =
@@ -388,7 +386,13 @@ impl Backend {
     fn json<T: DeserializeOwned>(&self, action: &str, options: &[&str], query: &str) -> Result<T> {
         let args = JSON_FORMAT.into_iter().chain(options.iter().copied());
         let output = self.run(action, args.chain(["--", query]))?;
-        serde_json::from_slice(&output).with_context(|| format!("decode notmuch {action} JSON"))
+        let decoded = serde_json::from_slice(&output)
+            .with_context(|| format!("decode notmuch {action} JSON"))?;
+        ensure!(
+            !self.cancel.as_ref().is_some_and(Cancellation::is_cancelled),
+            "cancelled"
+        );
+        Ok(decoded)
     }
 
     fn command<'a>(&self, action: &str, args: impl IntoIterator<Item = &'a str>) -> Command {
@@ -404,7 +408,7 @@ impl Backend {
 
     fn run<'a>(&self, action: &str, args: impl IntoIterator<Item = &'a str>) -> Result<Vec<u8>> {
         let mut command = self.command(action, args);
-        let result = match self.cancel.as_deref() {
+        let result = match self.cancel.as_ref() {
             Some(cancel) => cancellable_output(command, cancel),
             None => command.output().map_err(Into::into),
         }
@@ -428,10 +432,10 @@ fn check_status(action: &str, status: ExitStatus, stderr: &[u8]) -> Result<()> {
 
 fn stream_search(
     command: Command,
-    cancel: &AtomicBool,
+    cancel: &Cancellation,
     publish: &mut impl FnMut(Vec<Row>),
 ) -> Result<Vec<Row>> {
-    ensure!(!cancel.load(Ordering::Relaxed), "cancelled");
+    ensure!(!cancel.is_cancelled(), "cancelled");
     let mut stderr = tempfile::tempfile().context("allocate search stderr")?;
     let mut child = smol::process::Command::from(command)
         .stdin(Stdio::null())
@@ -453,7 +457,7 @@ fn stream_search(
             stop_child(&mut child)?;
             return parsed.context("decode notmuch search JSON");
         };
-        ensure!(!cancel.load(Ordering::Relaxed), "cancelled");
+        ensure!(!cancel.is_cancelled(), "cancelled");
         status
     } else {
         wait_for_child(&mut child, cancel)?
@@ -467,9 +471,9 @@ fn stream_search(
     parsed.context("decode notmuch search JSON")
 }
 
-fn wait_for_child(child: &mut smol::process::Child, cancel: &AtomicBool) -> Result<ExitStatus> {
+fn wait_for_child(child: &mut smol::process::Child, cancel: &Cancellation) -> Result<ExitStatus> {
     let status = wait_or_cancel(cancel, child.status());
-    if cancel.load(Ordering::Relaxed) {
+    if cancel.is_cancelled() {
         stop_child(child)?;
         bail!("cancelled");
     }
@@ -484,7 +488,7 @@ fn stop_child(child: &mut smol::process::Child) -> Result<()> {
 
 struct CancellableReader<'a> {
     stdout: smol::process::ChildStdout,
-    cancel: &'a AtomicBool,
+    cancel: &'a Cancellation,
 }
 
 impl Read for CancellableReader<'_> {
@@ -494,24 +498,25 @@ impl Read for CancellableReader<'_> {
 }
 
 fn wait_or_cancel<T>(
-    cancel: &AtomicBool,
+    cancel: &Cancellation,
     action: impl Future<Output = io::Result<T>>,
 ) -> io::Result<T> {
-    smol::block_on(smol::future::race(action, async {
-        while !cancel.load(Ordering::Relaxed) {
-            smol::Timer::after(Duration::from_millis(20)).await;
-        }
-        Err(io::Error::other("cancelled"))
-    }))
+    smol::block_on(smol::future::race(
+        async {
+            cancel.cancelled().await;
+            Err(io::Error::other("cancelled"))
+        },
+        action,
+    ))
 }
 
 fn parse_streamed_rows(
     source: impl Read,
-    cancel: &AtomicBool,
+    cancel: &Cancellation,
     publish: &mut impl FnMut(Vec<Row>),
 ) -> serde_json::Result<Vec<Row>> {
     struct Rows<'a, F> {
-        cancel: &'a AtomicBool,
+        cancel: &'a Cancellation,
         publish: &'a mut F,
     }
 
@@ -526,7 +531,7 @@ fn parse_streamed_rows(
             let mut limit = 32;
             let mut rows = Vec::with_capacity(limit);
             while let Some(row) = sequence.next_element::<SearchSummary>()? {
-                if self.cancel.load(Ordering::Relaxed) {
+                if self.cancel.is_cancelled() {
                     return Err(serde::de::Error::custom("cancelled"));
                 }
                 rows.push(row.into());
@@ -545,8 +550,8 @@ fn parse_streamed_rows(
     Ok(tail)
 }
 
-fn cancellable_output(command: Command, cancel: &AtomicBool) -> Result<Output> {
-    ensure!(!cancel.load(Ordering::Relaxed), "cancelled");
+fn cancellable_output(command: Command, cancel: &Cancellation) -> Result<Output> {
+    ensure!(!cancel.is_cancelled(), "cancelled");
     let mut stdout = tempfile::tempfile().context("allocate command stdout")?;
     let mut stderr = tempfile::tempfile().context("allocate command stderr")?;
     let mut child = smol::process::Command::from(command)
@@ -563,6 +568,7 @@ fn cancellable_output(command: Command, cancel: &AtomicBool) -> Result<Output> {
     };
     stdout.rewind()?;
     stdout.read_to_end(&mut output.stdout)?;
+    ensure!(!cancel.is_cancelled(), "cancelled");
     stderr.rewind()?;
     stderr.read_to_end(&mut output.stderr)?;
     Ok(output)
@@ -966,8 +972,7 @@ fn push_html_text(output: &mut String, fragment: &str) {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
-    use std::io;
+    use std::{fs, io, time::Duration};
 
     use super::*;
 
@@ -1063,7 +1068,7 @@ mod tests {
             ])
             .arg(&released);
         let mut sizes = Vec::new();
-        let tail = stream_search(command, &AtomicBool::new(false), &mut |batch| {
+        let tail = stream_search(command, &Cancellation::new(), &mut |batch| {
             if sizes.is_empty() {
                 fs::write(&released, "").expect("release fake search tail");
             }
@@ -1083,7 +1088,7 @@ mod tests {
             "-c",
             r#"printf '[]'; echo 'synthetic database error' >&2; exit 17"#,
         ]);
-        let error = stream_search(command, &AtomicBool::new(false), &mut |_| {
+        let error = stream_search(command, &Cancellation::new(), &mut |_| {
             panic!("unexpected batch");
         })
         .unwrap_err();
@@ -1097,7 +1102,7 @@ mod tests {
         let mut command = Command::new("sh");
         command.args(["-c", "printf '[invalid'; exec sleep 8"]);
         let started = std::time::Instant::now();
-        let error = stream_search(command, &AtomicBool::new(false), &mut |_| {
+        let error = stream_search(command, &Cancellation::new(), &mut |_| {
             panic!("unexpected batch");
         })
         .unwrap_err();
@@ -1110,7 +1115,7 @@ mod tests {
     fn cancels_while_the_search_stdout_is_stalled() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let started = directory.path().join("started");
-        let cancel = AtomicBool::new(false);
+        let cancel = Cancellation::new();
         let result = std::thread::scope(|scope| {
             let worker = scope.spawn(|| {
                 let mut command = Command::new("sh");
@@ -1128,7 +1133,7 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(10));
             }
             let cancelled_at = std::time::Instant::now();
-            cancel.store(true, Ordering::Relaxed);
+            cancel.cancel();
             let result = worker.join().expect("search worker");
             assert!(cancelled_at.elapsed() < Duration::from_secs(3));
             result
@@ -1143,7 +1148,7 @@ mod tests {
     fn cancels_a_running_command_with_output() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let started = directory.path().join("started");
-        let cancel = AtomicBool::new(false);
+        let cancel = Cancellation::new();
         let result = std::thread::scope(|scope| {
             let worker = scope.spawn(|| {
                 let mut command = Command::new("sh");
@@ -1160,7 +1165,7 @@ mod tests {
             while !started.exists() && std::time::Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(10));
             }
-            cancel.store(true, Ordering::Relaxed);
+            cancel.cancel();
             worker.join().expect("command worker")
         });
         assert!(started.exists());
@@ -1231,7 +1236,7 @@ mod tests {
         let backend = Backend::new(Some(config));
         backend.reindex()?;
         let rows = backend.search("tag:inbox")?;
-        let streamed = backend.stream_rows("tag:inbox", &AtomicBool::new(false), |_| {
+        let streamed = backend.stream_rows("tag:inbox", &Cancellation::new(), |_| {
             panic!("single-row search should only return its tail");
         })?;
         assert_eq!(streamed, rows);
@@ -1241,16 +1246,13 @@ mod tests {
         assert_eq!((rows[0].total, rows[0].matched), (1, 1));
         assert_eq!(
             backend
-                .with_cancel(Arc::new(AtomicBool::new(false)))
+                .with_cancel(Cancellation::new())
                 .search("tag:inbox")?,
             rows
         );
-        assert!(
-            backend
-                .with_cancel(Arc::new(AtomicBool::new(true)))
-                .search("tag:inbox")
-                .is_err()
-        );
+        let cancelled = Cancellation::new();
+        cancelled.cancel();
+        assert!(backend.with_cancel(cancelled).search("tag:inbox").is_err());
         assert!(backend.search("subject:unmatched")?.is_empty());
 
         let messages = backend.thread(&rows[0].id)?;
