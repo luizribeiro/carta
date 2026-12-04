@@ -2,7 +2,9 @@ use crate::generated::Lookup;
 use crate::{
     backend::{Attachment, Backend, Message, Row},
     compose::{
-        DraftSession, EditorJob, EditorPreparation, OutgoingAttachment, read_outgoing_attachment,
+        DraftSession, EditorJob, EditorPreparation, OutgoingAttachment,
+        preview::{DraftPreview, DraftViewport},
+        read_outgoing_attachment,
     },
     config::{Config, folder_query},
     folders, generated,
@@ -568,6 +570,7 @@ pub struct App {
     attachments: Vec<Attachment>,
     attachment: usize,
     attachment_preview: Option<AttachmentPreview>,
+    draft_preview: DraftPreview,
     links: Vec<String>,
     link: usize,
     preview_dirs: Vec<tempfile::TempDir>,
@@ -838,6 +841,7 @@ impl App {
             attachments: Vec::new(),
             attachment: 0,
             attachment_preview: None,
+            draft_preview: DraftPreview::new(),
             links: Vec::new(),
             link: 0,
             preview_dirs: Vec::new(),
@@ -973,6 +977,35 @@ impl App {
 
     pub fn outgoing_attachment_results(&self) -> Receiver<LoadResult<OutgoingAttachment>> {
         self.outgoing_files.results()
+    }
+
+    pub fn draft_preview_results(&self) -> Receiver<LoadResult<DraftViewport>> {
+        self.draft_preview.results()
+    }
+
+    pub fn draft_preview_loaded(&mut self, result: LoadResult<DraftViewport>) -> AppUpdate {
+        match self.draft_preview.loaded(result) {
+            Ok(false) => AppUpdate::Keep,
+            Ok(true) => {
+                if let Some(viewport) = self.draft_preview.viewport() {
+                    self.scroll = viewport.scroll;
+                }
+                self.terminal_update()
+            }
+            Err(error) => {
+                self.status = format!("Could not display draft: {error:#}");
+                self.terminal_update()
+            }
+        }
+    }
+
+    pub fn draft_preview_worker_stopped(&mut self) -> AppUpdate {
+        self.draft_preview.clear();
+        if generated::screen(self.mode).1 == Content::Draft && self.draft.is_some() {
+            self.terminal_update()
+        } else {
+            AppUpdate::Keep
+        }
     }
 
     pub fn outgoing_attachment_loaded(
@@ -2580,7 +2613,16 @@ impl App {
 
     fn move_cursor(&mut self, by: isize) {
         let content = generated::screen(self.mode).1;
-        if content == Content::Draft && matches!(self.pending_target(), Some(ReadTarget::Editor)) {
+        if content == Content::Draft {
+            if self.draft.is_some() && !matches!(self.pending_target(), Some(ReadTarget::Editor)) {
+                let width = terminal::content_width(self.width, self.sidebar) as u16;
+                let height = terminal::body_height(self.height, self.prompt.is_some()) as u16;
+                self.scroll = self.draft_preview.clamp_scroll(
+                    width,
+                    height,
+                    self.scroll.saturating_add_signed(by),
+                );
+            }
             return;
         }
         if matches!(content, Content::Message | Content::Preview) {
@@ -3075,27 +3117,10 @@ impl App {
 
     fn text_lines(&self) -> Vec<String> {
         let text = match generated::screen(self.mode).1 {
-            Content::Draft if matches!(self.pending_target(), Some(ReadTarget::Editor)) => {
-                return Vec::new();
-            }
             Content::Draft => self
-                .draft
+                .active_draft_write
                 .as_ref()
-                .map(|draft| {
-                    let mut text = draft.text.as_ref().clone();
-                    for (index, name) in draft.attachment_names().enumerate() {
-                        if !text.ends_with('\n') {
-                            text.push('\n');
-                        }
-                        text.push_str(&format!("Attachment {}: {}", index + 1, one_line(name)));
-                    }
-                    text
-                })
-                .unwrap_or_else(|| {
-                    self.active_draft_write
-                        .as_ref()
-                        .map_or_else(String::new, |write| write.label().into())
-                }),
+                .map_or_else(String::new, |write| write.label().into()),
             Content::Shortcuts => {
                 let mode = self
                     .previous
@@ -3271,9 +3296,23 @@ impl App {
         frame
     }
 
-    pub fn frame(&self) -> Frame {
+    pub fn frame(&mut self) -> Frame {
         let mut frame = self.frame_shell();
         let content = generated::screen(self.mode).1;
+        let draft = self.draft.as_ref().filter(|_| {
+            content == Content::Draft && !matches!(self.pending_target(), Some(ReadTarget::Editor))
+        });
+        if let Some(draft) = draft {
+            let (width, height) = terminal::primary_body_size(self.width, self.height, &frame);
+            if let Err(error) = self
+                .draft_preview
+                .request(draft, width, height, self.scroll)
+            {
+                self.status = format!("Could not display draft: {error:#}");
+            }
+        } else {
+            self.draft_preview.clear();
+        }
         let has_reading_body = matches!(content, Content::Message | Content::Preview);
         if has_reading_body {
             let (width, height) = self.message_size(&frame);
@@ -3300,6 +3339,10 @@ impl App {
                 .displayed_thread()
                 .checked_sub(start)
                 .filter(|&index| index < frame.lines.len());
+        } else if draft.is_some() {
+            if let Some(viewport) = self.draft_preview.viewport() {
+                frame.lines.clone_from(&viewport.lines);
+            }
         } else if !has_reading_body {
             let (lines, selected) = match content {
                 Content::Destinations | Content::Mailboxes => (
