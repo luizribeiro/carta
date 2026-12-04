@@ -216,7 +216,7 @@ impl Backend {
         let threads: Vec<Vec<ThreadNode>> = self.json("show", &options, query)?;
         let mut messages = Vec::new();
         for thread in threads {
-            collect_messages(thread, &mut messages, headers_only);
+            collect_messages(thread, &mut messages, headers_only, self.cancel.as_ref())?;
         }
         Ok(messages)
     }
@@ -279,9 +279,8 @@ impl Backend {
     }
 
     pub fn message(&self, id: &str, duplicate: Option<usize>) -> Result<Message> {
-        Ok(self
-            .show_message(id, duplicate, &["--include-html"])?
-            .into_message())
+        self.show_message(id, duplicate, &["--include-html"])?
+            .into_message(self.cancel.as_ref())
     }
 
     pub fn links(&self, id: &str, copy: Option<(usize, &Path)>) -> Result<Vec<String>> {
@@ -369,7 +368,7 @@ impl Backend {
             && body.lines().any(|line| line == REPLY_HTML_PLACEHOLDER)
         {
             let message = self.show_message(id, duplicate, &["--include-html"])?;
-            let rendered = render_parts(message.body);
+            let rendered = render_parts(message.body, self.cancel.as_ref())?;
             if rendered.kind == BodyKind::Html && !rendered.text.is_empty() {
                 return Ok(quote_html_reply(headers, body, &rendered.text).into_bytes());
             }
@@ -393,10 +392,7 @@ impl Backend {
         let output = self.run(action, args.chain(["--", query]))?;
         let decoded = serde_json::from_slice(&output)
             .with_context(|| format!("decode notmuch {action} JSON"))?;
-        ensure!(
-            !self.cancel.as_ref().is_some_and(Cancellation::is_cancelled),
-            "cancelled"
-        );
+        check_cancelled(self.cancel.as_ref())?;
         Ok(decoded)
     }
 
@@ -425,6 +421,11 @@ impl Backend {
 
 fn exclusion_option(include_excluded: bool) -> Option<&'static str> {
     include_excluded.then_some("--exclude=false")
+}
+
+fn check_cancelled(cancel: Option<&Cancellation>) -> Result<()> {
+    ensure!(!cancel.is_some_and(Cancellation::is_cancelled), "cancelled");
+    Ok(())
 }
 
 fn check_status(action: &str, status: ExitStatus, stderr: &[u8]) -> Result<()> {
@@ -619,15 +620,22 @@ fn tag_argument(direction: char, tag: &str) -> Result<String> {
     Ok(format!("{direction}{tag}"))
 }
 
-fn collect_messages(nodes: Vec<ThreadNode>, output: &mut Vec<Message>, matched_only: bool) {
+fn collect_messages(
+    nodes: Vec<ThreadNode>,
+    output: &mut Vec<Message>,
+    matched_only: bool,
+    cancel: Option<&Cancellation>,
+) -> Result<()> {
     for ThreadNode(message, replies) in nodes {
+        check_cancelled(cancel)?;
         if let Some(message) = message
             && (!matched_only || message.matched)
         {
-            output.push(message.into_message());
+            output.push(message.into_message(cancel)?);
         }
-        collect_messages(replies, output, matched_only);
+        collect_messages(replies, output, matched_only, cancel)?;
     }
+    Ok(())
 }
 
 fn quote_html_reply(headers: &str, body: &str, html_text: &str) -> String {
@@ -651,11 +659,12 @@ fn quote_html_reply(headers: &str, body: &str, html_text: &str) -> String {
 }
 
 impl ShowMessage {
-    fn into_message(self) -> Message {
+    fn into_message(self, cancel: Option<&Cancellation>) -> Result<Message> {
+        check_cancelled(cancel)?;
         let mut attachment_count = 0;
         visit_attachments(&self.body, &mut |_| attachment_count += 1);
-        let rendered = render_parts(self.body);
-        Message {
+        let rendered = render_parts(self.body, cancel)?;
+        Ok(Message {
             id: self.id,
             subject: self.headers.subject,
             from: self.headers.from,
@@ -667,14 +676,14 @@ impl ShowMessage {
             body: Arc::new(rendered.text),
             tags: self.tags,
             files: self.filename,
-        }
+        })
     }
 }
 
-fn render_parts(parts: Vec<MimePart>) -> BodyText {
+fn render_parts(parts: Vec<MimePart>, cancel: Option<&Cancellation>) -> Result<BodyText> {
     let mut body = BodyText::default();
     for part in parts {
-        let rendered = render_part(part);
+        let rendered = render_part(part, cancel)?;
         if rendered.text.is_empty() {
             continue;
         }
@@ -688,7 +697,7 @@ fn render_parts(parts: Vec<MimePart>) -> BodyText {
         body.text.push_str(&rendered.text);
         body.kind = body.kind.max(rendered.kind);
     }
-    body
+    Ok(body)
 }
 
 fn visit_attachments(parts: &[MimePart], visit: &mut impl FnMut(&MimePart)) {
@@ -880,48 +889,56 @@ fn html_href(mut attributes: &str) -> Option<&str> {
     None
 }
 
-fn render_part(part: MimePart) -> BodyText {
+fn render_part(part: MimePart, cancel: Option<&Cancellation>) -> Result<BodyText> {
+    check_cancelled(cancel)?;
     if part.is_attachment() {
-        return BodyText::default();
+        return Ok(BodyText::default());
     }
 
     let kind = part.kind.to_ascii_lowercase();
-    match (kind.as_str(), part.content) {
+    Ok(match (kind.as_str(), part.content) {
         ("text/plain", Some(MimeContent::Text(text))) if !text.trim().is_empty() => BodyText {
             kind: BodyKind::Plain,
             text,
         },
         ("text/html", Some(MimeContent::Text(html))) => BodyText {
             kind: BodyKind::Html,
-            text: html_text(&html),
+            text: html_text(&html, cancel)?,
         },
-        ("multipart/alternative", Some(MimeContent::Parts(parts))) => parts
-            .into_iter()
-            .map(render_part)
-            .filter(|body| !body.text.trim().is_empty())
-            .max_by(|left, right| left.kind.cmp(&right.kind))
-            .unwrap_or_default(),
+        ("multipart/alternative", Some(MimeContent::Parts(parts))) => {
+            let mut body = BodyText::default();
+            for part in parts {
+                let candidate = render_part(part, cancel)?;
+                if candidate.kind >= body.kind && !candidate.text.trim().is_empty() {
+                    body = candidate;
+                }
+            }
+            body
+        }
         ("multipart/related", Some(MimeContent::Parts(parts))) => parts
             .into_iter()
             .next()
-            .map(render_part)
+            .map(|part| render_part(part, cancel))
+            .transpose()?
             .unwrap_or_default(),
         (_, Some(MimeContent::Parts(parts))) if kind.starts_with("multipart/") => {
-            render_parts(parts)
+            render_parts(parts, cancel)?
         }
         _ => BodyText::default(),
-    }
+    })
 }
 
-fn html_text(html: &str) -> String {
+fn html_text(html: &str, cancel: Option<&Cancellation>) -> Result<String> {
+    check_cancelled(cancel)?;
     let mut text = String::new();
     let mut rest = html;
     while let Some(index) = rest.find('<') {
+        check_cancelled(cancel)?;
         push_html_text(&mut text, &rest[..index]);
         rest = &rest[index + 1..];
         if let Some(comment) = rest.strip_prefix("!--") {
             let Some((_, after)) = comment.split_once("-->") else {
-                return text.trim().to_owned();
+                return Ok(text.trim().to_owned());
             };
             rest = after;
             continue;
@@ -933,7 +950,7 @@ fn html_text(html: &str) -> String {
         let Some(end) = html_tag_end(rest) else {
             text.push('<');
             push_html_text(&mut text, rest);
-            return text.trim().to_owned();
+            return Ok(text.trim().to_owned());
         };
         let tag = rest[..end].trim().to_ascii_lowercase();
         rest = &rest[end + 1..];
@@ -957,7 +974,7 @@ fn html_text(html: &str) -> String {
         }
     }
     push_html_text(&mut text, rest);
-    text.trim().to_owned()
+    Ok(text.trim().to_owned())
 }
 
 fn after_hidden_element<'a>(html: &'a str, name: &str) -> &'a str {
@@ -1051,7 +1068,7 @@ mod tests {
         }, []]]]]]"#;
         let mut messages = Vec::new();
         for thread in serde_json::from_str::<Vec<Vec<ThreadNode>>>(json)? {
-            collect_messages(thread, &mut messages, false);
+            collect_messages(thread, &mut messages, false, None)?;
         }
         assert_eq!(
             messages,
@@ -1206,17 +1223,30 @@ mod tests {
     }
 
     #[test]
-    fn renders_html_as_readable_text() {
+    fn renders_html_as_readable_text() -> Result<()> {
         assert_eq!(
             html_text(
-                "<head><title>Hidden</title></head><p>Six &amp; seven</p>\n<div><a title='1 > 0'>Link</a><br>Next</div><!-- hidden -->"
-            ),
+                "<head><title>Hidden</title></head><p>Six &amp; seven</p>\n<div><a title='1 > 0'>Link</a><br>Next</div><!-- hidden -->",
+                None,
+            )?,
             "Six & seven\nLink\nNext"
         );
         assert_eq!(
-            html_text("<SCRIPT>if (3 < 9) console.log(\"hidden\")</SCRIPT><p>3 < 9</p>"),
+            html_text(
+                "<SCRIPT>if (3 < 9) console.log(\"hidden\")</SCRIPT><p>3 < 9</p>",
+                None
+            )?,
             "3 < 9"
         );
+        let cancel = Cancellation::new();
+        cancel.cancel();
+        assert_eq!(
+            html_text("<p>Abandoned</p>", Some(&cancel))
+                .unwrap_err()
+                .to_string(),
+            "cancelled"
+        );
+        Ok(())
     }
 
     #[test]
