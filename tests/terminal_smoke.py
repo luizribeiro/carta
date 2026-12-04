@@ -98,7 +98,7 @@ def create_maildir(folder):
 def create_fixture(
     work, *, compose=False, archive=False, duplicate=False, projects=False, drafts=False,
     outbound=False, sync=False, trash=False, reader=False, send_mode=None, move_mode=None,
-    account_display_names=None,
+    account_display_names=None, second_body=SECOND_BODY,
 ):
     mail = work / "mail"
     accounts = {"one": "one@example.test", "two": "two@example.test"}
@@ -170,7 +170,7 @@ def create_fixture(
     )
     write_message(
         two, "second", accounts["two"], f"Re: {THREAD_SUBJECT}", 2,
-        SECOND_BODY, parent="first",
+        second_body, parent="first",
     )
     write_message(one, "decoy", accounts["one"], DECOY_SUBJECT, 3, DECOY_BODY)
     if duplicate:
@@ -496,7 +496,7 @@ if {mode!r} == "gated":
 
 def watch_notmuch(
     work, env, *, delay_query=None, delay_show=None, hold_tag=None, stream_query=None, hold_body=None,
-    fail_reindex=False,
+    fail_reindex=False, arm_body=None,
 ):
     held_bodies = {hold_body: "release-body"} if isinstance(hold_body, str) else hold_body or {}
     real_notmuch = shutil.which("notmuch", path=env["PATH"])
@@ -529,7 +529,10 @@ if "-unread" in arguments and {hold_tag!r} in arguments:
     while not released.exists() and time.monotonic() < deadline:
         time.sleep(0.02)
 marker = None
-if "show" in arguments and "--part=0" in arguments:
+arm_body = {str(arm_body) if arm_body else None!r}
+if "show" in arguments and "--part=0" in arguments and (
+    arm_body is None or Path(arm_body).exists()
+):
     marker = next((name for query, name in {held_bodies!r}.items() if query in arguments), None)
 if marker is not None:
     released = Path({str(work)!r}) / marker

@@ -17,6 +17,7 @@ python3 tests/terminal_smoke.py target/debug/carta \
   --exercise-responsive-load --exercise-background-read-mark \
   --exercise-streaming-mailbox --exercise-neomutt-drafts --exercise-responsive-reader
 python3 -B tests/reader_preview_smoke.py target/debug/carta
+python3 -B tests/message_lists_smoke.py target/debug/carta
 python3 -B tests/calendar_preview_smoke.py target/debug/carta
 python3 -B tests/filing_smoke.py target/debug/carta
 python3 -B tests/index_refresh_smoke.py target/debug/carta
@@ -86,10 +87,11 @@ their first rows while Notmuch is still searching. A `+` after the thread count
 means more results may follow. The reader keeps the message headers visible
 while you scroll. Escape cancels an active folder or message read.
 
-In the pager, `n` and `p` move within the thread, `L` lists links, the backtick
-toggles full-screen raw source, and `q` returns to the index. `--query` opens a
-one-off Notmuch query. Carta reads `$XDG_CONFIG_HOME/carta/config.toml` by default, with
-`~/.config/carta/config.toml` as the fallback.
+In the index or pager, `L` finds links in the background. In the pager, `n` and
+`p` move within the thread, the backtick toggles full-screen raw source, and `q`
+returns to the index. `--query` opens a one-off Notmuch query. Carta reads
+`$XDG_CONFIG_HOME/carta/config.toml` by default, with `~/.config/carta/config.toml`
+as the fallback.
 
 With the split reader open, `j` and `k` open the next or previous thread in the
 index. Use the arrow keys, `Ctrl-d` or `Ctrl-u`, or Page Down and Page Up to
@@ -98,9 +100,10 @@ The selection changes immediately and the reader shows headers as soon as they
 arrive. You can use `n` and `p` while the body is loading. Escape returns to
 the previous loaded message or the index if you just opened the reader.
 
-Press `v` in the reader and open a calendar attachment with Enter to view the
-event, time zone, organizer, and description in Carta. In the attachment list,
-`s` saves the original file and `O` opens it in your system viewer.
+Press `v` in the reader to load the attachment list in the background. Open a
+calendar attachment with Enter to view the event, time zone, organizer, and
+description in Carta. In the attachment list, `s` saves the original file and
+`O` opens it in your system viewer.
 
 With writes enabled, `e`, `#`, and `!` stage archive, trash, and spam review.
 These tag updates and `U` for unread run in the background. You can keep

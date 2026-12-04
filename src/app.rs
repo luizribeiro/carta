@@ -66,6 +66,11 @@ enum ReadRequest {
         input: MessageInput,
         viewport: (u16, u16),
     },
+    List {
+        view: Mailbox,
+        source: ListSource,
+        kind: MessageList,
+    },
     Preview {
         view: Mailbox,
         message: String,
@@ -91,6 +96,33 @@ enum MessageInput {
     },
 }
 
+enum ListSource {
+    Message(String),
+    Thread(ThreadRequest),
+}
+
+#[derive(Clone, Copy)]
+enum MessageList {
+    Attachments,
+    Links,
+}
+
+impl MessageList {
+    fn loading(self) -> &'static str {
+        match self {
+            Self::Attachments => "Loading attachments… · Esc cancels",
+            Self::Links => "Loading links… · Esc cancels",
+        }
+    }
+
+    fn cancelled(self) -> &'static str {
+        match self {
+            Self::Attachments => "Attachment list cancelled",
+            Self::Links => "Link list cancelled",
+        }
+    }
+}
+
 struct PendingThread {
     row: usize,
     id: String,
@@ -112,6 +144,7 @@ impl PendingThread {
 enum ReadTarget {
     Thread(PendingThread),
     Message { position: usize, id: String },
+    List(MessageList),
     Preview(Mode),
     FilingSources,
     Folders,
@@ -154,6 +187,8 @@ pub enum ReaderResult {
         wrapped: terminal::WrappedText,
         height: u16,
     },
+    Attachments(Vec<Attachment>),
+    Links(Vec<String>),
     Preview(String),
     FilingSources {
         sources: Vec<operations::MaildirSource>,
@@ -474,6 +509,25 @@ impl App {
                     .context("Could not preview calendar invitation")?;
                     Ok(ReaderResult::Preview(text))
                 }
+                ReadRequest::List { view, source, kind } => {
+                    let id = match source {
+                        ListSource::Message(id) => id,
+                        ListSource::Thread(request) => {
+                            read_thread_headers(&backend, request)?
+                                .pop()
+                                .context("no messages match this view")?
+                                .id
+                        }
+                    };
+                    let file = message_file(&backend, &reader_config, &view, &id)?;
+                    let copy = file.as_ref().map(|(index, path)| (*index, path.as_path()));
+                    match kind {
+                        MessageList::Attachments => backend
+                            .attachments(&id, copy)
+                            .map(ReaderResult::Attachments),
+                        MessageList::Links => backend.links(&id, copy).map(ReaderResult::Links),
+                    }
+                }
                 ReadRequest::FilingSources { view, selection } => {
                     let sources =
                         prepare_filing_sources(&backend, &reader_config, &view, selection)?;
@@ -775,6 +829,24 @@ impl App {
                 self.enter(mode)?;
                 Ok(true)
             }
+            ReaderResult::Attachments(parts) => {
+                ensure!(
+                    matches!(pending.target, ReadTarget::List(MessageList::Attachments)),
+                    "received unexpected attachments"
+                );
+                self.attachments = parts;
+                self.attachment = 0;
+                Ok(true)
+            }
+            ReaderResult::Links(links) => {
+                ensure!(
+                    matches!(pending.target, ReadTarget::List(MessageList::Links)),
+                    "received unexpected links"
+                );
+                self.links = links;
+                self.link = 0;
+                Ok(true)
+            }
             ReaderResult::FilingSources { sources, folders } => {
                 ensure!(
                     matches!(pending.target, ReadTarget::FilingSources),
@@ -799,6 +871,11 @@ impl App {
         }
         if install.is_ok() {
             self.status.clear();
+            if matches!(pending.target, ReadTarget::List(MessageList::Links))
+                && self.links.is_empty()
+            {
+                self.status = "No links found".into();
+            }
         } else {
             self.close_uncommitted_reader(&pending.target);
         }
@@ -856,7 +933,10 @@ impl App {
                 self.decoded_messages.insert(*position, cleaned);
                 self.select_message(*position);
             }
-            ReadTarget::Preview(_) | ReadTarget::FilingSources | ReadTarget::Folders => {
+            ReadTarget::Preview(_)
+            | ReadTarget::List(_)
+            | ReadTarget::FilingSources
+            | ReadTarget::Folders => {
                 anyhow::bail!("received a body for a different reader request")
             }
         }
@@ -1202,6 +1282,8 @@ impl App {
                 | Action::Sidebar
                 | Action::CycleReadingLayout => {}
                 Action::PreviewAttachment { .. } if attachment_pending => {}
+                Action::Attachments | Action::ShowLinks
+                    if matches!(self.pending_target(), Some(ReadTarget::List(_))) => {}
                 Action::ChooseDestination
                     if matches!(self.pending_target(), Some(ReadTarget::FilingSources)) =>
                 {
@@ -1373,13 +1455,7 @@ impl App {
             }
             Action::MarkRead => self.mark_current_read()?,
             Action::ToggleUnread => self.queue_triage(TagOperation::Unread)?,
-            Action::Attachments => {
-                let message = self.current_message()?;
-                let file = self.message_file(message)?;
-                let copy = file.as_ref().map(|(index, path)| (*index, path.as_path()));
-                self.attachments = self.backend.attachments(&message.id, copy)?;
-                self.attachment = 0;
-            }
+            Action::Attachments => self.load_message_list(MessageList::Attachments)?,
             Action::OpenAttachment => {
                 let (filename, bytes) = self.attachment_bytes()?;
                 let directory = tempfile::tempdir()?;
@@ -1391,16 +1467,7 @@ impl App {
             Action::PreviewAttachment { format, target } => {
                 self.preview_attachment(format, target)?
             }
-            Action::ShowLinks => {
-                let message = self.target_message()?;
-                let file = self.message_file(&message)?;
-                let copy = file.as_ref().map(|(index, path)| (*index, path.as_path()));
-                self.links = self.backend.links(&message.id, copy)?;
-                self.link = 0;
-                if self.links.is_empty() {
-                    self.status = "No links found".into();
-                }
-            }
+            Action::ShowLinks => self.load_message_list(MessageList::Links)?,
             Action::OpenLink => {
                 let link = self.links.get(self.link).context("no link selected")?;
                 self.external = Some(External::OpenUrl(link.clone()));
@@ -1423,6 +1490,7 @@ impl App {
             Action::CancelLoad => {
                 if self.pending_read.is_some() {
                     self.status = match self.pending_target() {
+                        Some(ReadTarget::List(kind)) => kind.cancelled(),
                         Some(ReadTarget::Preview(_)) => "Calendar preview cancelled",
                         Some(ReadTarget::FilingSources) => "Filing preparation cancelled",
                         Some(ReadTarget::Folders) => "Mailbox discovery cancelled",
@@ -1577,6 +1645,17 @@ impl App {
             return self.request_mailbox(index, request.limit.clone(), request.switch);
         }
         self.refresh()
+    }
+
+    fn cancel_pending_limit(&mut self) {
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|request| request.limit != self.limit)
+        {
+            self.loader.cancel();
+            self.pending = None;
+        }
     }
 
     fn start_draft_write(&mut self, task: DraftWrite, success: &'static str) -> Result<()> {
@@ -1887,6 +1966,29 @@ impl App {
         Ok(())
     }
 
+    fn load_message_list(&mut self, kind: MessageList) -> Result<()> {
+        let source = if self.mode == Mode::Pager || matches!(kind, MessageList::Attachments) {
+            ListSource::Message(self.current_message()?.id.clone())
+        } else {
+            let thread = self.selected_thread()?.to_owned();
+            self.cancel_pending_limit();
+            ListSource::Thread(ThreadRequest {
+                query: self.query(),
+                thread,
+            })
+        };
+        let ticket = self.reader.request(ReadRequest::List {
+            view: self.mailboxes[self.mailbox].clone(),
+            source,
+            kind,
+        })?;
+        if self.pending_read.is_some() {
+            self.continuations.clear();
+        }
+        self.pending_read = Some(PendingRead::new(ticket, ReadTarget::List(kind)));
+        Ok(())
+    }
+
     pub(crate) fn matches(&self, condition: Condition) -> bool {
         match condition {
             Condition::WritableFolder(folder) => {
@@ -1960,14 +2062,7 @@ impl App {
         let entering = self.mode != target;
         let opened = entering
             || matches!(self.pending_target(), Some(ReadTarget::Thread(thread)) if thread.opened);
-        if self
-            .pending
-            .as_ref()
-            .is_some_and(|request| request.limit != self.limit)
-        {
-            self.loader.cancel();
-            self.pending = None;
-        }
+        self.cancel_pending_limit();
         let ticket = self.reader.request(ReadRequest::Thread(ThreadRequest {
             query: self.query(),
             thread: id.clone(),
@@ -2001,8 +2096,7 @@ impl App {
                 (&preview.messages, preview.selected, true)
             }
             Some(ReadTarget::Message { position, .. }) => (&self.messages, *position, false),
-            Some(ReadTarget::Preview(_) | ReadTarget::FilingSources | ReadTarget::Folders)
-            | None => (&self.messages, self.message, false),
+            _ => (&self.messages, self.message, false),
         };
         let position = from
             .checked_add_signed(step)
@@ -2504,9 +2598,7 @@ impl App {
             }
             Some(ReadTarget::Message { position, .. }) => (&self.messages, *position),
             Some(ReadTarget::Preview(_)) => return Vec::new(),
-            Some(ReadTarget::FilingSources | ReadTarget::Folders) | None => {
-                (&self.messages, self.message)
-            }
+            _ => (&self.messages, self.message),
         };
         let Some(message) = messages.get(position) else {
             return Vec::new();
@@ -2880,6 +2972,7 @@ impl App {
         } else if self.pending_read.is_some() {
             if self.status.is_empty() {
                 match self.pending_target() {
+                    Some(ReadTarget::List(kind)) => kind.loading(),
                     Some(ReadTarget::Preview(_)) => "Loading calendar invitation… · Esc cancels",
                     Some(ReadTarget::FilingSources) => "Preparing messages to move… · Esc cancels",
                     Some(ReadTarget::Folders) => "Searching for mailboxes… · Esc cancels",
