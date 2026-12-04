@@ -489,6 +489,17 @@ pub(crate) fn create_private_directory(path: &Path) -> Result<()> {
     builder.create(path).context("create Maildir directory")
 }
 
+pub(crate) fn private_temp_dir(prefix: &str) -> io::Result<tempfile::TempDir> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(prefix);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(fs::Permissions::from_mode(0o700));
+    }
+    builder.tempdir()
+}
+
 pub(crate) fn sync_directory(_path: &Path) -> Result<()> {
     #[cfg(unix)]
     std::fs::File::open(_path)

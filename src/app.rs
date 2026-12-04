@@ -673,11 +673,7 @@ impl App {
                         let bytes = source
                             .read(&backend, &reader_config)
                             .context("Could not open attachment")?;
-                        ensure!(!cancel.is_cancelled(), "cancelled");
-                        let directory = tempfile::tempdir()?;
-                        let path = directory.path().join(filename);
-                        save_private(&path, &bytes)?;
-                        Ok(ReaderResult::OpenAttachment { directory, path })
+                        stage_attachment(&filename, &bytes, &cancel)
                     }
                 },
                 ReadRequest::List { view, source, kind } => {
@@ -1870,7 +1866,7 @@ impl App {
             Action::Attachments => self.load_message_list(MessageList::Attachments)?,
             Action::OpenAttachment => {
                 let (source, attachment) = self.selected_attachment()?;
-                let output = AttachmentOutput::Viewer(safe_basename(&attachment.name));
+                let output = AttachmentOutput::Viewer(attachment.name.clone());
                 self.request_read(
                     ReadRequest::Attachment { source, output },
                     ReadTarget::OpenAttachment,
@@ -3708,6 +3704,29 @@ mod tests {
 
     const DRAFT_TEXT: &str = "To: \nSubject: Pending draft\n\nDraft body\n";
 
+    #[test]
+    fn staged_attachment_uses_a_private_file_and_directory() -> Result<()> {
+        let bytes = [0, 1, 2, 255];
+        let result = stage_attachment("../notes.bin", &bytes, &Cancellation::new())?;
+        let ReaderResult::OpenAttachment { directory, path } = result else {
+            anyhow::bail!("expected a staged attachment");
+        };
+        assert_eq!(path, directory.path().join("notes.bin"));
+        assert_eq!(fs::read(&path)?, bytes);
+        #[cfg(windows)]
+        assert_eq!(safe_basename("C:notes.bin"), "attachment");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(directory.path())?.permissions().mode() & 0o077,
+                0
+            );
+            assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o077, 0);
+        }
+        Ok(())
+    }
+
     fn completed<T>(results: Receiver<LoadResult<T>>, timeout: Duration) -> Result<LoadResult<T>> {
         smol::block_on(smol::future::race(
             async { results.recv().await.context("receive worker result") },
@@ -4425,11 +4444,24 @@ fn set_from(text: &str, sender: &str) -> String {
 fn safe_basename(name: &str) -> String {
     let name = name.rsplit(['/', '\\']).next().unwrap_or_default();
     let clean: String = name.chars().filter(|ch| !ch.is_control()).collect();
-    if clean.trim().is_empty() || matches!(clean.as_str(), "." | "..") {
+    if clean.trim().is_empty()
+        || matches!(clean.as_str(), "." | "..")
+        || (cfg!(windows) && clean.contains(':'))
+    {
         "attachment".into()
     } else {
         clean
     }
+}
+
+fn stage_attachment(name: &str, bytes: &[u8], cancel: &Cancellation) -> Result<ReaderResult> {
+    ensure!(!cancel.is_cancelled(), "cancelled");
+    let directory = operations::private_temp_dir("carta-attachment-")
+        .context("create private attachment directory")?;
+    let path = directory.path().join(safe_basename(name));
+    save_private(&path, bytes).context("write private attachment file")?;
+    ensure!(!cancel.is_cancelled(), "cancelled");
+    Ok(ReaderResult::OpenAttachment { directory, path })
 }
 
 fn save_private(path: &std::path::Path, bytes: &[u8]) -> Result<()> {

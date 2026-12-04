@@ -48,15 +48,7 @@ impl EditorPreparation {
     pub fn stage(self, cancel: &Cancellation) -> Result<EditorJob> {
         ensure_source_editable(self.source.as_deref())?;
         ensure!(!cancel.is_cancelled(), "cancelled");
-        let mut builder = tempfile::Builder::new();
-        builder.prefix("carta-editor-");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            builder.permissions(fs::Permissions::from_mode(0o700));
-        }
-        let directory = builder
-            .tempdir()
+        let directory = operations::private_temp_dir("carta-editor-")
             .context("create private editor directory")?;
         ensure!(!cancel.is_cancelled(), "cancelled");
         fs::write(directory.path().join("draft.eml"), self.text.as_bytes())
