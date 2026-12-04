@@ -106,7 +106,7 @@ fn drive(mut app: App, inputs: Receiver<Input>, updates: Sender<Update>) -> App 
                 smol::future::race(write, attachment),
             );
             let update = match smol::future::race(input, background).await {
-                Event::Input(input) => app.update(input),
+                Event::Input(input) => apply_inputs(input, &inputs, |input| app.update(input)),
                 Event::Mailbox(result) => app.mailbox_loaded(result),
                 Event::Reader(result) => app.reader_loaded(result),
                 Event::OutgoingAttachment(result) => app.outgoing_attachment_loaded(result),
@@ -130,4 +130,53 @@ fn drive(mut app: App, inputs: Receiver<Input>, updates: Sender<Update>) -> App 
         }
     });
     app
+}
+
+fn apply_inputs(
+    first: Input,
+    inputs: &Receiver<Input>,
+    mut apply: impl FnMut(Input) -> AppUpdate,
+) -> AppUpdate {
+    let mut update = apply(first);
+    for _ in 1..32 {
+        if matches!(update, AppUpdate::Exit | AppUpdate::Suspend) {
+            break;
+        }
+        let Ok(input) = inputs.try_recv() else {
+            break;
+        };
+        let next = apply(input);
+        if next != AppUpdate::Keep {
+            update = next;
+        }
+    }
+    update
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn input_burst_keeps_redraws_and_stops_at_suspend() {
+        let (send, inputs) = channel::unbounded();
+        assert!(send.try_send(Input::Tick).is_ok());
+        assert_eq!(
+            apply_inputs(Input::Resize(100, 25), &inputs, |input| match input {
+                Input::Resize(..) => AppUpdate::Redraw,
+                _ => AppUpdate::Keep,
+            }),
+            AppUpdate::Redraw
+        );
+        assert!(send.try_send(Input::Resize(100, 25)).is_ok());
+        assert!(send.try_send(Input::Tick).is_ok());
+        assert_eq!(
+            apply_inputs(Input::Tick, &inputs, |input| match input {
+                Input::Resize(..) => AppUpdate::Suspend,
+                _ => AppUpdate::Keep,
+            }),
+            AppUpdate::Suspend
+        );
+        assert!(matches!(inputs.try_recv(), Ok(Input::Tick)));
+    }
 }

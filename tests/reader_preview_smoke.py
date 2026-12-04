@@ -29,6 +29,7 @@ from terminal_smoke import (
 
 FIRST_QUERY = 'id:"first@example.test"'
 SECOND_QUERY = 'id:"second@example.test"'
+DECOY_QUERY = 'id:"decoy@example.test"'
 INDEX = "Carta · Inbox · 2 threads"
 PREVIEW = (
     "Carta · Message",
@@ -147,20 +148,46 @@ def exercise_cancel(terminal, work, open_key, log, key):
 
 def exercise_adjacent_thread(terminal, work, open_key, log):
     opening = begin_preview(terminal, open_key, log)
-    abandoned_pid = wait_for_held_body(work)
+    first_pid = wait_for_held_body(work)
     start = len(terminal.output)
     terminal.send("k")
-    terminal.expect(f"Subject: {DECOY_SUBJECT}", "Message 1/1", DECOY_BODY, after=start, timeout=3)
-    expect_body_cancelled(abandoned_pid)
-    release_abandoned_body(terminal, work, opening)
-
-    start = len(terminal.output)
-    terminal.resize(108, 27)
-    terminal.expect("Carta · Message", f"Subject: {DECOY_SUBJECT}", DECOY_BODY, after=start)
+    terminal.expect(
+        f"Subject: {DECOY_SUBJECT}", "Message 1/1", "Loading body…", after=start, timeout=3,
+    )
+    expect_body_cancelled(first_pid)
+    (work / f"release-body.{first_pid}").unlink()
+    decoy_pid = wait_for_held_body(work, "release-decoy-body")
 
     start = len(terminal.output)
     terminal.send("j")
-    terminal.expect(f"Subject: {THREAD_SUBJECT}", "Message 1/2", FIRST_BODY, after=start, timeout=3)
+    terminal.expect(
+        f"Subject: {THREAD_SUBJECT}", "Message 1/2", "Loading body…", after=start, timeout=3,
+    )
+    expect_body_cancelled(decoy_pid)
+    (work / f"release-decoy-body.{decoy_pid}").unlink()
+    first_pid = wait_for_held_body(work)
+
+    start = len(terminal.output)
+    terminal.send("kj" * 128 + "k")
+    terminal.expect(
+        f"Subject: {DECOY_SUBJECT}", "Message 1/1", "Loading body…", after=start, timeout=3,
+    )
+    expect_body_cancelled(first_pid)
+    wait_for_held_body(work, "release-decoy-body")
+    watch_for_late_results(terminal, time.monotonic() + 0.2)
+    if any(body.encode() in terminal.output[opening:] for body in (FIRST_BODY, DECOY_BODY)):
+        raise AssertionError("An unreleased or abandoned body appeared during thread navigation")
+
+    start = len(terminal.output)
+    (work / "release-decoy-body").touch()
+    terminal.expect(DECOY_BODY, after=start, timeout=3)
+    (work / "release-body").touch()
+    watch_for_late_results(terminal, time.monotonic() + 0.2)
+    if FIRST_BODY.encode() in terminal.output[opening:]:
+        raise AssertionError("A stale body appeared after the final thread finished loading")
+    start = len(terminal.output)
+    terminal.resize(108, 27)
+    terminal.expect(f"Subject: {DECOY_SUBJECT}", DECOY_BODY, after=start, timeout=3)
     return_to_index(terminal)
     quit_index(terminal)
 
@@ -186,6 +213,8 @@ def main():
             if name == "next":
                 scenario = partial(scenario, env=env)
                 held_bodies[SECOND_QUERY] = "release-second-body"
+            elif name == "adjacent":
+                held_bodies[DECOY_QUERY] = "release-decoy-body"
             launch_env, log = watch_notmuch(work, env, hold_body=held_bodies)
             smoke(
                 binary, work, profile, launch_env,
