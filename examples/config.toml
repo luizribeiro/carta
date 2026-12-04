@@ -5,7 +5,8 @@ editor = "nvim"
 # Set these to the commands you use on this machine. They run with the profile's
 # NOTMUCH_CONFIG. Carta reindexes after a successful command.
 move_command = ["afew", "--move-mails"]
-sync_command = ["mailsync"]
+# Use ["mailsync"] here if that is your configured sync wrapper.
+sync_command = ["mbsync", "-a"]
 browser_command = ["/absolute/path/to/.neomutt/scripts/open_in_browser.py"]
 
 [[accounts]]

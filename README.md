@@ -10,17 +10,19 @@ helpers.
 nix develop
 cargo build --locked
 cargo test --locked --workspace --features carta-codegen/emit
-python3 tests/terminal_smoke.py target/debug/carta --exercise-writes --exercise-compose --exercise-archive --exercise-move-safety --exercise-navigation --exercise-drafts
+python3 tests/terminal_smoke.py target/debug/carta --exercise-writes --exercise-compose --exercise-archive --exercise-move-safety --exercise-navigation --exercise-drafts --exercise-outbound-attachment --exercise-sync
 ```
 
 The terminal test uses disposable Maildirs. The Rust backend tests use the
 Notmuch executable from the development shell.
 
 Edit [carta_spec.rs](carta_spec.rs) to change a screen, mailbox view, binding, or
-workflow rule. The spec selects the Drafts reader or editor and declares which
-message the pager opens first. Cargo runs [the generator](codegen/src/emit.rs) and owns the generated
-module in `OUT_DIR`. The same declaration drives dispatch and context help.
-Local accounts and commands are runtime settings.
+workflow rule. The spec selects the Drafts reader or editor, controls sender
+selection, and declares compose prompts and their success paths. Cargo runs [the generator](codegen/src/emit.rs) and owns the generated
+module in `OUT_DIR`. The same declarations drive dispatch, context help, and
+confirmation text. To inspect the emitted Rust after a debug build, look for
+`target/debug/build/carta-*/out/carta.rs`. Local accounts and commands are
+runtime settings.
 
 ## Read-only trial
 
@@ -42,7 +44,10 @@ Copy [the example profile](examples/config.toml) to a local file and fill in the
 absolute Notmuch config and Maildir root, the folders relative to that root,
 and the transport for each account. Command arrays are executable names and
 individual arguments. Keep credentials in the tools' own configuration.
-Confirm that the sync and move commands are appropriate for that Maildir.
+Set the sync command to the wrapper you already use, such as `mailsync`. The
+sample uses `mbsync -a` for an existing mbsync configuration. Carta reindexes
+after either command. Include any local classification hooks in your wrapper
+if your setup relies on them.
 
 ```sh
 nix develop
@@ -62,6 +67,8 @@ With writes enabled, `e`, `#`, and `!` stage archive, trash, and spam review.
 `A` applies explicit moves first and then runs the configured automatic move
 command. `Ctrl-R` runs the configured sync command. Use `l` from a physical
 mailbox to file one copy when multiple account inboxes contain the same message.
-`c` opens the external editor for a new message. Reply and forward use the
+`c` opens the external editor for a new message. In Compose, use `a` to attach
+a file, `x` to remove an attachment, `p` to postpone, and `y` to confirm sending.
+Postponed drafts retain their attachments. Reply and forward use the
 physical account when it can be identified from the selected message. Open a
 physical account mailbox to choose the sender when a message has multiple copies.
