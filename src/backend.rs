@@ -9,6 +9,7 @@ use serde::de::DeserializeOwned;
 use url::Url;
 
 const JSON_FORMAT: [&str; 2] = ["--format=json", "--format-version=3"];
+const REPLY_HTML_PLACEHOLDER: &str = "Non-text part: text/html";
 
 pub struct Backend {
     config: Option<PathBuf>,
@@ -263,13 +264,23 @@ impl Backend {
         } else {
             "--reply-to=sender"
         };
-        let duplicate = duplicate_option(duplicate)?;
+        let option = duplicate_option(duplicate)?;
         let query = message_query(id)?;
         let mut args = vec!["--format=default", recipients];
-        args.extend(duplicate.as_deref());
+        args.extend(option.as_deref());
         args.extend(["--", &query]);
         let reply = self.run("reply", args)?;
         ensure!(!reply.is_empty(), "message {id:?} was not found");
+        if let Ok(reply_text) = std::str::from_utf8(&reply)
+            && let Some((headers, body)) = reply_text.split_once("\n\n")
+            && body.lines().any(|line| line == REPLY_HTML_PLACEHOLDER)
+        {
+            let message = self.show_message(id, duplicate, &["--include-html"])?;
+            let rendered = render_parts(message.body);
+            if rendered.kind == BodyKind::Html && !rendered.text.is_empty() {
+                return Ok(quote_html_reply(headers, body, &rendered.text).into_bytes());
+            }
+        }
         Ok(reply)
     }
 
@@ -340,6 +351,26 @@ fn collect_messages(nodes: Vec<ThreadNode>, output: &mut Vec<Message>) {
         }
         collect_messages(replies, output);
     }
+}
+
+fn quote_html_reply(headers: &str, body: &str, html_text: &str) -> String {
+    let mut reply = String::with_capacity(headers.len() + body.len() + html_text.len());
+    reply.push_str(headers);
+    reply.push_str("\n\n");
+    let mut quoted = false;
+    for line in body.split_inclusive('\n') {
+        if line.trim_end_matches(['\r', '\n']) != REPLY_HTML_PLACEHOLDER {
+            reply.push_str(line);
+        } else if !quoted {
+            for line in html_text.lines() {
+                reply.push_str("> ");
+                reply.extend(line.chars().filter(|ch| !ch.is_control() || *ch == '\t'));
+                reply.push('\n');
+            }
+            quoted = true;
+        }
+    }
+    reply
 }
 
 impl From<ShowMessage> for Message {
@@ -776,22 +807,25 @@ mod tests {
         fs::write(
             &config,
             format!(
-                "[database]\npath={}\n[user]\nname=Tester\nprimary_email=test@example.invalid\n[new]\ntags=inbox;unread\n[maildir]\nsynchronize_flags=false\n",
+                "[database]\npath={}\n[user]\nname=Tester\nprimary_email=test@example.invalid\nother_email=alias@example.invalid\n[new]\ntags=inbox;unread\n[maildir]\nsynchronize_flags=false\n",
                 maildir.display()
             ),
         )?;
         let file = maildir.join("new").join("synthetic");
         let message = concat!(
             "From: Writer <writer@example.invalid>\n",
-            "To: Tester <test@example.invalid>\n",
+            "To: Tester <alias@example.invalid>\n",
             "Cc: Reader <reader@example.invalid>\n",
             "Message-ID: <sample@example.invalid>\n",
+            "References: <parent@example.invalid>\n",
             "Date: Fri, 4 Dec 2026 09:00:00 +0000\n",
             "Subject: Synthetic delivery\n",
             "MIME-Version: 1.0\n",
-            "Content-Type: text/html; charset=utf-8\n",
+            "Content-Type: text/html; charset=iso-8859-1\n",
+            "Content-Transfer-Encoding: quoted-printable\n",
             "\n",
-            "<p><a href='https://first.example.invalid/view?one=1&amp;two=2'>HTML &amp; fallback</a></p>\n"
+            "<p><a href=3D'https://first.example.invalid/view?one=3D1&amp;two=3D2'>=\n",
+            "HTML &amp; fallback</a></p><p>Caf=E9</p>\n"
         );
         fs::write(&file, message)?;
 
@@ -806,7 +840,7 @@ mod tests {
         let messages = backend.thread(&rows[0].id)?;
         assert_eq!(messages.len(), 1);
         let sample = &messages[0];
-        assert_eq!(sample.body, "HTML & fallback");
+        assert_eq!(sample.body, "HTML & fallback\nCafé");
         assert_eq!(sample.files, [file]);
         assert_eq!(
             backend.message_ids(&rows[0].id)?,
@@ -819,7 +853,19 @@ mod tests {
         assert!(reply.contains("To: Writer <writer@example.invalid>"));
         assert!(!reply.contains("reader@example.invalid"));
         let reply_all = String::from_utf8(backend.reply(&sample.id, true)?)?;
-        assert!(reply_all.contains("reader@example.invalid"));
+        let (headers, _) = reply_all.split_once("\n\n").context("reply body missing")?;
+        assert!(headers.contains("From: Tester <alias@example.invalid>"));
+        assert!(headers.contains("Cc: Reader <reader@example.invalid>"));
+        assert_eq!(headers.matches("alias@example.invalid").count(), 1);
+        for reply in [&reply, &reply_all] {
+            assert!(reply.contains("Subject: Re: Synthetic delivery\n"));
+            assert!(reply.contains("In-Reply-To: <sample@example.invalid>\n"));
+            assert!(
+                reply.contains("References: <parent@example.invalid> <sample@example.invalid>\n")
+            );
+            assert!(reply.contains("> HTML & fallback\n> Café\n"));
+            assert!(!reply.contains(REPLY_HTML_PLACEHOLDER));
+        }
 
         backend.mark_read(&sample.id)?;
         backend.mark_read(&sample.id)?;
@@ -868,10 +914,17 @@ mod tests {
             .context("duplicate file missing")?;
         let original = backend.message(&sample.id, Some(1 - index))?;
         assert_eq!(original.subject, "Synthetic delivery");
-        assert_eq!(original.body, "HTML & fallback");
+        assert_eq!(original.body, "HTML & fallback\nCafé");
         let copy = backend.message(&sample.id, Some(index))?;
         assert_eq!(copy.subject, "Delivery with attachments");
         assert!(copy.body.starts_with("Plain "));
+        let original_reply =
+            String::from_utf8(backend.reply_duplicate(&sample.id, false, Some(1 - index))?)?;
+        assert!(original_reply.contains("> HTML & fallback\n> Café\n"));
+        let copy_reply =
+            String::from_utf8(backend.reply_duplicate(&sample.id, true, Some(index))?)?;
+        assert!(copy_reply.contains("> Plain (https://second.example.invalid/topic_(example))."));
+        assert!(!copy_reply.contains("Café"));
         assert_eq!(
             backend.links(&sample.id, Some(1 - index))?,
             ["https://first.example.invalid/view?one=1&two=2"]
