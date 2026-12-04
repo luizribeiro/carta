@@ -582,6 +582,8 @@ pub struct App {
     decoded_messages: BTreeMap<usize, Option<Arc<String>>>,
     attachments: Vec<Attachment>,
     attachment: usize,
+    draft_attachment: usize,
+    compose_scroll: ScrollPosition,
     attachment_preview: Option<Arc<String>>,
     text_preview: TextPreview,
     links: Vec<String>,
@@ -848,6 +850,8 @@ impl App {
             decoded_messages: BTreeMap::new(),
             attachments: Vec::new(),
             attachment: 0,
+            draft_attachment: 0,
+            compose_scroll: ScrollPosition::Start(0),
             attachment_preview: None,
             text_preview: TextPreview::new(),
             links: Vec::new(),
@@ -2576,6 +2580,11 @@ impl App {
     }
 
     fn enter(&mut self, mode: Mode) -> Result<()> {
+        if mode == Mode::DraftAttachments {
+            ensure!(self.draft.is_some(), "No draft to manage");
+            self.draft_attachment = 0;
+            self.compose_scroll = self.scroll;
+        }
         self.text_preview.clear();
         self.previous.push(self.mode);
         self.mode = mode;
@@ -2615,7 +2624,11 @@ impl App {
         if from == Mode::FileTo {
             self.filing_sources.clear();
         }
-        self.scroll = ScrollPosition::Start(0);
+        self.scroll = if from == Mode::DraftAttachments && previous == Mode::Compose {
+            self.compose_scroll
+        } else {
+            ScrollPosition::Start(0)
+        };
         generated::go_back(self, from, previous)
     }
 
@@ -2651,6 +2664,10 @@ impl App {
             Content::Threads => (&mut self.selected, self.rows.len()),
             Content::Mailboxes | Content::Destinations => (&mut self.chooser, chooser_length),
             Content::Attachments => (&mut self.attachment, self.attachments.len()),
+            Content::DraftAttachments => {
+                let length = self.draft_attachments().len();
+                (&mut self.draft_attachment, length)
+            }
             Content::Links => (&mut self.link, self.links.len()),
             _ => {
                 let limit = self
@@ -3230,6 +3247,10 @@ impl App {
         (width != 0 && height != 0).then_some(split)
     }
 
+    fn draft_attachments(&self) -> &[OutgoingAttachment] {
+        self.draft.as_ref().map_or(&[], DraftSession::attachments)
+    }
+
     fn frame_shell(&self) -> Frame {
         let mailbox = &self.mailboxes[self.mailbox];
         let (heading, content) = generated::screen(self.mode);
@@ -3254,13 +3275,9 @@ impl App {
         };
         let metadata = match content {
             Content::Message if !self.showing_raw() => self.message_metadata(),
-            Content::Draft => self
-                .draft
-                .as_ref()
-                .filter(|draft| !draft.attachments().is_empty())
-                .map_or_else(Vec::new, |draft| {
-                    vec![format!("Attachments: {}", draft.attachments().len())]
-                }),
+            Content::Draft if !self.draft_attachments().is_empty() => {
+                vec![format!("Attachments: {}", self.draft_attachments().len())]
+            }
             _ => Vec::new(),
         };
         let split = (content == Content::Message && !self.showing_raw())
@@ -3370,6 +3387,25 @@ impl App {
                         .map(|part| format!("{} · {}", part.name, part.kind))
                         .collect(),
                     Some(self.attachment),
+                ),
+                Content::DraftAttachments if self.draft_attachments().is_empty() => {
+                    (vec!["No attachments".into()], None)
+                }
+                Content::DraftAttachments => (
+                    self.draft_attachments()
+                        .iter()
+                        .enumerate()
+                        .map(|(index, file)| {
+                            format!(
+                                "Attachment {}: {} · {} · {} B",
+                                index + 1,
+                                one_line(&file.name),
+                                file.content_type,
+                                file.bytes.len()
+                            )
+                        })
+                        .collect(),
+                    Some(self.draft_attachment),
                 ),
                 _ => (self.text_lines(), None),
             };
@@ -3700,6 +3736,23 @@ mod tests {
         assert_eq!(app.frame_shell().metadata, ["Attachments: 1"]);
         app.draft.as_mut().unwrap().remove_attachment(0)?;
         assert!(app.frame_shell().metadata.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn leaving_draft_attachments_restores_the_compose_scroll() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut app = compose_fixture(root.path())?;
+        app.scroll = ScrollPosition::Start(20);
+        let key = |ch| Input::Key(KeyEvent::new(KeyEventKind::Press, KeyCode::Char(ch)));
+        app.update(key('v'));
+        let frame = app.frame();
+        assert_eq!(app.mode, Mode::DraftAttachments);
+        assert_eq!(frame.lines, ["No attachments"]);
+        assert_eq!(frame.selected, None);
+        app.update(key('q'));
+        assert_eq!(app.mode, Mode::Compose);
+        assert_eq!(app.scroll, ScrollPosition::Start(20));
         Ok(())
     }
 

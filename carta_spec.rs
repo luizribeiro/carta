@@ -13,6 +13,7 @@ const INDEX: &[Mode] = &[Mode::Index];
 const PAGER: &[Mode] = &[Mode::Pager];
 const FILE_TO: &[Mode] = &[Mode::FileTo];
 const ATTACHMENTS: &[Mode] = &[Mode::Attachments];
+const ATTACHMENT_LISTS: &[Mode] = &[Mode::Attachments, Mode::DraftAttachments];
 const PREVIEW: &[Mode] = &[Mode::Preview];
 const LINKS: &[Mode] = &[Mode::Links];
 const COMPOSE: &[Mode] = &[Mode::Compose];
@@ -187,6 +188,11 @@ pub const SCREENS: &[Screen] = &[
         }),
         ..screen(Mode::Compose, "Carta · Compose", Content::Draft)
     },
+    screen(
+        Mode::DraftAttachments,
+        "Carta · Draft attachments",
+        Content::DraftAttachments,
+    ),
     screen(
         Mode::Attachments,
         "Carta · Attachments",
@@ -453,6 +459,7 @@ pub const BINDINGS: &[Binding] = &[
         &[
             Mode::Pager,
             Mode::Compose,
+            Mode::DraftAttachments,
             Mode::Attachments,
             Mode::Preview,
             Mode::Links,
@@ -476,6 +483,7 @@ pub const BINDINGS: &[Binding] = &[
             Mode::Index,
             Mode::Pager,
             Mode::Compose,
+            Mode::DraftAttachments,
             Mode::Attachments,
             Mode::Preview,
             Mode::Links,
@@ -651,6 +659,12 @@ pub const BINDINGS: &[Binding] = &[
     binding(COMPOSE, &[C('e')], &[A::Edit], "Edit with editor"),
     binding(
         COMPOSE,
+        &[C('v')],
+        &[A::Screen(Mode::DraftAttachments)],
+        "Draft attachments",
+    ),
+    binding(
+        COMPOSE,
         &[C('p')],
         &[A::Postpone {
             folder: Folder::Drafts,
@@ -690,9 +704,14 @@ pub const BINDINGS: &[Binding] = &[
         &[A::Attachments, A::Screen(Mode::Attachments)],
         "Attachments",
     ),
-    binding(ATTACHMENTS, &[C('j')], &[A::Move(1)], "Next attachment"),
     binding(
-        ATTACHMENTS,
+        ATTACHMENT_LISTS,
+        &[C('j')],
+        &[A::Move(1)],
+        "Next attachment",
+    ),
+    binding(
+        ATTACHMENT_LISTS,
         &[C('k')],
         &[A::Move(-1)],
         "Previous attachment",

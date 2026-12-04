@@ -9,6 +9,7 @@ pub enum Mode {
     Index,
     Pager,
     Compose,
+    DraftAttachments,
     Attachments,
     Preview,
     Links,
@@ -18,10 +19,11 @@ pub enum Mode {
 }
 
 impl Mode {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Index,
         Self::Pager,
         Self::Compose,
+        Self::DraftAttachments,
         Self::Attachments,
         Self::Preview,
         Self::Links,
@@ -36,6 +38,7 @@ pub enum Content {
     Threads,
     Message,
     Draft,
+    DraftAttachments,
     Mailboxes,
     Destinations,
     Attachments,
