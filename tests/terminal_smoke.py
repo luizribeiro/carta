@@ -664,9 +664,8 @@ def exercise_physical_folder(terminal, open_key):
     terminal.send("gf")
     terminal.expect("Carta · Mailboxes", "one · Inbox", "two · Inbox", after=start)
 
-    # With only Inbox configured, the three aggregate views precede the two account views.
     start = len(terminal.output)
-    terminal.send("jjjj\r")
+    terminal.send("/two\r\r")
     index = "Carta · two · Inbox · 1 threads"
     terminal.expect(index, THREAD_SUBJECT, after=start)
 
