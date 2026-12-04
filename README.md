@@ -17,6 +17,7 @@ python3 tests/terminal_smoke.py target/debug/carta \
   --exercise-responsive-load --exercise-background-read-mark \
   --exercise-streaming-mailbox --exercise-neomutt-drafts --exercise-responsive-reader
 python3 -B tests/reader_preview_smoke.py target/debug/carta
+python3 -B tests/long_pager_smoke.py target/debug/carta
 python3 -B tests/message_lists_smoke.py target/debug/carta
 python3 -B tests/raw_browser_smoke.py target/debug/carta
 python3 -B tests/calendar_preview_smoke.py target/debug/carta
@@ -109,6 +110,8 @@ scroll the message. In full-screen mode, `j` and `k` also scroll the body.
 The selection changes immediately and the reader shows headers as soon as they
 arrive. You can use `n` and `p` while the body is loading. Escape returns to
 the previous loaded message or the index if you just opened the reader.
+Use End or `G` to jump to the bottom. Carta wraps long messages in the
+background and keeps the bottom in view when you resize after jumping there.
 
 Press `v` in the reader to load the attachment list in the background. Open a
 calendar attachment with Enter to view the event, time zone, organizer, and
