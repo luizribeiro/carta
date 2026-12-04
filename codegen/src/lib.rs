@@ -295,6 +295,7 @@ pub enum Action {
     ClearDraft,
     Send {
         sent_copy: Folder,
+        success: &'static str,
     },
     Status(&'static str),
     OpenBrowser,

@@ -107,18 +107,46 @@ pub enum ReaderResult {
 enum MailWrite {
     MarkRead(String),
     Sync,
+    Send {
+        draft: Box<DraftSession>,
+        sent_copy: Folder,
+    },
 }
 
 pub enum WriteResult {
-    MarkedRead { id: String, result: Result<()> },
+    MarkedRead {
+        id: String,
+        result: Result<()>,
+    },
     SyncReindexing,
     SyncFinished(Result<()>),
+    SendReindexing,
+    Sent(Result<()>),
+    SendFailed {
+        draft: Box<DraftSession>,
+        error: anyhow::Error,
+    },
 }
 
 struct ActiveSync {
     return_to: Option<&'static str>,
     reindexing: bool,
-    deferred_reads: BTreeSet<String>,
+}
+
+struct ActiveDelivery {
+    account: usize,
+    success: &'static str,
+    reindexing: bool,
+}
+
+impl ActiveDelivery {
+    fn label(&self) -> &'static str {
+        if self.reindexing {
+            "Indexing sent mail…"
+        } else {
+            "Sending message…"
+        }
+    }
 }
 
 enum External {
@@ -129,9 +157,6 @@ enum External {
     Hook {
         label: &'static str,
         command: Vec<String>,
-    },
-    Send {
-        sent_copy: Folder,
     },
 }
 
@@ -145,6 +170,9 @@ pub struct App {
     writes: Sender<MailWrite>,
     write_results: Receiver<WriteResult>,
     active_sync: Option<ActiveSync>,
+    active_delivery: Option<ActiveDelivery>,
+    delivery_notice: Option<String>,
+    deferred_reads: BTreeSet<String>,
     marking_read: BTreeSet<String>,
     pending_write: Option<Action>,
     pending: Option<PendingMailbox>,
@@ -228,6 +256,16 @@ impl App {
                         MailWrite::Sync => {
                             WriteResult::SyncFinished(sync_mail(&writer, &write_config, &finished))
                         }
+                        MailWrite::Send {
+                            mut draft,
+                            sent_copy,
+                        } => match send_mail(&mut draft, &write_config, sent_copy) {
+                            Ok(()) => {
+                                let _ = finished.try_send(WriteResult::SendReindexing);
+                                WriteResult::Sent(writer.reindex())
+                            }
+                            Err(error) => WriteResult::SendFailed { draft, error },
+                        },
                     };
                     if finished.try_send(result).is_err() {
                         break;
@@ -260,6 +298,9 @@ impl App {
             writes,
             write_results,
             active_sync: None,
+            active_delivery: None,
+            delivery_notice: None,
+            deferred_reads: BTreeSet::new(),
             marking_read: BTreeSet::new(),
             pending_write: None,
             pending: None,
@@ -330,6 +371,7 @@ impl App {
                     && self.pending.is_none()
                     && self.pending_read.is_none()
                     && self.active_sync.is_none()
+                    && self.active_delivery.is_none()
                     && self.marking_read.is_empty() =>
             {
                 generated::tick(self, self.mode)
@@ -460,6 +502,18 @@ impl App {
                 }
             }
             WriteResult::SyncFinished(result) => self.sync_finished(result),
+            WriteResult::SendReindexing => {
+                if let Some(delivery) = &mut self.active_delivery {
+                    delivery.reindexing = true;
+                }
+            }
+            WriteResult::Sent(indexed) => self.delivery_finished(indexed),
+            WriteResult::SendFailed { draft, error } => {
+                self.active_delivery = None;
+                self.draft = Some(*draft);
+                let _ = self.flush_deferred_reads();
+                self.delivery_notice = Some(format!("{error:#}"));
+            }
         }
         self.terminal_update()
     }
@@ -484,6 +538,7 @@ impl App {
     }
 
     fn handle_key(&mut self, event: KeyEvent) -> Result<()> {
+        self.delivery_notice = None;
         if self.prompt.is_some() {
             return self.prompt_key(event);
         }
@@ -517,6 +572,7 @@ impl App {
     }
 
     fn handle_pointer(&mut self, pointer: Pointer) -> Result<()> {
+        self.delivery_notice = None;
         if let Some(sync) = &mut self.active_sync {
             sync.return_to = None;
         }
@@ -609,6 +665,27 @@ impl App {
     }
 
     pub(crate) fn act(&mut self, action: Action) -> Result<()> {
+        if self.active_delivery.is_some() {
+            if matches!(action, Action::Quit) {
+                anyhow::bail!("Message delivery is still running. Quit after it finishes");
+            }
+            ensure!(
+                !changes_mail(action)
+                    && !matches!(
+                        action,
+                        Action::PrepareDraft { .. }
+                            | Action::Edit
+                            | Action::ClearDraft
+                            | Action::Prompt(
+                                PromptId::ConfirmSend
+                                    | PromptId::ConfirmDiscard
+                                    | PromptId::AttachFile
+                                    | PromptId::RemoveAttachment
+                            )
+                    ),
+                "Message delivery is still running"
+            );
+        }
         if let Some(sync) = &mut self.active_sync {
             if matches!(action, Action::Sync { .. }) {
                 anyhow::bail!("Mail sync already running");
@@ -888,10 +965,7 @@ impl App {
             Action::Postpone(folder) => self.postpone(folder)?,
             Action::ClearDraft => self.draft = None,
             Action::Status(message) => self.status = message.into(),
-            Action::Send { sent_copy } => {
-                self.writable()?;
-                self.external = Some(External::Send { sent_copy });
-            }
+            Action::Send { sent_copy, success } => self.start_delivery(sent_copy, success)?,
             Action::OpenBrowser => {
                 let message = self.target_message()?;
                 let raw = self.raw_message(&message)?;
@@ -925,8 +999,8 @@ impl App {
             && !self.marking_read.contains(&message.id)
         {
             let id = message.id.clone();
-            if let Some(sync) = &mut self.active_sync {
-                sync.deferred_reads.insert(id);
+            if self.active_sync.is_some() || self.active_delivery.is_some() {
+                self.deferred_reads.insert(id);
             } else {
                 self.queue_read_mark(id)?;
             }
@@ -942,6 +1016,12 @@ impl App {
         Ok(())
     }
 
+    fn flush_deferred_reads(&mut self) -> Result<()> {
+        std::mem::take(&mut self.deferred_reads)
+            .into_iter()
+            .try_for_each(|id| self.queue_read_mark(id))
+    }
+
     fn start_sync(&mut self, idle_view: &'static str) -> Result<()> {
         self.writable()?;
         ensure!(
@@ -954,7 +1034,6 @@ impl App {
         self.active_sync = Some(ActiveSync {
             return_to: Some(idle_view),
             reindexing: false,
-            deferred_reads: BTreeSet::new(),
         });
         Ok(())
     }
@@ -963,13 +1042,13 @@ impl App {
         let Some(sync) = self.active_sync.take() else {
             return;
         };
-        let reads = sync
-            .deferred_reads
-            .into_iter()
-            .try_for_each(|id| self.queue_read_mark(id));
+        let reads = self.flush_deferred_reads();
         let result = result.and_then(|()| {
-            self.refresh_after_sync(sync.return_to)
-                .context("Mail synchronized but the mailbox could not be refreshed")?;
+            let refresh = match sync.return_to {
+                Some(id) => self.switch_view(id),
+                None => self.refresh_open_mailbox(),
+            };
+            refresh.context("Mail synchronized but the mailbox could not be refreshed")?;
             reads.context("Mail synchronized but read state could not be queued")
         });
         self.status = match result {
@@ -978,10 +1057,7 @@ impl App {
         };
     }
 
-    fn refresh_after_sync(&mut self, return_to: Option<&str>) -> Result<()> {
-        if let Some(id) = return_to {
-            return self.switch_view(id);
-        }
+    fn refresh_open_mailbox(&mut self) -> Result<()> {
         if let Some(request) = &self.pending {
             let index = self
                 .mailboxes
@@ -991,6 +1067,53 @@ impl App {
             return self.request_mailbox(index, request.limit.clone(), request.switch);
         }
         self.refresh()
+    }
+
+    fn start_delivery(&mut self, sent_copy: Folder, success: &'static str) -> Result<()> {
+        self.writable()?;
+        let draft = self.draft.take().context("no draft")?;
+        let account = draft.account;
+        if let Err(error) = self.writes.try_send(MailWrite::Send {
+            draft: Box::new(draft),
+            sent_copy,
+        }) {
+            let MailWrite::Send { draft, .. } = error.into_inner() else {
+                unreachable!()
+            };
+            self.draft = Some(*draft);
+            anyhow::bail!("mail writer stopped. Draft retained");
+        }
+        self.active_delivery = Some(ActiveDelivery {
+            account,
+            success,
+            reindexing: false,
+        });
+        Ok(())
+    }
+
+    fn delivery_finished(&mut self, indexed: Result<()>) {
+        let Some(delivery) = self.active_delivery.take() else {
+            return;
+        };
+        let leave = if self.mode == Mode::Compose {
+            self.back()
+        } else {
+            Ok(())
+        };
+        self.previous.retain(|mode| *mode != Mode::Compose);
+        let reads = self.flush_deferred_reads();
+        let result = indexed
+            .context("Message sent but reindexing failed")
+            .and(leave.context("Message sent but could not leave Compose"))
+            .and_then(|()| {
+                self.refresh_open_mailbox()
+                    .context("Message sent but the mailbox could not be refreshed")
+            })
+            .and(reads.context("Message sent but read state could not be queued"));
+        self.delivery_notice = Some(match result {
+            Ok(()) => delivery.success.into(),
+            Err(error) => format!("{error:#}"),
+        });
     }
 
     fn query(&self) -> String {
@@ -1690,37 +1813,11 @@ impl App {
         Ok(())
     }
 
-    fn send(&mut self, sent_copy: Folder) -> Result<()> {
-        let draft = self.draft.as_mut().context("no draft")?;
-        if draft.finish_accepted()? {
-            return Ok(());
-        }
-        let account = &self.config.accounts[draft.account];
-        let copy = if account.copy_sent {
-            let root = self
-                .config
-                .mail_root
-                .as_ref()
-                .context("configure mail_root for Sent copies")?;
-            let folder = account
-                .folder(sent_copy)
-                .context("configure a Sent folder")?;
-            Some(folders::filing_destination(root, folder, false)?)
-        } else {
-            None
-        };
-        draft.submit(account, copy.as_deref())
-    }
-
     pub fn run_external(&mut self) {
         let result = match self.external.take() {
             Some(External::Hook { label, command }) => {
                 eprintln!("Carta · {label}");
                 run_hook(label, &command, self.config.notmuch_config.as_deref())
-            }
-            Some(External::Send { sent_copy }) => {
-                eprintln!("Carta · Sending message");
-                self.send(sent_copy)
             }
             Some(External::OpenPath(path)) => operations::open_path(&path),
             Some(External::OpenUrl(url)) => operations::open_url(&url),
@@ -1874,7 +1971,11 @@ impl App {
                     }
                     text
                 })
-                .unwrap_or_default(),
+                .unwrap_or_else(|| {
+                    self.active_delivery
+                        .as_ref()
+                        .map_or_else(String::new, |delivery| delivery.label().into())
+                }),
             Content::Shortcuts => {
                 let mode = self
                     .previous
@@ -1997,10 +2098,19 @@ impl App {
                 self.rows.len(),
                 if self.rows_complete { "" } else { "+" }
             ),
-            Content::Draft => self.draft.as_ref().map_or_else(
-                || heading.to_owned(),
-                |draft| format!("{} · {}", heading, self.config.accounts[draft.account].name),
-            ),
+            Content::Draft => self
+                .draft
+                .as_ref()
+                .map(|draft| draft.account)
+                .or_else(|| {
+                    self.active_delivery
+                        .as_ref()
+                        .map(|delivery| delivery.account)
+                })
+                .map_or_else(
+                    || heading.to_owned(),
+                    |account| format!("{} · {}", heading, self.config.accounts[account].name),
+                ),
             _ => heading.into(),
         };
         let metadata = if content == Content::Message && !self.showing_raw() {
@@ -2114,6 +2224,8 @@ impl App {
             .join("  ");
         let status = if !self.prefix.is_empty() {
             format!("Key sequence: {:?}", self.prefix)
+        } else if let Some(notice) = &self.delivery_notice {
+            notice.clone()
         } else if self.pending_read.is_some() {
             if self.status.is_empty() {
                 "Loading message… · Esc cancels".into()
@@ -2128,6 +2240,8 @@ impl App {
             }
         } else if !self.status.is_empty() {
             self.status.clone()
+        } else if let Some(delivery) = &self.active_delivery {
+            delivery.label().into()
         } else if let Some(sync) = &self.active_sync {
             if sync.reindexing {
                 "Indexing synchronized mail…"
@@ -2169,7 +2283,7 @@ fn changes_mail(action: Action) -> bool {
 }
 
 fn waits_for_read_mark(action: Action) -> bool {
-    changes_mail(action)
+    (!matches!(action, Action::Send { .. }) && changes_mail(action))
         || matches!(
             action,
             Action::Attachments
@@ -2193,6 +2307,26 @@ fn sync_mail(backend: &Backend, config: &Config, finished: &Sender<WriteResult>)
     backend
         .reindex()
         .context("Mail synchronized but reindexing failed")
+}
+
+fn send_mail(draft: &mut DraftSession, config: &Config, sent_copy: Folder) -> Result<()> {
+    if draft.finish_accepted()? {
+        return Ok(());
+    }
+    let account = &config.accounts[draft.account];
+    let copy = if account.copy_sent {
+        let root = config
+            .mail_root
+            .as_ref()
+            .context("configure mail_root for Sent copies")?;
+        let folder = account
+            .folder(sent_copy)
+            .context("configure a Sent folder")?;
+        Some(folders::filing_destination(root, folder, false)?)
+    } else {
+        None
+    };
+    draft.submit(account, copy.as_deref())
 }
 
 fn scoped_messages(backend: &Backend, query: &str, thread: &str) -> Result<Vec<Message>> {

@@ -268,17 +268,10 @@ pub const PROMPTS: &[Prompt] = &[
             word: "yes",
             declined: "Send cancelled",
         },
-        then: &[
-            A::Send {
-                sent_copy: Folder::Sent,
-            },
-            A::ClearDraft,
-            A::Back,
-            A::SyncIndex {
-                context: "message sent",
-            },
-            A::Status("Message sent"),
-        ],
+        then: &[A::Send {
+            sent_copy: Folder::Sent,
+            success: "Message sent",
+        }],
     },
     Prompt {
         id: PromptId::ConfirmDiscard,

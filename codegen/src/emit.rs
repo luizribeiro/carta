@@ -454,9 +454,18 @@ fn validate_lifecycle(actions: &[Action], views: &BTreeSet<&str>) -> Result<()> 
 fn validate_actions(actions: &[Action], views: &BTreeSet<&str>) -> Result<()> {
     for (index, action) in actions.iter().enumerate() {
         match action {
-            Action::View(id) | Action::Sync { idle_view: id } => {
-                ensure!(views.contains(id), "unknown mailbox {id}")
+            Action::View(id) => ensure!(views.contains(id), "unknown mailbox {id}"),
+            Action::Sync { idle_view } => {
+                ensure!(views.contains(idle_view), "unknown mailbox {idle_view}");
+                ensure!(
+                    index + 1 == actions.len(),
+                    "sync must be the last action in a route"
+                );
             }
+            Action::Send { .. } => ensure!(
+                index + 1 == actions.len(),
+                "send must be the last action in a route"
+            ),
             Action::PrepareDraft { sender, .. } => {
                 ensure!(!sender.is_empty(), "draft has no sender rules")
             }
@@ -562,9 +571,9 @@ fn action_tokens(action: &Action) -> TokenStream {
             let folder = unit(quote!(Folder), folder);
             quote!(Action::Postpone(#folder))
         }
-        Action::Send { sent_copy } => {
+        Action::Send { sent_copy, success } => {
             let folder = unit(quote!(Folder), sent_copy);
-            quote!(Action::Send { sent_copy: #folder })
+            quote!(Action::Send { sent_copy: #folder, success: #success })
         }
         Action::Status(message) => quote!(Action::Status(#message)),
         Action::Sync { idle_view } => quote!(Action::Sync { idle_view: #idle_view }),
@@ -732,6 +741,7 @@ mod tests {
                 Action::Prompt(PromptId::ConfirmSend),
                 Action::Send {
                     sent_copy: Folder::Sent,
+                    success: "Message sent",
                 },
             ],
             ..FIRST
@@ -786,6 +796,33 @@ mod tests {
         };
         let source = generate(&fixture(&screens(), &prompts(), &[binding])).unwrap();
         assert!(source.contains("app.act(Action::Sync { idle_view: \"index\" })"));
+    }
+
+    #[test]
+    fn rejects_actions_after_background_writes() {
+        for (actions, name) in [
+            (
+                &[Action::Sync { idle_view: "index" }, Action::Refresh][..],
+                "sync",
+            ),
+            (
+                &[
+                    Action::Send {
+                        sent_copy: Folder::Sent,
+                        success: "Submitted",
+                    },
+                    Action::ClearDraft,
+                ][..],
+                "send",
+            ),
+        ] {
+            let binding = Binding { actions, ..FIRST };
+            let error = generate(&fixture(&screens(), &prompts(), &[binding])).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                format!("{name} must be the last action in a route")
+            );
+        }
     }
 
     #[test]

@@ -100,6 +100,9 @@ selected copy directly. Carta reads legacy archive and trash tags when only
 one account Inbox contains the message.
 `c` opens the external editor for a new message. In Compose, use `a` to attach
 a file, `x` to remove an attachment, `p` to postpone, and `y` to confirm sending.
+After confirmation, delivery and Sent indexing run in the background. Press `q`
+from Compose to keep reading. Mail writes resume once delivery finishes, and
+Carta reports the result in the status line.
 Postponed drafts retain their attachments. Reply and forward use the
 physical account when it can be identified from the selected message. Open a
 physical account mailbox to choose the sender when a message has multiple copies.

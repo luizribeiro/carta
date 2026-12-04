@@ -94,7 +94,7 @@ def create_maildir(folder):
 
 def create_fixture(
     work, *, compose=False, archive=False, duplicate=False, projects=False, drafts=False,
-    outbound=False, sync=False, trash=False, reader=False,
+    outbound=False, sync=False, trash=False, reader=False, send_mode=None,
 ):
     mail = work / "mail"
     accounts = {"one": "one@example.test", "two": "two@example.test"}
@@ -109,14 +109,14 @@ def create_fixture(
     )
     profile = work / "carta.toml"
     commands = (
-        create_compose_commands(work, persisted=drafts, outbound=outbound)
+        create_compose_commands(work, persisted=drafts, outbound=outbound, send_mode=send_mode)
         if compose or drafts else {}
     )
     settings = []
     if compose or drafts:
         editor = shlex.join(commands["editor"])
         settings.append(f"editor = {json.dumps(editor)}")
-    if compose:
+    if compose and not archive:
         settings.append(f"move_command = {json.dumps(commands['move'])}")
     if archive:
         move = json.dumps(create_archive_hook(work, duplicate=duplicate))
@@ -314,7 +314,7 @@ def create_stream_fixture(work):
     return profile, env
 
 
-def create_compose_commands(work, *, persisted=False, outbound=False):
+def create_compose_commands(work, *, persisted=False, outbound=False, send_mode=None):
     editor = work / "editor.py"
     message = (
         "From: one@example.test\n"
@@ -351,12 +351,23 @@ print({EDITOR_MARKER!r}, flush=True)
     )
     send = work / "send.py"
     send.write_text(
-        """from pathlib import Path
+        f"""from pathlib import Path
 import sys
+import time
 
 with Path("send-calls").open("a") as calls:
     calls.write(sys.argv[1] + "\\n")
 Path("submitted.eml").write_bytes(sys.stdin.buffer.read())
+mode = {send_mode!r}
+if mode is not None:
+    Path("sender-waiting").touch()
+    deadline = time.monotonic() + 15
+    while not Path("release-send").exists():
+        if time.monotonic() >= deadline:
+            raise SystemExit("fake sender did not receive release marker")
+        time.sleep(0.02)
+    if mode == "fail":
+        raise SystemExit(27)
 """,
         encoding="utf-8",
     )
@@ -1649,6 +1660,188 @@ def exercise_compose(terminal, work):
     terminal.expect(LEAVE_SCREEN, after=start)
 
 
+def begin_gated_send(terminal, work):
+    terminal.expect(ENTER_SCREEN, "Carta · Inbox · 2 threads")
+    start = len(terminal.output)
+    terminal.send("c")
+    expect_editor_return(terminal, start)
+    start = len(terminal.output)
+    terminal.send("y")
+    terminal.expect("Type yes to send", after=start)
+    if (work / "send-calls").exists():
+        raise AssertionError("Fake transport ran before confirmation")
+    fullscreen_start = len(terminal.output)
+    terminal.send("yes\r")
+    terminal.expect("Sending message…", after=fullscreen_start, timeout=3)
+    deadline = time.monotonic() + 3
+    while not (work / "sender-waiting").exists():
+        if time.monotonic() >= deadline:
+            raise AssertionError("Confirmed send did not reach the fake sender")
+        time.sleep(0.02)
+
+    if (work / "send-calls").read_text().splitlines() != ["one"]:
+        raise AssertionError("Confirmed send did not invoke exactly one account transport")
+    state = work / "state" / "carta" / "submissions"
+    recovery = list(state.iterdir())
+    if len(recovery) != 1:
+        raise AssertionError(f"Expected one durable recovery file during submission, got {recovery!r}")
+    path = recovery[0]
+    if stat.S_IMODE(path.stat().st_mode) != 0o600 or path.read_bytes() != (work / "submitted.eml").read_bytes():
+        raise AssertionError("Durable recovery is not private or differs from submitted bytes")
+    return fullscreen_start, path
+
+
+def exercise_background_send(terminal, open_key, work, env, log):
+    blocked = "Message delivery is still running"
+    started, recovery = begin_gated_send(terminal, work)
+    start = len(terminal.output)
+    terminal.send("q")
+    terminal.expect("Carta · Inbox · 2 threads", after=start, timeout=3)
+    for key, move in (("c", "j"), ("$", "k"), ("\x12", "j"), ("q", None)):
+        start = len(terminal.output)
+        terminal.send(key)
+        terminal.expect(blocked, after=start, timeout=3)
+        if move is not None:
+            start = len(terminal.output)
+            terminal.send(move)
+            terminal.expect("Sending message…", after=start, timeout=3)
+
+    open_thread(terminal, open_key)
+    start = len(terminal.output)
+    terminal.resize(108, 27)
+    terminal.expect("Carta · Message", FIRST_BODY, "Sending message…", after=start, timeout=3)
+    start = len(terminal.output)
+    terminal.send("e")
+    terminal.expect(blocked, after=start, timeout=3)
+    stage = scoped_move_tag("one/Inbox", "to-archive")
+    expect_count(env, f"id:first@example.test AND tag:{stage}", 0)
+    if (work / "sync-calls").exists() or any("new" in call for call in notmuch_calls(log)):
+        raise AssertionError("Delivery permitted a concurrent sync hook or reindex")
+    if any((work / "mail" / "one" / "Sent").glob("cur/*")):
+        raise AssertionError("Carta filed a successful Sent copy before transport returned")
+
+    start = len(terminal.output)
+    (work / "release-send").touch()
+    terminal.expect("Message sent", after=start)
+    start = len(terminal.output)
+    terminal.resize(110, 28)
+    terminal.expect("Carta · Message", FIRST_BODY, after=start)
+    if recovery.exists():
+        raise AssertionError("Successful submission left a recovery file")
+    if LEAVE_SCREEN in terminal.output[started:] or ENTER_SCREEN in terminal.output[started:]:
+        raise AssertionError("Background send handed off the terminal")
+
+    return_to_index(terminal)
+    start = len(terminal.output)
+    terminal.send("q")
+    terminal.expect(LEAVE_SCREEN, after=start)
+
+
+def exercise_background_send_failure(terminal, work):
+    started, recovery = begin_gated_send(terminal, work)
+    start = len(terminal.output)
+    terminal.send("q")
+    terminal.expect("Carta · Inbox · 2 threads", after=start, timeout=3)
+    start = len(terminal.output)
+    (work / "release-send").touch()
+    terminal.expect("submission outcome is unknown", after=start)
+
+    opened = len(terminal.output)
+    terminal.send("c")
+    terminal.expect("Carta · Compose · one", COMPOSE_BODY, after=opened)
+    if EDITOR_MARKER.encode() in terminal.output[opened:]:
+        raise AssertionError("Reopening the retained draft relaunched the editor")
+    start = len(terminal.output)
+    terminal.send("y")
+    terminal.expect("Type yes to send", after=start)
+    start = len(terminal.output)
+    terminal.send("yes\r")
+    terminal.expect("submission outcome is unknown", after=start)
+    if (work / "send-calls").read_text().splitlines() != ["one"]:
+        raise AssertionError("Retrying an uncertain send reran the transport")
+    if recovery.read_bytes() != (work / "submitted.eml").read_bytes():
+        raise AssertionError("Failed submission did not retain its recovery bytes")
+    if (work / "mail" / "one" / "Sent").exists():
+        raise AssertionError("Uncertain submission filed a successful Sent copy")
+    if LEAVE_SCREEN in terminal.output[started:] or ENTER_SCREEN in terminal.output[started:]:
+        raise AssertionError("Failed background send handed off the terminal")
+
+    start = len(terminal.output)
+    terminal.send("d")
+    terminal.expect("Type discard to close the draft editor", after=start)
+    start = len(terminal.output)
+    terminal.send("discard\r")
+    terminal.expect("Carta · Inbox · 2 threads", after=start)
+    start = len(terminal.output)
+    terminal.send("q")
+    terminal.expect(LEAVE_SCREEN, after=start)
+
+
+def exercise_send_reindex_failure(terminal, work, log):
+    started, recovery = begin_gated_send(terminal, work)
+    start = len(terminal.output)
+    terminal.resize(180, 26)
+    terminal.expect("Carta · Compose · one", "Sending message…", after=start)
+    start = len(terminal.output)
+    (work / "release-send").touch()
+    terminal.expect(
+        "Message sent but reindexing failed", REINDEX_FAILURE,
+        "Carta · Inbox · 2 threads", after=start,
+    )
+    if recovery.exists():
+        raise AssertionError("A sent message left recovery after only reindexing failed")
+    if sum("new" in call for call in notmuch_calls(log)) != 1:
+        raise AssertionError("The failing reindex was not attempted exactly once")
+    if LEAVE_SCREEN in terminal.output[started:] or ENTER_SCREEN in terminal.output[started:]:
+        raise AssertionError("Reindex failure handed off the terminal")
+
+    start = len(terminal.output)
+    terminal.send("q")
+    terminal.expect(LEAVE_SCREEN, after=start)
+
+
+def exercise_send_filing_retry(terminal, work, log):
+    sent_folder = work / "mail" / "one" / "Sent"
+    create_maildir(sent_folder)
+    started, recovery = begin_gated_send(terminal, work)
+    current = sent_folder / "cur"
+    held = work / "sent-cur-original"
+    outside = work / "sent-cur-outside-mail"
+    outside.mkdir()
+    current.rename(held)
+    current.symlink_to(outside, target_is_directory=True)
+    try:
+        start = len(terminal.output)
+        (work / "release-send").touch()
+        terminal.expect("message accepted. Sent filing can be retried", after=start)
+        if list(outside.iterdir()) or list((sent_folder / "new").iterdir()):
+            raise AssertionError("Failed Sent filing wrote through the substituted directory")
+        if recovery.read_bytes() != (work / "submitted.eml").read_bytes():
+            raise AssertionError("Accepted submission lost recovery before local filing")
+        if (work / "send-calls").read_text().splitlines() != ["one"]:
+            raise AssertionError("Expected one accepted transport before retrying local filing")
+        if any("new" in call for call in notmuch_calls(log)):
+            raise AssertionError("Carta reindexed before successful Sent filing")
+    finally:
+        current.unlink()
+        held.replace(current)
+
+    start = len(terminal.output)
+    terminal.send("y")
+    terminal.expect("Type yes to send", after=start)
+    start = len(terminal.output)
+    terminal.send("yes\r")
+    terminal.expect("Message sent", "Carta · Inbox · 2 threads", after=start)
+    if recovery.exists():
+        raise AssertionError("Successful local filing retry left a recovery file")
+    if LEAVE_SCREEN in terminal.output[started:] or ENTER_SCREEN in terminal.output[started:]:
+        raise AssertionError("Local filing retry handed off the terminal")
+
+    start = len(terminal.output)
+    terminal.send("q")
+    terminal.expect(LEAVE_SCREEN, after=start)
+
+
 def confirm_send(terminal, work, listing):
     start = len(terminal.output)
     terminal.send("y")
@@ -2005,6 +2198,26 @@ def main():
                 writable=True,
             )
             verify_sent(work)
+        for mode in ("success", "fail", "reindex-failure", "filing-retry"):
+            with tempfile.TemporaryDirectory(prefix=f"carta-smoke-send-{mode}-") as directory:
+                work = Path(directory)
+                profile, env = create_fixture(
+                    work, compose=True, archive=True, sync="healthy", send_mode=mode,
+                )
+                launch_env, log = watch_notmuch(work, env, fail_reindex=mode == "reindex-failure")
+                if mode == "success":
+                    scenario = lambda terminal: exercise_background_send(
+                        terminal, args.open_key, work, env, log,
+                    )
+                elif mode == "fail":
+                    scenario = lambda terminal: exercise_background_send_failure(terminal, work)
+                elif mode == "reindex-failure":
+                    scenario = lambda terminal: exercise_send_reindex_failure(terminal, work, log)
+                else:
+                    scenario = lambda terminal: exercise_send_filing_retry(terminal, work, log)
+                smoke(binary, work, profile, launch_env, scenario, writable=True)
+                if mode != "fail":
+                    verify_sent(work)
     if args.exercise_archive:
         with tempfile.TemporaryDirectory(prefix="carta-smoke-archive-") as directory:
             work = Path(directory)
