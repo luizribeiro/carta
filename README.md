@@ -94,7 +94,9 @@ the previous loaded message or the index if you just opened the reader.
 With writes enabled, `e`, `#`, and `!` stage archive, trash, and spam review.
 Archive and trash marks name a physical Inbox. If a message appears in two
 account inboxes, open the intended account Inbox to stage its copy. `A` applies
-explicit moves first and then runs the configured automatic move command.
+explicit moves first and then runs the configured automatic move command in the
+background. Carta reports the result in the status line and returns to Inbox if
+you stay idle or refreshes the mailbox you continued using.
 `Ctrl-R` runs sync in the background. You can keep reading while sync runs, and
 mail writes are available again after reindexing. Carta returns to Inbox after
 an idle sync or refreshes the view you continued using. Use `l` to file the

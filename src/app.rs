@@ -110,7 +110,7 @@ pub enum ReaderResult {
 
 enum MailWrite {
     MarkRead(String),
-    Sync,
+    Maintain(Maintenance),
     Send {
         draft: Box<DraftSession>,
         sent_copy: Folder,
@@ -122,8 +122,8 @@ pub enum WriteResult {
         id: String,
         result: Result<()>,
     },
-    SyncReindexing,
-    SyncFinished(Result<()>),
+    MaintenanceReindexing,
+    MaintenanceFinished(Result<()>),
     SendReindexing,
     Sent(Result<()>),
     SendFailed {
@@ -132,7 +132,39 @@ pub enum WriteResult {
     },
 }
 
-struct ActiveSync {
+#[derive(Clone, Copy)]
+enum Maintenance {
+    Sync,
+    ApplyMoves(&'static [(&'static str, Folder)]),
+}
+
+impl Maintenance {
+    fn running(self) -> &'static str {
+        match self {
+            Self::Sync => "Mail sync is running",
+            Self::ApplyMoves(_) => "Pending moves are running",
+        }
+    }
+
+    fn label(self, reindexing: bool) -> &'static str {
+        match (self, reindexing) {
+            (Self::Sync, false) => "Synchronizing mail…",
+            (Self::Sync, true) => "Indexing synchronized mail…",
+            (Self::ApplyMoves(_), false) => "Applying pending moves…",
+            (Self::ApplyMoves(_), true) => "Indexing moved mail…",
+        }
+    }
+
+    fn success(self) -> &'static str {
+        match self {
+            Self::Sync => "Mail synchronized",
+            Self::ApplyMoves(_) => "Pending moves applied",
+        }
+    }
+}
+
+struct ActiveMaintenance {
+    task: Maintenance,
     return_to: Option<&'static str>,
     reindexing: bool,
 }
@@ -158,10 +190,6 @@ enum External {
     Browser(Vec<String>, Vec<u8>),
     OpenPath(PathBuf),
     OpenUrl(String),
-    Hook {
-        label: &'static str,
-        command: Vec<String>,
-    },
 }
 
 type Continuation = fn(&mut App) -> Result<()>;
@@ -173,9 +201,9 @@ pub struct App {
     reader: Loader<ReadRequest, ReaderResult>,
     writes: Sender<MailWrite>,
     write_results: Receiver<WriteResult>,
-    active_sync: Option<ActiveSync>,
+    active_maintenance: Option<ActiveMaintenance>,
     active_delivery: Option<ActiveDelivery>,
-    delivery_notice: Option<String>,
+    write_notice: Option<String>,
     deferred_reads: BTreeSet<String>,
     marking_read: BTreeSet<String>,
     pending_write: Option<Action>,
@@ -258,9 +286,9 @@ impl App {
                             let result = writer.mark_read(&id);
                             WriteResult::MarkedRead { id, result }
                         }
-                        MailWrite::Sync => {
-                            WriteResult::SyncFinished(sync_mail(&writer, &write_config, &finished))
-                        }
+                        MailWrite::Maintain(task) => WriteResult::MaintenanceFinished(
+                            run_maintenance(task, &writer, &write_config, &finished),
+                        ),
                         MailWrite::Send {
                             mut draft,
                             sent_copy,
@@ -302,9 +330,9 @@ impl App {
             reader,
             writes,
             write_results,
-            active_sync: None,
+            active_maintenance: None,
             active_delivery: None,
-            delivery_notice: None,
+            write_notice: None,
             deferred_reads: BTreeSet::new(),
             marking_read: BTreeSet::new(),
             pending_write: None,
@@ -375,7 +403,7 @@ impl App {
                     && self.prefix.is_empty()
                     && self.pending.is_none()
                     && self.pending_read.is_none()
-                    && self.active_sync.is_none()
+                    && self.active_maintenance.is_none()
                     && self.active_delivery.is_none()
                     && self.marking_read.is_empty() =>
             {
@@ -544,12 +572,12 @@ impl App {
     pub fn write_finished(&mut self, result: WriteResult) -> Update {
         match result {
             WriteResult::MarkedRead { id, result } => self.read_mark_finished(&id, result),
-            WriteResult::SyncReindexing => {
-                if let Some(sync) = &mut self.active_sync {
-                    sync.reindexing = true;
+            WriteResult::MaintenanceReindexing => {
+                if let Some(maintenance) = &mut self.active_maintenance {
+                    maintenance.reindexing = true;
                 }
             }
-            WriteResult::SyncFinished(result) => self.sync_finished(result),
+            WriteResult::MaintenanceFinished(result) => self.maintenance_finished(result),
             WriteResult::SendReindexing => {
                 if let Some(delivery) = &mut self.active_delivery {
                     delivery.reindexing = true;
@@ -560,7 +588,7 @@ impl App {
                 self.active_delivery = None;
                 self.draft = Some(*draft);
                 let _ = self.flush_deferred_reads();
-                self.delivery_notice = Some(format!("{error:#}"));
+                self.write_notice = Some(format!("{error:#}"));
             }
         }
         self.terminal_update()
@@ -586,7 +614,7 @@ impl App {
     }
 
     fn handle_key(&mut self, event: KeyEvent) -> Result<()> {
-        self.delivery_notice = None;
+        self.write_notice = None;
         if self.prompt.is_some() {
             return self.prompt_key(event);
         }
@@ -620,9 +648,9 @@ impl App {
     }
 
     fn handle_pointer(&mut self, pointer: Pointer) -> Result<()> {
-        self.delivery_notice = None;
-        if let Some(sync) = &mut self.active_sync {
-            sync.return_to = None;
+        self.write_notice = None;
+        if let Some(maintenance) = &mut self.active_maintenance {
+            maintenance.return_to = None;
         }
         let pane = match pointer.pane {
             PointerPane::Primary => MousePane::Primary,
@@ -734,19 +762,26 @@ impl App {
                 "Message delivery is still running"
             );
         }
-        if let Some(sync) = &mut self.active_sync {
-            if matches!(action, Action::Sync { .. }) {
-                anyhow::bail!("Mail sync already running");
+        if let Some(maintenance) = &mut self.active_maintenance {
+            let running = maintenance.task.running();
+            match (maintenance.task, action) {
+                (Maintenance::Sync, Action::Sync { .. }) => {
+                    anyhow::bail!("Mail sync already running")
+                }
+                (Maintenance::ApplyMoves(_), Action::ApplyMoves { .. }) => {
+                    anyhow::bail!("Pending moves already running")
+                }
+                _ => {}
             }
             if matches!(action, Action::Quit) {
-                anyhow::bail!("Mail sync is running. Quit after it finishes");
+                anyhow::bail!("{running}. Quit after it finishes");
             }
             ensure!(
                 !changes_mail(action),
-                "Mail sync is running. Try again after it finishes"
+                "{running}. Try again after it finishes"
             );
             if !matches!(action, Action::MarkRead) {
-                sync.return_to = None;
+                maintenance.return_to = None;
             }
         }
         let scrolls_body = matches!(
@@ -998,22 +1033,12 @@ impl App {
                 self.refresh()
                     .with_context(|| format!("{context}, but refreshing the mailbox failed"))?;
             }
-            Action::MoveStaged(routes) => {
-                self.writable()?;
-                mail_moves::apply(&self.backend, &self.config, routes)?;
-            }
-            Action::ApplyMoves => {
-                self.writable()?;
-                if !self.config.move_command.is_empty() {
-                    self.external = Some(External::Hook {
-                        label: "Applying automatic move rules",
-                        command: self.config.move_command.clone(),
-                    });
-                }
+            Action::ApplyMoves { routes, idle_view } => {
+                self.start_maintenance(Maintenance::ApplyMoves(routes), idle_view)?;
             }
             Action::ChooseDestination => self.choose_destination()?,
             Action::FileMessages => self.file_messages()?,
-            Action::Sync { idle_view } => self.start_sync(idle_view)?,
+            Action::Sync { idle_view } => self.start_maintenance(Maintenance::Sync, idle_view)?,
             Action::PrepareDraft { source, sender } => self.prepare_draft(source, sender)?,
             Action::Edit => self.edit()?,
             Action::Postpone(folder) => self.postpone(folder)?,
@@ -1053,7 +1078,7 @@ impl App {
             && !self.marking_read.contains(&message.id)
         {
             let id = message.id.clone();
-            if self.active_sync.is_some() || self.active_delivery.is_some() {
+            if self.active_maintenance.is_some() || self.active_delivery.is_some() {
                 self.deferred_reads.insert(id);
             } else {
                 self.queue_read_mark(id)?;
@@ -1076,39 +1101,49 @@ impl App {
             .try_for_each(|id| self.queue_read_mark(id))
     }
 
-    fn start_sync(&mut self, idle_view: &'static str) -> Result<()> {
+    fn start_maintenance(&mut self, task: Maintenance, idle_view: &'static str) -> Result<()> {
         self.writable()?;
         ensure!(
-            !self.config.sync_command.is_empty(),
+            !matches!(task, Maintenance::Sync) || !self.config.sync_command.is_empty(),
             "configure sync_command first"
         );
         self.writes
-            .try_send(MailWrite::Sync)
+            .try_send(MailWrite::Maintain(task))
             .context("mail writer stopped")?;
-        self.active_sync = Some(ActiveSync {
+        self.active_maintenance = Some(ActiveMaintenance {
+            task,
             return_to: Some(idle_view),
             reindexing: false,
         });
         Ok(())
     }
 
-    fn sync_finished(&mut self, result: Result<()>) {
-        let Some(sync) = self.active_sync.take() else {
+    fn maintenance_finished(&mut self, result: Result<()>) {
+        let Some(maintenance) = self.active_maintenance.take() else {
             return;
         };
         let reads = self.flush_deferred_reads();
-        let result = result.and_then(|()| {
-            let refresh = match sync.return_to {
+        let refresh = if result.is_ok() {
+            match maintenance.return_to {
                 Some(id) => self.switch_view(id),
                 None => self.refresh_open_mailbox(),
-            };
-            refresh.context("Mail synchronized but the mailbox could not be refreshed")?;
-            reads.context("Mail synchronized but read state could not be queued")
-        });
-        self.status = match result {
-            Ok(()) => "Mail synchronized".into(),
-            Err(error) => format!("{error:#}"),
+            }
+        } else if matches!(maintenance.task, Maintenance::ApplyMoves(_)) {
+            self.refresh_open_mailbox()
+        } else {
+            Ok(())
         };
+        let success = maintenance.task.success();
+        let result = result
+            .and(
+                refresh
+                    .with_context(|| format!("{success} but the mailbox could not be refreshed")),
+            )
+            .and(reads.with_context(|| format!("{success} but read state could not be queued")));
+        self.write_notice = Some(match result {
+            Ok(()) => success.into(),
+            Err(error) => format!("{error:#}"),
+        });
     }
 
     fn refresh_open_mailbox(&mut self) -> Result<()> {
@@ -1164,7 +1199,7 @@ impl App {
                     .context("Message sent but the mailbox could not be refreshed")
             })
             .and(reads.context("Message sent but read state could not be queued"));
-        self.delivery_notice = Some(match result {
+        self.write_notice = Some(match result {
             Ok(()) => delivery.success.into(),
             Err(error) => format!("{error:#}"),
         });
@@ -1913,10 +1948,6 @@ impl App {
 
     pub fn run_external(&mut self) {
         let result = match self.external.take() {
-            Some(External::Hook { label, command }) => {
-                eprintln!("Carta · {label}");
-                run_hook(label, &command, self.config.notmuch_config.as_deref())
-            }
             Some(External::OpenPath(path)) => operations::open_path(&path),
             Some(External::OpenUrl(url)) => operations::open_url(&url),
             Some(External::Edit(job)) => job.finish().map(|text| {
@@ -2329,7 +2360,7 @@ impl App {
             .join("  ");
         let status = if !self.prefix.is_empty() {
             format!("Key sequence: {:?}", self.prefix)
-        } else if let Some(notice) = &self.delivery_notice {
+        } else if let Some(notice) = &self.write_notice {
             notice.clone()
         } else if self.pending_read.is_some() {
             if self.status.is_empty() {
@@ -2347,13 +2378,8 @@ impl App {
             self.status.clone()
         } else if let Some(delivery) = &self.active_delivery {
             delivery.label().into()
-        } else if let Some(sync) = &self.active_sync {
-            if sync.reindexing {
-                "Indexing synchronized mail…"
-            } else {
-                "Synchronizing mail…"
-            }
-            .into()
+        } else if let Some(maintenance) = &self.active_maintenance {
+            maintenance.task.label(maintenance.reindexing).into()
         } else if self.pending_write.is_some() {
             "Waiting for Notmuch to finish marking read… · Esc cancels".into()
         } else if !self.marking_read.is_empty() {
@@ -2377,8 +2403,7 @@ fn changes_mail(action: Action) -> bool {
             | Action::ToggleUnread
             | Action::Reindex
             | Action::SyncIndex { .. }
-            | Action::MoveStaged(_)
-            | Action::ApplyMoves
+            | Action::ApplyMoves { .. }
             | Action::ChooseDestination
             | Action::FileMessages
             | Action::Sync { .. }
@@ -2405,13 +2430,38 @@ fn waits_for_read_mark(action: Action) -> bool {
         )
 }
 
-fn sync_mail(backend: &Backend, config: &Config, finished: &Sender<WriteResult>) -> Result<()> {
-    operations::run_mail_hook(&config.sync_command, config.notmuch_config.as_deref())
-        .context("Mail sync failed")?;
-    let _ = finished.try_send(WriteResult::SyncReindexing);
-    backend
-        .reindex()
-        .context("Mail synchronized but reindexing failed")
+fn run_maintenance(
+    task: Maintenance,
+    backend: &Backend,
+    config: &Config,
+    finished: &Sender<WriteResult>,
+) -> Result<()> {
+    let notmuch = config.notmuch_config.as_deref();
+    match task {
+        Maintenance::Sync => {
+            operations::run_mail_hook(&config.sync_command, notmuch).context("Mail sync failed")?;
+            let _ = finished.try_send(WriteResult::MaintenanceReindexing);
+            backend
+                .reindex()
+                .context("Mail synchronized but reindexing failed")
+        }
+        Maintenance::ApplyMoves(routes) => {
+            mail_moves::apply(backend, config, routes).context("Could not apply staged moves")?;
+            let hook = match config.move_command.as_slice() {
+                [] if config.mail_root.is_some() => return Ok(()),
+                [] => Ok(()),
+                command => operations::run_mail_hook(command, notmuch)
+                    .context("Automatic move rules failed"),
+            };
+            let _ = finished.try_send(WriteResult::MaintenanceReindexing);
+            let indexed = backend.reindex().context("Could not index moved mail");
+            match (hook, indexed) {
+                (Err(hook), Err(indexed)) => Err(hook.context(format!("{indexed:#}"))),
+                (Err(error), _) | (_, Err(error)) => Err(error),
+                (Ok(()), Ok(())) => Ok(()),
+            }
+        }
+    }
 }
 
 fn send_mail(draft: &mut DraftSession, config: &Config, sent_copy: Folder) -> Result<()> {
@@ -2668,14 +2718,6 @@ fn save_private(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
 
 fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-fn run_hook(name: &str, command: &[String], config: Option<&std::path::Path>) -> Result<()> {
-    let (program, args) = command
-        .split_first()
-        .with_context(|| format!("configure {name} first"))?;
-    operations::pipe_with_notmuch_config(program, args, &[], config)?;
-    Ok(())
 }
 
 fn mailboxes(config: &Config) -> Vec<Mailbox> {

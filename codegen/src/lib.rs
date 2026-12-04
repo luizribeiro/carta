@@ -276,8 +276,10 @@ pub enum Action {
         context: &'static str,
     },
     Refresh,
-    MoveStaged(&'static [(&'static str, Folder)]),
-    ApplyMoves,
+    ApplyMoves {
+        routes: &'static [(&'static str, Folder)],
+        idle_view: &'static str,
+    },
     ChooseDestination,
     PrepareChooser {
         select_current: bool,

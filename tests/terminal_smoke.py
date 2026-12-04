@@ -37,6 +37,8 @@ RESEARCH_SUBJECT = "Research fixture thread created during the session"
 SYNC_SUBJECT = "Message delivered by the synthetic sync command"
 SYNC_FAILURE = "Fixture IMAP authentication failed"
 REINDEX_FAILURE = "Fixture Notmuch database write failed"
+MOVE_HOOK_OUTPUT = "Fixture automatic move rules output"
+MOVE_HOOK_SUBJECT = "Message deposited by the fixture move hook"
 REFRESH_SUBJECT = "Message found by timed read-only refresh"
 SECOND_BODY = "Second account fixture body"
 DUPLICATE_BODY = "First account copy of second message"
@@ -94,7 +96,7 @@ def create_maildir(folder):
 
 def create_fixture(
     work, *, compose=False, archive=False, duplicate=False, projects=False, drafts=False,
-    outbound=False, sync=False, trash=False, reader=False, send_mode=None,
+    outbound=False, sync=False, trash=False, reader=False, send_mode=None, move_mode=None,
 ):
     mail = work / "mail"
     accounts = {"one": "one@example.test", "two": "two@example.test"}
@@ -119,7 +121,7 @@ def create_fixture(
     if compose and not archive:
         settings.append(f"move_command = {json.dumps(commands['move'])}")
     if archive:
-        move = json.dumps(create_archive_hook(work, duplicate=duplicate))
+        move = json.dumps(create_archive_hook(work, duplicate=duplicate, mode=move_mode))
         settings.append(f"move_command = {move}")
     if sync:
         command = json.dumps(create_sync_hook(work, notmuch_config, sync))
@@ -382,13 +384,22 @@ if mode is not None:
     }
 
 
-def create_archive_hook(work, *, duplicate=False):
+def create_archive_hook(work, *, duplicate=False, mode=None):
+    if mode == "fail":
+        incoming = work / "move-fixture"
+        create_maildir(incoming)
+        write_message(
+            incoming, "filed-by-hook", "one@example.test", MOVE_HOOK_SUBJECT, 7,
+            "The fixture hook moved this message before it failed.",
+        )
     hook = work / "verify-archive.py"
     hook.write_text(
         """import json
 from pathlib import Path
+import shutil
 import subprocess
 import sys
+import time
 
 root = Path.cwd() / "mail"
 def search(id):
@@ -418,10 +429,24 @@ assert len(first) == 1 and first[0].parent.parent == root / "one" / "Inbox"
 assert len(second) == len(expected)
 assert {path.parent.parent for path in second} == expected
 assert not originals and seen["archive_exists"]
+print(sys.argv[3], flush=True)
+if sys.argv[2] == "gated":
+    Path("archive-waiting").touch()
+    deadline = time.monotonic() + 15
+    while not Path("release-archive").exists():
+        if time.monotonic() >= deadline:
+            raise SystemExit("archive fixture did not receive release marker")
+        time.sleep(0.02)
+if sys.argv[2] == "fail":
+    shutil.copyfile(
+        Path("move-fixture") / "new" / "filed-by-hook",
+        root / "one" / "Inbox" / "new" / "filed-by-hook",
+    )
+    raise SystemExit(23)
 """,
         encoding="utf-8",
     )
-    return [sys.executable, str(hook), "duplicate" if duplicate else "single"]
+    return [sys.executable, str(hook), "duplicate" if duplicate else "single", mode or "", MOVE_HOOK_OUTPUT]
 
 
 def create_sync_hook(work, notmuch_config, mode):
@@ -1291,7 +1316,15 @@ def exercise_failed_sync(terminal, work, env, log, *, fail_reindex):
     exit_after_background_sync(terminal, started)
 
 
-def exercise_archive(terminal, open_key, work, env):
+def expect_background_moves(terminal, started):
+    output = terminal.output[started:]
+    if LEAVE_SCREEN in output or ENTER_SCREEN in output:
+        raise AssertionError("Applying pending moves handed off the terminal")
+    if MOVE_HOOK_OUTPUT.encode() in output:
+        raise AssertionError("The move hook wrote its output to the terminal")
+
+
+def exercise_archive(terminal, open_key, work, env, *, mode):
     index = "Carta · Inbox · 2 threads"
     terminal.expect(ENTER_SCREEN, index, DECOY_SUBJECT, THREAD_SUBJECT)
     terminal.send("j")
@@ -1309,9 +1342,27 @@ def exercise_archive(terminal, open_key, work, env):
     if report.exists():
         raise AssertionError("Staging archive ran the move hook")
 
-    start = len(terminal.output)
+    started = len(terminal.output)
     terminal.send("A")
-    terminal.expect(LEAVE_SCREEN, ENTER_SCREEN, index, after=start)
+    if mode == "gated":
+        terminal.expect("Applying pending moves…", after=started, timeout=3)
+        try:
+            exercise_gated_archive(terminal, open_key, work, env)
+        finally:
+            (work / "release-archive").touch()
+        terminal.expect("Pending moves applied", after=started)
+        start = len(terminal.output)
+        terminal.resize(110, 28)
+        terminal.expect("Carta · Message", FIRST_BODY, after=start)
+        start = len(terminal.output)
+        terminal.send("q")
+        terminal.expect("Carta · one · Inbox · 2 threads", after=start)
+    elif mode == "fail":
+        terminal.expect("Automatic move rules failed", after=started)
+        expect_count(env, 'id:filed-by-hook@example.test AND folder:"one/Inbox"', 1)
+    else:
+        terminal.expect("Pending moves applied", index, after=started)
+
     observed = json.loads(report.read_text())
     if (
         not observed["archive_exists"]
@@ -1326,9 +1377,48 @@ def exercise_archive(terminal, open_key, work, env):
     expect_count(env, 'id:second@example.test AND folder:"two/Inbox"', 0)
     expect_count(env, 'id:first@example.test AND folder:"one/Inbox"', 1)
 
+    expect_background_moves(terminal, started)
+    if mode == "fail":
+        start = len(terminal.output)
+        terminal.send("q")
+        terminal.expect("Carta · Inbox · 3 threads", MOVE_HOOK_SUBJECT, after=start)
     start = len(terminal.output)
     terminal.send("q")
     terminal.expect(LEAVE_SCREEN, after=start)
+
+
+def exercise_gated_archive(terminal, open_key, work, env):
+    waiting = work / "archive-waiting"
+    deadline = time.monotonic() + 3
+    while not waiting.exists():
+        if time.monotonic() >= deadline:
+            raise AssertionError("The fake move hook did not pause at its release marker")
+        time.sleep(0.02)
+    expect_count(env, 'id:second@example.test AND folder:"two/Archive"', 1)
+    expect_count(env, 'id:second@example.test AND folder:"two/Inbox"', 0)
+
+    start = len(terminal.output)
+    terminal.resize(108, 27)
+    terminal.expect("Carta · Message", SECOND_BODY, "Applying pending moves…", after=start, timeout=3)
+    start = len(terminal.output)
+    terminal.send("A")
+    terminal.expect("Pending moves already running", after=start, timeout=3)
+    start = len(terminal.output)
+    terminal.send("e")
+    terminal.expect("Try again after it finishes", after=start, timeout=3)
+
+    start = len(terminal.output)
+    terminal.send("q")
+    terminal.expect("Carta · Inbox · 2 threads", after=start, timeout=3)
+    start = len(terminal.output)
+    terminal.send("q")
+    terminal.expect("Quit after it finishes", after=start, timeout=3)
+    start = len(terminal.output)
+    terminal.send("gG")
+    terminal.expect("Carta · one · Inbox · 2 threads", DECOY_SUBJECT, after=start, timeout=3)
+    start = len(terminal.output)
+    terminal.send("j" + open_key)
+    terminal.expect("Carta · Message", "Message 1/1", FIRST_BODY, after=start, timeout=3)
 
 
 def scoped_move_tag(inbox, route):
@@ -1408,13 +1498,20 @@ def exercise_move_safety(terminal, open_key, work, env):
     terminal.send("q")
     terminal.expect(inbox, after=start)
 
+    start = len(terminal.output)
+    terminal.resize(160, 25)
+    terminal.expect(inbox, after=start)
     subprocess.run(
         ["notmuch", "tag", "+to-archive", "--", query],
         env=env, check=True, capture_output=True, timeout=5,
     )
     start = len(terminal.output)
     terminal.send("A")
-    terminal.expect("has legacy move tags and copies in multiple account inboxes", after=start)
+    terminal.expect(
+        "Could not apply staged moves",
+        "has legacy move tags and copies in multiple account inboxes",
+        after=start,
+    )
     if move_snapshot(env, query) != (duplicate_before[0], duplicate_before[1] | {"to-archive"}):
         raise AssertionError("Refused legacy archive changed a copy or message tags")
     if (work / "archive-hook.json").exists() or LEAVE_SCREEN in terminal.output[start:]:
@@ -1515,7 +1612,7 @@ def exercise_scoped_archive_after_restart(terminal, work, env):
 
     start = len(terminal.output)
     terminal.send("A")
-    terminal.expect(LEAVE_SCREEN, ENTER_SCREEN, inbox, after=start)
+    terminal.expect("Pending moves applied", after=start)
     report = json.loads((work / "archive-hook.json").read_text())
     if not report["archive_exists"] or report["originals"]:
         raise AssertionError(f"Automatic hook ran before scoped archive: {report}")
@@ -1532,6 +1629,10 @@ def exercise_scoped_archive_after_restart(terminal, work, env):
     if current_tags != staged_tags - {stage}:
         raise AssertionError("Scoped archive failed to consume only its own staging tag")
 
+    resized = len(terminal.output)
+    terminal.resize(102, 25)
+    terminal.expect(inbox, after=resized)
+    expect_background_moves(terminal, start)
     start = len(terminal.output)
     terminal.send("q")
     terminal.expect(LEAVE_SCREEN, after=start)
@@ -2115,7 +2216,7 @@ def main():
     )
     parser.add_argument(
         "--exercise-archive", action="store_true",
-        help="also check staged archive moves are reindexed before the configured move hook",
+        help="also check background archives, move hook ordering, and failure recovery",
     )
     parser.add_argument(
         "--exercise-move-safety", action="store_true",
@@ -2219,14 +2320,15 @@ def main():
                 if mode != "fail":
                     verify_sent(work)
     if args.exercise_archive:
-        with tempfile.TemporaryDirectory(prefix="carta-smoke-archive-") as directory:
-            work = Path(directory)
-            profile, env = create_fixture(work, archive=True)
-            smoke(
-                binary, work, profile, env,
-                lambda terminal: exercise_archive(terminal, args.open_key, work, env),
-                writable=True,
-            )
+        for mode in (None, "gated", "fail"):
+            with tempfile.TemporaryDirectory(prefix="carta-smoke-archive-") as directory:
+                work = Path(directory)
+                profile, env = create_fixture(work, archive=True, move_mode=mode)
+                smoke(
+                    binary, work, profile, env,
+                    lambda terminal: exercise_archive(terminal, args.open_key, work, env, mode=mode),
+                    writable=True,
+                )
     if args.exercise_move_safety:
         with tempfile.TemporaryDirectory(prefix="carta-smoke-move-safety-") as directory:
             work = Path(directory)

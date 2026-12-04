@@ -325,7 +325,7 @@ pub fn generate(program: &Program<'_>) -> Result<String> {
         .collect();
     let mut move_routes = BTreeMap::new();
     for action in &actions {
-        if let Action::MoveStaged(routes) = action {
+        if let Action::ApplyMoves { routes, .. } = action {
             for &(tag, role) in *routes {
                 let previous = move_routes.insert(tag, role);
                 ensure!(
@@ -462,6 +462,13 @@ fn validate_actions(actions: &[Action], views: &BTreeSet<&str>) -> Result<()> {
                     "sync must be the last action in a route"
                 );
             }
+            Action::ApplyMoves { idle_view, .. } => {
+                ensure!(views.contains(idle_view), "unknown mailbox {idle_view}");
+                ensure!(
+                    index + 1 == actions.len(),
+                    "apply moves must be the last action in a route"
+                );
+            }
             Action::Send { .. } => ensure!(
                 index + 1 == actions.len(),
                 "send must be the last action in a route"
@@ -593,12 +600,12 @@ fn action_tokens(action: &Action) -> TokenStream {
             let folder = unit(quote!(Folder), folder);
             quote!(Action::AccountFolder(#index, #folder))
         }
-        Action::MoveStaged(routes) => {
+        Action::ApplyMoves { routes, idle_view } => {
             let routes = routes.iter().map(|(tag, folder)| {
                 let folder = unit(quote!(Folder), folder);
                 quote!((#tag, #folder))
             });
-            quote!(Action::MoveStaged(&[#(#routes),*]))
+            quote!(Action::ApplyMoves { routes: &[#(#routes),*], idle_view: #idle_view })
         }
         Action::CycleView(amount) => quote!(Action::CycleView(#amount)),
         Action::Screen(mode) => {
@@ -799,11 +806,56 @@ mod tests {
     }
 
     #[test]
+    fn apply_moves_emits_routes_and_requires_a_declared_completion_mailbox() {
+        const ROUTES: &[(&str, Folder)] = &[("staged", Folder::Archive)];
+        let binding = Binding {
+            actions: &[Action::ApplyMoves {
+                routes: ROUTES,
+                idle_view: "missing",
+            }],
+            ..FIRST
+        };
+        let error = generate(&fixture(&screens(), &prompts(), &[binding])).unwrap_err();
+        assert_eq!(error.to_string(), "unknown mailbox missing");
+
+        let binding = Binding {
+            actions: &[
+                Action::StageMove {
+                    tag: "staged",
+                    remove: &[],
+                },
+                Action::ApplyMoves {
+                    routes: ROUTES,
+                    idle_view: "index",
+                },
+            ],
+            ..FIRST
+        };
+        let source = generate(&fixture(&screens(), &prompts(), &[binding])).unwrap();
+        assert!(source.contains(
+            r#"pub const MOVE_ROUTES: &[(&str, Folder)] = &[("staged", Folder::Archive)];"#
+        ));
+        let action = source.split_once("Action::ApplyMoves").unwrap().1;
+        assert!(action.contains(r#"routes: &[("staged", Folder::Archive)]"#));
+        assert!(action.contains(r#"idle_view: "index""#));
+    }
+
+    #[test]
     fn rejects_actions_after_background_writes() {
         for (actions, name) in [
             (
                 &[Action::Sync { idle_view: "index" }, Action::Refresh][..],
                 "sync",
+            ),
+            (
+                &[
+                    Action::ApplyMoves {
+                        routes: &[],
+                        idle_view: "index",
+                    },
+                    Action::Refresh,
+                ][..],
+                "apply moves",
             ),
             (
                 &[

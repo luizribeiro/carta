@@ -542,12 +542,10 @@ pub const BINDINGS: &[Binding] = &[
     binding(
         MAIL,
         &[C('A')],
-        &[
-            A::MoveStaged(MOVE_ROUTES),
-            A::ApplyMoves,
-            A::Reindex,
-            A::View("inbox"),
-        ],
+        &[A::ApplyMoves {
+            routes: MOVE_ROUTES,
+            idle_view: "inbox",
+        }],
         "Apply pending moves",
     ),
     binding(

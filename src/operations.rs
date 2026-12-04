@@ -452,15 +452,6 @@ pub fn pipe(program: &str, args: &[String], input: &[u8]) -> Result<Vec<u8>> {
     pipe_command(Command::new(program).args(args), input)
 }
 
-pub fn pipe_with_notmuch_config(
-    program: &str,
-    args: &[String],
-    input: &[u8],
-    config: Option<&Path>,
-) -> Result<Vec<u8>> {
-    pipe_command(&mut mail_command(program, args, config), input)
-}
-
 fn mail_command(program: &str, args: &[String], config: Option<&Path>) -> Command {
     let mut command = Command::new(program);
     command.args(args);
@@ -1124,21 +1115,6 @@ mod tests {
         }
         write.finish()?;
         assert_eq!(fs::read_dir(folder.join("cur"))?.count(), 1);
-        Ok(())
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn passes_explicit_notmuch_config_to_the_child() -> Result<()> {
-        let parent_config = std::env::var_os("NOTMUCH_CONFIG");
-        let config = Path::new("example workspace/notmuch-config");
-        let args = [
-            "-c".to_owned(),
-            "printf '%s' \"$NOTMUCH_CONFIG\"".to_owned(),
-        ];
-        let result = pipe_with_notmuch_config("sh", &args, &[], Some(config))?;
-        assert_eq!(result, config.as_os_str().as_encoded_bytes());
-        assert_eq!(std::env::var_os("NOTMUCH_CONFIG"), parent_config);
         Ok(())
     }
 
