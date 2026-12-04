@@ -281,9 +281,7 @@ pub enum Action {
     },
     ShowLinks,
     OpenLink,
-    Reindex {
-        completed: Option<&'static str>,
-    },
+    Reindex,
     CancelLoad,
     Refresh,
     ApplyMoves {
@@ -306,7 +304,10 @@ pub enum Action {
         sender: &'static [SenderRule],
     },
     Edit,
-    Postpone(Folder),
+    Postpone {
+        folder: Folder,
+        success: &'static str,
+    },
     ClearDraft,
     Send {
         sent_copy: Folder,

@@ -176,9 +176,9 @@ enum MailWrite {
         discovered: bool,
         sources: Vec<operations::MaildirSource>,
     },
-    Send {
+    WriteDraft {
         draft: Box<DraftSession>,
-        sent_copy: Folder,
+        task: DraftWrite,
     },
 }
 
@@ -198,9 +198,12 @@ pub enum WriteResult {
         remaining: Vec<operations::MaildirSource>,
         result: Result<()>,
     },
-    SendReindexing,
-    Sent(Result<()>),
-    SendFailed {
+    DraftWriteReindexing,
+    DraftWritten {
+        indexed: Result<()>,
+        warning: Option<anyhow::Error>,
+    },
+    DraftWriteFailed {
         draft: Box<DraftSession>,
         error: anyhow::Error,
     },
@@ -210,7 +213,7 @@ pub enum WriteResult {
 enum Maintenance {
     Sync,
     ApplyMoves(&'static [(&'static str, Folder)]),
-    Reindex { completed: Option<&'static str> },
+    Reindex,
 }
 
 impl Maintenance {
@@ -218,7 +221,7 @@ impl Maintenance {
         match self {
             Self::Sync => "Mail sync is running",
             Self::ApplyMoves(_) => "Pending moves are running",
-            Self::Reindex { .. } => "Mail indexing is running",
+            Self::Reindex => "Mail indexing is running",
         }
     }
 
@@ -228,7 +231,7 @@ impl Maintenance {
             (Self::Sync, true) => "Indexing synchronized mail…",
             (Self::ApplyMoves(_), false) => "Applying pending moves…",
             (Self::ApplyMoves(_), true) => "Indexing moved mail…",
-            (Self::Reindex { .. }, _) => "Reindexing mail…",
+            (Self::Reindex, _) => "Reindexing mail…",
         }
     }
 
@@ -236,7 +239,7 @@ impl Maintenance {
         match self {
             Self::Sync => "Mail synchronized",
             Self::ApplyMoves(_) => "Pending moves applied",
-            Self::Reindex { completed } => completed.unwrap_or("Mailbox refreshed"),
+            Self::Reindex => "Mailbox refreshed",
         }
     }
 }
@@ -293,18 +296,43 @@ impl MailSelection {
     }
 }
 
-struct ActiveDelivery {
-    account: usize,
-    success: &'static str,
-    reindexing: bool,
+#[derive(Clone, Copy)]
+enum DraftWrite {
+    Send(Folder),
+    Postpone(Folder),
 }
 
-impl ActiveDelivery {
+impl DraftWrite {
+    fn running(self) -> &'static str {
+        match self {
+            Self::Send(_) => "Message delivery is still running",
+            Self::Postpone(_) => "Draft save is still running",
+        }
+    }
+
+    fn index_failure(self) -> &'static str {
+        match self {
+            Self::Send(_) => "Message sent but reindexing failed",
+            Self::Postpone(_) => "Draft saved, but reindexing failed",
+        }
+    }
+}
+
+struct ActiveDraftWrite {
+    account: usize,
+    task: DraftWrite,
+    success: &'static str,
+    reindexing: bool,
+    close_error: Option<anyhow::Error>,
+}
+
+impl ActiveDraftWrite {
     fn label(&self) -> &'static str {
-        if self.reindexing {
-            "Indexing sent mail…"
-        } else {
-            "Sending message…"
+        match (self.task, self.reindexing) {
+            (DraftWrite::Send(_), false) => "Sending message…",
+            (DraftWrite::Send(_), true) => "Indexing sent mail…",
+            (DraftWrite::Postpone(_), false) => "Saving draft…",
+            (DraftWrite::Postpone(_), true) => "Reindexing mail…",
         }
     }
 }
@@ -327,7 +355,7 @@ pub struct App {
     write_results: Receiver<WriteResult>,
     active_maintenance: Option<ActiveMaintenance>,
     active_filing: Option<ActiveFiling>,
-    active_delivery: Option<ActiveDelivery>,
+    active_draft_write: Option<ActiveDraftWrite>,
     write_notice: Option<String>,
     deferred_reads: BTreeSet<String>,
     marking_read: BTreeSet<String>,
@@ -496,16 +524,18 @@ impl App {
                                 result,
                             }
                         }
-                        MailWrite::Send {
-                            mut draft,
-                            sent_copy,
-                        } => match send_mail(&mut draft, &write_config, sent_copy) {
-                            Ok(()) => {
-                                let _ = finished.try_send(WriteResult::SendReindexing);
-                                WriteResult::Sent(writer.reindex())
+                        MailWrite::WriteDraft { mut draft, task } => {
+                            match write_draft(task, &mut draft, &write_config) {
+                                Ok(warning) => {
+                                    let _ = finished.try_send(WriteResult::DraftWriteReindexing);
+                                    WriteResult::DraftWritten {
+                                        indexed: writer.reindex(),
+                                        warning,
+                                    }
+                                }
+                                Err(error) => WriteResult::DraftWriteFailed { draft, error },
                             }
-                            Err(error) => WriteResult::SendFailed { draft, error },
-                        },
+                        }
                     };
                     if finished.try_send(result).is_err() {
                         break;
@@ -539,7 +569,7 @@ impl App {
             write_results,
             active_maintenance: None,
             active_filing: None,
-            active_delivery: None,
+            active_draft_write: None,
             write_notice: None,
             deferred_reads: BTreeSet::new(),
             marking_read: BTreeSet::new(),
@@ -615,7 +645,7 @@ impl App {
                     && self.pending_read.is_none()
                     && self.active_maintenance.is_none()
                     && self.active_filing.is_none()
-                    && self.active_delivery.is_none()
+                    && self.active_draft_write.is_none()
                     && self.pending_tags == 0
                     && self.marking_read.is_empty() =>
             {
@@ -862,14 +892,12 @@ impl App {
             WriteResult::FilingFinished { remaining, result } => {
                 self.filing_finished(remaining, result)
             }
-            WriteResult::SendReindexing => {
-                if let Some(delivery) = &mut self.active_delivery {
-                    delivery.reindexing = true;
-                }
+            WriteResult::DraftWriteReindexing => self.draft_write_reindexing(),
+            WriteResult::DraftWritten { indexed, warning } => {
+                self.draft_write_finished(indexed, warning)
             }
-            WriteResult::Sent(indexed) => self.delivery_finished(indexed),
-            WriteResult::SendFailed { draft, error } => {
-                self.active_delivery = None;
+            WriteResult::DraftWriteFailed { draft, error } => {
+                self.active_draft_write = None;
                 self.draft = Some(*draft);
                 let _ = self.flush_deferred_reads();
                 self.write_notice = Some(format!("{error:#}"));
@@ -1093,9 +1121,10 @@ impl App {
                 "Filing is running. Try again after it finishes"
             );
         }
-        if self.active_delivery.is_some() {
+        if let Some(write) = &self.active_draft_write {
+            let running = write.task.running();
             if matches!(action, Action::Quit) {
-                anyhow::bail!("Message delivery is still running. Quit after it finishes");
+                anyhow::bail!("{running}. Quit after it finishes");
             }
             ensure!(
                 !changes_mail(action)
@@ -1111,7 +1140,7 @@ impl App {
                                     | PromptId::RemoveAttachment
                             )
                     ),
-                "Message delivery is still running"
+                "{running}"
             );
         }
         if let Some(maintenance) = &mut self.active_maintenance {
@@ -1123,7 +1152,7 @@ impl App {
                 (Maintenance::ApplyMoves(_), Action::ApplyMoves { .. }) => {
                     anyhow::bail!("Pending moves already running")
                 }
-                (Maintenance::Reindex { .. }, Action::Reindex { .. }) => {
+                (Maintenance::Reindex, Action::Reindex) => {
                     anyhow::bail!("Mail indexing already running")
                 }
                 _ => {}
@@ -1386,8 +1415,8 @@ impl App {
                 self.wrapped_message.get_mut().take();
                 self.scroll = 0;
             }
-            Action::Reindex { completed } => {
-                self.start_maintenance(Maintenance::Reindex { completed }, None)?;
+            Action::Reindex => {
+                self.start_maintenance(Maintenance::Reindex, None)?;
             }
             Action::CancelLoad => {
                 if self.pending_read.is_some() {
@@ -1416,10 +1445,14 @@ impl App {
             }
             Action::PrepareDraft { source, sender } => self.prepare_draft(source, sender)?,
             Action::Edit => self.edit()?,
-            Action::Postpone(folder) => self.postpone(folder)?,
+            Action::Postpone { folder, success } => {
+                self.start_draft_write(DraftWrite::Postpone(folder), success)?
+            }
             Action::ClearDraft => self.draft = None,
             Action::Status(message) => self.status = message.into(),
-            Action::Send { sent_copy, success } => self.start_delivery(sent_copy, success)?,
+            Action::Send { sent_copy, success } => {
+                self.start_draft_write(DraftWrite::Send(sent_copy), success)?
+            }
             Action::OpenBrowser => {
                 let message = self.target_message()?;
                 let raw = self.raw_message(&message)?;
@@ -1455,7 +1488,7 @@ impl App {
             let id = message.id.clone();
             if self.active_maintenance.is_some()
                 || self.active_filing.is_some()
-                || self.active_delivery.is_some()
+                || self.active_draft_write.is_some()
             {
                 self.deferred_reads.insert(id);
             } else {
@@ -1491,12 +1524,7 @@ impl App {
         );
         self.writes
             .try_send(MailWrite::Maintain(task))
-            .with_context(|| match task {
-                Maintenance::Reindex {
-                    completed: Some(completed),
-                } => format!("{completed}, but the mail writer stopped before reindexing"),
-                _ => "mail writer stopped".into(),
-            })?;
+            .context("mail writer stopped")?;
         self.active_maintenance = Some(ActiveMaintenance {
             task,
             return_to: idle_view,
@@ -1525,7 +1553,7 @@ impl App {
             .and(refresh.context("Index updated, but the mailbox could not be refreshed"))
             .and(reads.with_context(|| format!("{success} but read state could not be queued")));
         if result.is_ok()
-            && matches!(maintenance.task, Maintenance::Reindex { completed: None })
+            && matches!(maintenance.task, Maintenance::Reindex)
             && let Some(request) = &mut self.pending
         {
             request.loaded_notice = Some(success);
@@ -1549,50 +1577,81 @@ impl App {
         self.refresh()
     }
 
-    fn start_delivery(&mut self, sent_copy: Folder, success: &'static str) -> Result<()> {
+    fn start_draft_write(&mut self, task: DraftWrite, success: &'static str) -> Result<()> {
         self.writable()?;
         let draft = self.draft.take().context("no draft")?;
         let account = draft.account;
-        if let Err(error) = self.writes.try_send(MailWrite::Send {
+        if let Err(error) = self.writes.try_send(MailWrite::WriteDraft {
             draft: Box::new(draft),
-            sent_copy,
+            task,
         }) {
-            let MailWrite::Send { draft, .. } = error.into_inner() else {
+            let MailWrite::WriteDraft { draft, .. } = error.into_inner() else {
                 unreachable!()
             };
             self.draft = Some(*draft);
             anyhow::bail!("mail writer stopped. Draft retained");
         }
-        self.active_delivery = Some(ActiveDelivery {
+        self.active_draft_write = Some(ActiveDraftWrite {
             account,
+            task,
             success,
             reindexing: false,
+            close_error: None,
         });
         Ok(())
     }
 
-    fn delivery_finished(&mut self, indexed: Result<()>) {
-        let Some(delivery) = self.active_delivery.take() else {
+    fn draft_write_reindexing(&mut self) {
+        let Some(write) = &mut self.active_draft_write else {
             return;
         };
+        write.reindexing = true;
+        if matches!(write.task, DraftWrite::Postpone(_)) {
+            let close_error = self.leave_finished_draft().err();
+            if let Some(write) = &mut self.active_draft_write {
+                write.close_error = close_error;
+            }
+        }
+    }
+
+    fn leave_finished_draft(&mut self) -> Result<()> {
         let leave = if self.mode == Mode::Compose {
             self.back()
         } else {
             Ok(())
         };
         self.previous.retain(|mode| *mode != Mode::Compose);
+        leave
+    }
+
+    fn draft_write_finished(&mut self, indexed: Result<()>, warning: Option<anyhow::Error>) {
+        let Some(write) = self.active_draft_write.take() else {
+            return;
+        };
+        let leave = if matches!(write.task, DraftWrite::Send(_)) {
+            self.leave_finished_draft()
+        } else {
+            write.close_error.map_or(Ok(()), Err)
+        };
         let reads = self.flush_deferred_reads();
         let result = indexed
-            .context("Message sent but reindexing failed")
-            .and(leave.context("Message sent but could not leave Compose"))
+            .context(write.task.index_failure())
+            .and(leave.with_context(|| format!("{} but could not leave Compose", write.success)))
             .and_then(|()| {
-                self.refresh_open_mailbox()
-                    .context("Message sent but the mailbox could not be refreshed")
+                self.refresh_open_mailbox().with_context(|| {
+                    format!("{} but the mailbox could not be refreshed", write.success)
+                })
             })
-            .and(reads.context("Message sent but read state could not be queued"));
-        self.write_notice = Some(match result {
-            Ok(()) => delivery.success.into(),
-            Err(error) => format!("{error:#}"),
+            .and(
+                reads.with_context(|| {
+                    format!("{} but read state could not be queued", write.success)
+                }),
+            );
+        self.write_notice = Some(match (warning, result) {
+            (Some(warning), Ok(())) => format!("{warning:#}"),
+            (Some(warning), Err(error)) => format!("{warning:#} · {error:#}"),
+            (None, Err(error)) => format!("{error:#}"),
+            (None, Ok(())) => write.success.into(),
         });
     }
 
@@ -2388,22 +2447,6 @@ impl App {
         Ok(())
     }
 
-    fn postpone(&mut self, folder: Folder) -> Result<()> {
-        self.writable()?;
-        let draft = self.draft.as_ref().context("no draft")?;
-        let account = &self.config.accounts[draft.account];
-        let root = self
-            .config
-            .mail_root
-            .as_ref()
-            .context("configure mail_root")?;
-        let name = account
-            .folder(folder)
-            .context("configure a Drafts folder")?;
-        draft.postpone(&folders::filing_destination(root, name, false)?)?;
-        Ok(())
-    }
-
     pub fn run_external(&mut self) {
         let result = match self.external.take() {
             Some(External::OpenPath(path)) => operations::open_path(&path),
@@ -2585,9 +2628,9 @@ impl App {
                     text
                 })
                 .unwrap_or_else(|| {
-                    self.active_delivery
+                    self.active_draft_write
                         .as_ref()
-                        .map_or_else(String::new, |delivery| delivery.label().into())
+                        .map_or_else(String::new, |write| write.label().into())
                 }),
             Content::Shortcuts => {
                 let mode = self
@@ -2705,11 +2748,7 @@ impl App {
                 .draft
                 .as_ref()
                 .map(|draft| draft.account)
-                .or_else(|| {
-                    self.active_delivery
-                        .as_ref()
-                        .map(|delivery| delivery.account)
-                })
+                .or_else(|| self.active_draft_write.as_ref().map(|write| write.account))
                 .map_or_else(
                     || heading.to_owned(),
                     |account| format!("{} · {}", heading, self.config.accounts[account].name),
@@ -2850,8 +2889,8 @@ impl App {
             }
         } else if !self.status.is_empty() {
             self.status.clone()
-        } else if let Some(delivery) = &self.active_delivery {
-            delivery.label().into()
+        } else if let Some(write) = &self.active_draft_write {
+            write.label().into()
         } else if let Some(filing) = &self.active_filing {
             if filing.reindexing {
                 "Indexing moved messages…"
@@ -2886,18 +2925,18 @@ fn changes_mail(action: Action) -> bool {
         Action::ToggleTag(..)
             | Action::StageMove { .. }
             | Action::ToggleUnread
-            | Action::Reindex { .. }
+            | Action::Reindex
             | Action::ApplyMoves { .. }
             | Action::ChooseDestination
             | Action::FileMessages { .. }
             | Action::Sync { .. }
-            | Action::Postpone(_)
+            | Action::Postpone { .. }
             | Action::Send { .. }
     )
 }
 
 fn waits_for_read_mark(action: Action) -> bool {
-    (!matches!(action, Action::Send { .. }) && changes_mail(action))
+    (!matches!(action, Action::Send { .. } | Action::Postpone { .. }) && changes_mail(action))
         || matches!(
             action,
             Action::Attachments
@@ -2924,7 +2963,7 @@ fn waits_for_tag_updates(action: Action) -> bool {
                 | Action::ToggleUnread
                 | Action::ApplyMoves { .. }
                 | Action::Sync { .. }
-                | Action::Reindex { .. }
+                | Action::Reindex
                 | Action::FileMessages { .. }
         )
 }
@@ -2992,12 +3031,7 @@ fn run_maintenance(
 ) -> Result<()> {
     let notmuch = config.notmuch_config.as_deref();
     match task {
-        Maintenance::Reindex { completed } => backend.reindex().with_context(|| {
-            completed.map_or_else(
-                || "Could not reindex mail".into(),
-                |completed| format!("{completed}, but reindexing failed"),
-            )
-        }),
+        Maintenance::Reindex => backend.reindex().context("Could not reindex mail"),
         Maintenance::Sync => {
             operations::run_mail_hook(&config.sync_command, notmuch).context("Mail sync failed")?;
             let _ = finished.try_send(WriteResult::MaintenanceReindexing);
@@ -3042,6 +3076,90 @@ fn send_mail(draft: &mut DraftSession, config: &Config, sent_copy: Folder) -> Re
         None
     };
     draft.submit(account, copy.as_deref())
+}
+
+fn write_draft(
+    task: DraftWrite,
+    draft: &mut DraftSession,
+    config: &Config,
+) -> Result<Option<anyhow::Error>> {
+    let folder = match task {
+        DraftWrite::Send(sent_copy) => {
+            send_mail(draft, config, sent_copy)?;
+            return Ok(None);
+        }
+        DraftWrite::Postpone(folder) => folder,
+    };
+    let save = || -> Result<PathBuf> {
+        let account = &config.accounts[draft.account];
+        let root = config.mail_root.as_ref().context("configure mail_root")?;
+        let name = account
+            .folder(folder)
+            .context("configure a Drafts folder")?;
+        draft.postpone(&folders::filing_destination(root, name, false)?)
+    };
+    match save() {
+        Ok(_) => Ok(None),
+        Err(error) if error.is::<operations::PublishedMaildirError>() => Ok(Some(error)),
+        Err(error) => Err(error).context("Could not save draft. Draft retained"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn postponing_hands_the_draft_to_the_writer_before_touching_maildir() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut config: Config = toml::from_str(
+            r#"
+            [[accounts]]
+            name = "Fixture"
+            address = "fixture@example.invalid"
+            inbox = "Inbox"
+            drafts = "Drafts"
+        "#,
+        )?;
+        config.mail_root = Some(root.path().to_owned());
+        config.notmuch_config = Some(root.path().join("unused-notmuch-config"));
+        let mut app = App::new(config, false, None)?;
+        app.loader.cancel();
+        app.pending = None;
+        let (writes, jobs) = channel::unbounded();
+        app.writes = writes;
+        let contents = "To: \nSubject: Pending draft\n\nDraft body\n";
+        app.draft = Some(DraftSession::new(0, contents.into()));
+        app.enter(Mode::Compose)?;
+
+        app.act(Action::Postpone {
+            folder: Folder::Drafts,
+            success: "Draft saved",
+        })?;
+        let MailWrite::WriteDraft { mut draft, task } = jobs.try_recv()? else {
+            anyhow::bail!("expected a queued draft write");
+        };
+        assert_eq!(draft.text, contents);
+        assert!(!root.path().join("Drafts").exists());
+        let Update::Continue(frame) = app.update(Input::Resize(120, 30)) else {
+            anyhow::bail!("resize stopped the terminal during save");
+        };
+        assert_eq!(frame.status, "Saving draft…");
+        app.act(Action::Back)?;
+        assert_eq!(app.mode, Mode::Index);
+        assert!(app.act(Action::Quit).is_err());
+
+        assert!(write_draft(task, &mut draft, &app.config)?.is_none());
+        app.write_finished(WriteResult::DraftWriteReindexing);
+        app.write_finished(WriteResult::DraftWritten {
+            indexed: Ok(()),
+            warning: None,
+        });
+        assert_eq!(app.mode, Mode::Index);
+        assert_eq!(app.frame().status, "Draft saved");
+        assert_eq!(fs::read_dir(root.path().join("Drafts/cur"))?.count(), 1);
+        Ok(())
+    }
 }
 
 fn scoped_messages(backend: &Backend, query: &str, thread: &str) -> Result<Vec<Message>> {

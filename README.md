@@ -21,6 +21,7 @@ python3 -B tests/calendar_preview_smoke.py target/debug/carta
 python3 -B tests/filing_smoke.py target/debug/carta
 python3 -B tests/index_refresh_smoke.py target/debug/carta
 python3 -B tests/triage_smoke.py target/debug/carta
+python3 -B tests/postpone_smoke.py target/debug/carta
 ```
 
 The terminal tests use disposable Maildirs. The Rust backend tests use the
@@ -120,7 +121,9 @@ a file, `x` to remove an attachment, `p` to postpone, and `y` to confirm sending
 After confirmation, delivery and Sent indexing run in the background. Press `q`
 from Compose to keep reading. Mail writes resume once delivery finishes, and
 Carta reports the result in the status line.
-Postponed drafts retain their attachments and are indexed in the background.
+Postponing saves the draft with its attachments and indexes it in the background.
+Press `q` to return to reading while the save runs. If saving fails before the
+file is written, Carta keeps the draft available to retry.
 Reply and forward use the physical account when it can be identified from the
 selected message. Open a physical account mailbox to choose the sender when a
 message has multiple copies.

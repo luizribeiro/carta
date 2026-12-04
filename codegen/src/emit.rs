@@ -477,9 +477,13 @@ fn validate_actions(actions: &[Action], views: &BTreeSet<&str>) -> Result<()> {
                 index + 1 == actions.len(),
                 "file messages must be the last action in a route"
             ),
-            Action::Reindex { .. } => ensure!(
+            Action::Reindex => ensure!(
                 index + 1 == actions.len(),
                 "reindex must be the last action in a route"
+            ),
+            Action::Postpone { .. } => ensure!(
+                index + 1 == actions.len(),
+                "postpone must be the last action in a route"
             ),
             Action::StageMove { .. } | Action::ToggleTag(..) | Action::ToggleUnread => ensure!(
                 index + 1 == actions.len(),
@@ -592,9 +596,9 @@ fn action_tokens(action: &Action) -> TokenStream {
             let id = unit(quote!(PromptId), id);
             quote!(Action::Prompt(#id))
         }
-        Action::Postpone(folder) => {
+        Action::Postpone { folder, success } => {
             let folder = unit(quote!(Folder), folder);
-            quote!(Action::Postpone(#folder))
+            quote!(Action::Postpone { folder: #folder, success: #success })
         }
         Action::Send { sent_copy, success } => {
             let folder = unit(quote!(Folder), sent_copy);
@@ -602,10 +606,6 @@ fn action_tokens(action: &Action) -> TokenStream {
         }
         Action::Status(message) => quote!(Action::Status(#message)),
         Action::Sync { idle_view } => quote!(Action::Sync { idle_view: #idle_view }),
-        Action::Reindex { completed } => {
-            let completed = completed.map_or(quote!(None), |message| quote!(Some(#message)));
-            quote!(Action::Reindex { completed: #completed })
-        }
         Action::FileMessages { skip_on_back } => {
             let skip_on_back = skip_on_back.map_or(quote!(None), |mode| {
                 let mode = unit(quote!(Mode), mode);
@@ -927,9 +927,16 @@ mod tests {
                 ][..],
                 "file messages",
             ),
+            (&[Action::Reindex, Action::Refresh][..], "reindex"),
             (
-                &[Action::Reindex { completed: None }, Action::Refresh][..],
-                "reindex",
+                &[
+                    Action::Postpone {
+                        folder: Folder::Drafts,
+                        success: "Draft saved",
+                    },
+                    Action::ClearDraft,
+                ][..],
+                "postpone",
             ),
             (
                 &[
@@ -957,27 +964,18 @@ mod tests {
     }
 
     #[test]
-    fn generates_the_optional_reindex_completion_message() {
+    fn generates_the_postpone_folder_and_success_message() {
         let binding = Binding {
-            actions: &[
-                Action::Back,
-                Action::Reindex {
-                    completed: Some("Draft saved"),
-                },
-            ],
+            actions: &[Action::Postpone {
+                folder: Folder::Drafts,
+                success: "Draft saved",
+            }],
             ..FIRST
         };
         let source = generate(&fixture(&screens(), &prompts(), &[binding])).unwrap();
-        assert!(source.contains("app.act(Action::Back)?"));
-        assert!(source.contains("app.after(|app|"));
-        assert!(source.contains("completed: Some(\"Draft saved\")"));
-
-        let binding = Binding {
-            actions: &[Action::Reindex { completed: None }],
-            ..binding
-        };
-        let source = generate(&fixture(&screens(), &prompts(), &[binding])).unwrap();
-        assert!(source.contains("app.act(Action::Reindex { completed: None })"));
+        let action = source.split_once("Action::Postpone {").unwrap().1;
+        assert!(action.contains("folder: Folder::Drafts"));
+        assert!(action.contains("success: \"Draft saved\""));
     }
 
     #[test]

@@ -569,12 +569,7 @@ pub const BINDINGS: &[Binding] = &[
         &[A::Sync { idle_view: "inbox" }],
         "Synchronize mail",
     ),
-    binding(
-        INDEX,
-        &[C('$')],
-        &[A::Reindex { completed: None }],
-        "Refresh mailbox",
-    ),
+    binding(INDEX, &[C('$')], &[A::Reindex], "Refresh mailbox"),
     compose_message(),
     binding(
         MAIL,
@@ -657,14 +652,10 @@ pub const BINDINGS: &[Binding] = &[
     binding(
         COMPOSE,
         &[C('p')],
-        &[
-            A::Postpone(Folder::Drafts),
-            A::ClearDraft,
-            A::Back,
-            A::Reindex {
-                completed: Some("Draft saved"),
-            },
-        ],
+        &[A::Postpone {
+            folder: Folder::Drafts,
+            success: "Draft saved",
+        }],
         "Save draft",
     ),
     binding(
