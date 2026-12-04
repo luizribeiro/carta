@@ -58,9 +58,11 @@ updates Notmuch.
 
 Copy [the example profile](examples/config.toml) to a local file and fill in the
 absolute Notmuch config and Maildir root, the folders relative to that root,
-and the transport for each account. Command arrays take an executable and its
-individual arguments. Use `~/` in the executable path for a helper installed in
-your home directory. Keep credentials in the tools' own configuration.
+and the transport for each account. Use `display_name` to give an account an
+editable sender name in new messages, replies, and forwards. Command arrays take
+an executable and its individual arguments. Use `~/` in the executable path for
+a helper installed in your home directory. Keep credentials in the tools' own
+configuration.
 Set the sync command to a noninteractive executable such as your existing
 `mailsync` wrapper. The sample uses `mbsync -a` with an existing mbsync
 configuration. The command should finish its Maildir updates before it exits.

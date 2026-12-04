@@ -13,6 +13,7 @@ browser_command = ["/absolute/path/to/.neomutt/scripts/open_in_browser.py"]
 [[accounts]]
 name = "Gmail"
 address = "primary@example.invalid"
+display_name = "Example Name"
 inbox = "gmail/INBOX"
 archive = "gmail/Archive"
 trash = "gmail/Trash"
@@ -25,6 +26,7 @@ copy_sent = false
 [[accounts]]
 name = "Second account"
 address = "secondary@example.invalid"
+display_name = "Example Name"
 inbox = "second/INBOX"
 archive = "second/Archive"
 trash = "second/Trash"

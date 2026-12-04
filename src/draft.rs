@@ -49,20 +49,18 @@ impl OutgoingAttachment {
     }
 }
 
-pub fn new_message(address: &str) -> String {
+pub fn new_message(sender: &Mailbox) -> String {
     static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
-    let address = crate::config::sender_address(address).ok();
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
     let pid = std::process::id();
     let sequence = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    let domain = address.as_ref().map_or("localhost", message_id_domain);
-    let from = address.as_ref().map_or("", AsRef::as_ref);
+    let domain = message_id_domain(&sender.email);
     format!(
-        "From: {from}\nTo: \nSubject: \nMessage-ID: <carta.{now:x}.{pid:x}.{sequence:x}@{domain}>\n\n"
+        "From: {sender}\nTo: \nSubject: \nMessage-ID: <carta.{now:x}.{pid:x}.{sequence:x}@{domain}>\n\n"
     )
 }
 
@@ -706,7 +704,7 @@ mod tests {
 
     #[test]
     fn editable_draft_has_stable_id_and_encodes_unicode() -> Result<()> {
-        let draft = new_message(ADDRESS)
+        let draft = new_message(&sender())
             .replace("To: ", "To: \"Dawson, Taylor\" <taylor@example.org>")
             .replace("Subject: ", "Subject: Suivi — café");
         let draft = format!("{draft}Merci pour le café!\n");
@@ -752,8 +750,8 @@ mod tests {
     fn named_sender_round_trips_and_is_the_default_for_a_missing_from() -> Result<()> {
         let mut sender = sender();
         sender.name = Some(r#"Élise, "Ops" \  Desk"#.into());
-        let without_from = "To: taylor@example.org\nSubject: Follow-up\n\nNote.\n";
-        let draft = format!("From: {sender}\n{without_from}");
+        let draft = new_message(&sender).replace("To: \n", "To: taylor@example.org\n");
+        let without_from = draft.split_once('\n').unwrap().1;
         for text in [&draft, without_from] {
             let encoded = prepare_with_attachments(text, &sender, &[])?;
             let message = mailparse::parse_mail(&encoded)?;

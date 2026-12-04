@@ -2408,20 +2408,26 @@ impl App {
             _ => Some(self.target_message()?),
         };
         let account = self.sender(rules, message.as_ref())?;
-        let address = &self.config.accounts[account].address;
+        let sender = || self.config.accounts[account].sender();
         let draft = match (source, message) {
-            (DraftSource::New, _) => DraftSession::new(account, crate::draft::new_message(address)),
+            (DraftSource::New, _) => {
+                DraftSession::new(account, crate::draft::new_message(&sender()?))
+            }
             (DraftSource::Stored(role), Some(message)) => {
                 self.stored_draft(message, account, role)?
             }
             (DraftSource::Reply { all }, Some(message)) => {
                 let duplicate = self.message_file(&message)?.map(|(index, _)| index);
                 let reply = self.backend.reply_duplicate(&message.id, all, duplicate)?;
-                DraftSession::new(account, set_from(&String::from_utf8(reply)?, address))
+                DraftSession::new(
+                    account,
+                    set_from(&String::from_utf8(reply)?, &sender()?.to_string()),
+                )
             }
             (DraftSource::Forward { introduction }, Some(message)) => {
                 let text = format!(
-                    "To: \nSubject: Fwd: {}\n\n{introduction}\nFrom: {}\n\n{}",
+                    "From: {}\nTo: \nSubject: Fwd: {}\n\n{introduction}\nFrom: {}\n\n{}",
+                    sender()?,
                     one_line(&message.subject),
                     one_line(&message.from),
                     message.body
@@ -3445,8 +3451,8 @@ fn account_owns(
     .any(|name| fs::canonicalize(root.join(name)).is_ok_and(|path| path == folder))
 }
 
-fn set_from(text: &str, address: &str) -> String {
-    let mut output = format!("From: {address}\n");
+fn set_from(text: &str, sender: &str) -> String {
+    let mut output = format!("From: {sender}\n");
     let mut skip = false;
     let mut headers = true;
     for line in text.split_inclusive('\n') {

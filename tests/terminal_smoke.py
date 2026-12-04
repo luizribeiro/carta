@@ -25,7 +25,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from email import policy
 from email.message import EmailMessage
-from email.parser import BytesParser
+from email.parser import BytesParser, Parser
 from email.utils import format_datetime
 
 
@@ -49,6 +49,7 @@ OUTBOUND_ATTACHMENT_NAME = "outbound fixture.bin"
 ATTACHMENT_BYTES = b"Carta\x00fixture\xff\r\n" + bytes(range(256))
 COMPOSE_SUBJECT = "Fixture edited subject"
 COMPOSE_BODY = "Fixture body edited outside Carta"
+ACCOUNT_DISPLAY_NAME = 'Élise, "Ops" \\ Desk'
 PRIVATE_ADDRESS = "private@example.test"
 DRAFT_SUBJECT = "Persisted fixture draft"
 DRAFT_BODY = "Original editable text from the Drafts Maildir"
@@ -97,6 +98,7 @@ def create_maildir(folder):
 def create_fixture(
     work, *, compose=False, archive=False, duplicate=False, projects=False, drafts=False,
     outbound=False, sync=False, trash=False, reader=False, send_mode=None, move_mode=None,
+    account_display_names=None,
 ):
     mail = work / "mail"
     accounts = {"one": "one@example.test", "two": "two@example.test"}
@@ -134,6 +136,9 @@ def create_fixture(
             f'[[accounts]]\nname = "{name}"\naddress = "{address}"\n'
             f'inbox = "{folder}"\n'
         )
+        if account_display_names and name in account_display_names:
+            display_name = json.dumps(account_display_names[name], ensure_ascii=False)
+            account += f"display_name = {display_name}\n"
         if compose:
             send = json.dumps([*commands["send"], name])
             account += f'send_command = {send}\nsent = "{name}/Sent"\n'
@@ -1722,10 +1727,12 @@ def exercise_navigation(terminal, open_key, work, env):
     terminal.expect(LEAVE_SCREEN, after=start)
 
 
-def expect_editor_return(terminal, start, *, subject=COMPOSE_SUBJECT, body=COMPOSE_BODY):
+def expect_editor_return(
+    terminal, start, *, subject=COMPOSE_SUBJECT, body=COMPOSE_BODY, account="one",
+):
     terminal.expect(
         LEAVE_SCREEN, EDITOR_MARKER, ENTER_SCREEN,
-        "Carta · Compose · one", subject, body,
+        f"Carta · Compose · {account}", subject, body,
         after=start,
     )
     leave = terminal.output.index(LEAVE_SCREEN, start)
@@ -1786,6 +1793,75 @@ def exercise_compose(terminal, work):
     start = len(terminal.output)
     terminal.send("q")
     terminal.expect(LEAVE_SCREEN, after=start)
+
+
+def exercise_account_display_name(terminal, work):
+    listing = "Carta · two · Inbox · 1 threads"
+    terminal.expect(ENTER_SCREEN, "Carta · Inbox · 2 threads")
+    start = len(terminal.output)
+    terminal.send("gP")
+    terminal.expect(listing, after=start)
+
+    editable_parser = Parser(policy=policy.default)
+    transport_parser = BytesParser(policy=policy.default)
+    for key, action, subject_prefix in (
+        ("c", "compose", ""),
+        ("r", "reply", "Re:"),
+        ("a", "reply-all", "Re:"),
+        ("f", "forward", "Fwd:"),
+    ):
+        start = len(terminal.output)
+        terminal.send(key)
+        expect_editor_return(terminal, start, account="two")
+        editable = (work / "editable.eml").read_text(encoding="utf-8")
+        draft = editable_parser.parsestr(editable, headersonly=True)
+        subject = str(draft["Subject"])
+        if not (subject.startswith(subject_prefix) if subject_prefix else subject == ""):
+            raise AssertionError(f"Unexpected {action} draft subject: {subject!r}")
+        verify_display_name(draft, f"editable {action}")
+
+        confirm_send(terminal, work, listing)
+        sent = transport_parser.parsebytes((work / "submitted.eml").read_bytes())
+        verify_display_name(sent, f"submitted {action}")
+        calls = work / "send-calls"
+        if calls.read_text().splitlines() != ["two"]:
+            raise AssertionError(f"{action} did not use the selected account's transport")
+        calls.unlink()
+
+    start = len(terminal.output)
+    terminal.send("q")
+    terminal.expect(LEAVE_SCREEN, after=start)
+
+
+def verify_display_name(message, context):
+    from_headers = message.get_all("From", [])
+    addresses = from_headers[0].addresses if len(from_headers) == 1 else ()
+    identities = [(address.display_name, address.addr_spec) for address in addresses]
+    if identities != [(ACCOUNT_DISPLAY_NAME, "two@example.test")]:
+        raise AssertionError(f"Unexpected From identity for {context}: {identities!r}")
+
+
+def create_display_name_fixture(work):
+    profile, env = create_fixture(
+        work, compose=True, account_display_names={"two": ACCOUNT_DISPLAY_NAME},
+    )
+    (work / "editor.py").write_text(
+        f'''import re
+from pathlib import Path
+import sys
+
+draft = Path(sys.argv[1])
+original = draft.read_bytes()
+Path("editable.eml").write_bytes(original)
+headers, _, body = original.decode("utf-8").partition("\\n\\n")
+headers = re.sub(r"(?im)^To:.*(?:\\n[ \\t].*)*", "To: fixture-recipient@example.test", headers)
+headers = re.sub(r"(?im)^Subject:.*(?:\\n[ \\t].*)*", "Subject: {COMPOSE_SUBJECT}", headers)
+draft.write_text(headers + "\\n\\n{COMPOSE_BODY}\\n\\n" + body, encoding="utf-8")
+print({EDITOR_MARKER!r}, flush=True)
+''',
+        encoding="utf-8",
+    )
+    return profile, env
 
 
 def begin_gated_send(terminal, work):
@@ -2239,7 +2315,7 @@ def main():
     )
     parser.add_argument(
         "--exercise-compose", action="store_true",
-        help="also check editor handoff, confirmation, and private Sent filing with a fake sender",
+        help="also check editor handoff, sender identity, confirmation, and private Sent filing",
     )
     parser.add_argument(
         "--exercise-archive", action="store_true",
@@ -2326,6 +2402,14 @@ def main():
                 writable=True,
             )
             verify_sent(work)
+        with tempfile.TemporaryDirectory(prefix="carta-smoke-display-name-") as directory:
+            work = Path(directory)
+            profile, env = create_display_name_fixture(work)
+            smoke(
+                binary, work, profile, env,
+                lambda terminal: exercise_account_display_name(terminal, work),
+                writable=True,
+            )
         for mode in ("success", "fail", "reindex-failure", "filing-retry"):
             with tempfile.TemporaryDirectory(prefix=f"carta-smoke-send-{mode}-") as directory:
                 work = Path(directory)

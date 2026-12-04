@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, ensure};
 use carta_codegen::Folder;
-use lettre::{Address, message::Mailbox};
+use lettre::message::Mailbox;
 use serde::Deserialize;
 use std::{
     collections::HashSet,
@@ -43,7 +43,12 @@ pub struct Account {
 
 impl Account {
     pub fn sender(&self) -> Result<Mailbox> {
-        let email = sender_address(&self.address)?;
+        let address = self.address.trim_matches([' ', '\t']);
+        ensure!(
+            !address.chars().any(char::is_control),
+            "invalid account email address"
+        );
+        let email = address.parse().context("invalid account email address")?;
         Ok(Mailbox::new(self.sender_name()?.map(str::to_owned), email))
     }
 
@@ -154,15 +159,6 @@ impl Config {
         }
         Ok(config)
     }
-}
-
-pub(crate) fn sender_address(address: &str) -> Result<Address> {
-    let address = address.trim_matches([' ', '\t']);
-    ensure!(
-        !address.chars().any(char::is_control),
-        "invalid account email address"
-    );
-    address.parse().context("invalid account email address")
 }
 
 fn expand_executable(command: &mut [String]) -> Result<()> {
