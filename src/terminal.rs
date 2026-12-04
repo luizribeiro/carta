@@ -1,7 +1,7 @@
 use iocraft::prelude::*;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use unicode_segmentation::UnicodeSegmentation;
+use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
 use unicode_width::UnicodeWidthStr;
 
 #[derive(Clone, Default)]
@@ -305,46 +305,126 @@ pub fn fit_cell(text: &str, width: u16) -> String {
 }
 
 pub fn wrap_line(line: &str, width: usize) -> Vec<String> {
-    if width == 0 {
-        return vec![String::new()];
+    let mut line = LogicalLine::new(line, width);
+    std::iter::from_fn(|| line.next_row(width)).collect()
+}
+
+pub struct WrappedText {
+    width: u16,
+    next_line: Option<usize>,
+    line: Option<LogicalLine>,
+    rows: Vec<String>,
+}
+
+impl WrappedText {
+    pub fn new(width: u16) -> Self {
+        Self {
+            width,
+            next_line: Some(0),
+            line: None,
+            rows: Vec::new(),
+        }
     }
-    let clean = clean_line(line);
-    let mut lines = Vec::new();
-    let mut output = String::new();
-    let mut column = 0;
-    for grapheme in clean.graphemes(true) {
-        if column == width && grapheme.width() != 0 {
-            lines.push(std::mem::take(&mut output));
-            column = 0;
+
+    pub fn width(&self) -> u16 {
+        self.width
+    }
+
+    /// Returns up to `needed` visual rows. Reuse the same text until replacing this cache.
+    pub fn through(&mut self, text: &str, needed: usize) -> &[String] {
+        let width = usize::from(self.width);
+        while self.rows.len() < needed {
+            if let Some(line) = &mut self.line
+                && let Some(row) = line.next_row(width)
+            {
+                self.rows.push(row);
+                if line.done {
+                    self.line = None;
+                }
+                continue;
+            }
+
+            let Some(start) = self.next_line.take() else {
+                break;
+            };
+            let tail = &text[start..];
+            let line = if let Some(end) = tail.find('\n') {
+                self.next_line = Some(start + end + 1);
+                &tail[..end]
+            } else {
+                tail
+            };
+            self.line = Some(LogicalLine::new(line, width));
         }
-        let cells = if grapheme == "\t" {
-            (8 - column % 8).min(width - column)
+        &self.rows[..self.rows.len().min(needed)]
+    }
+}
+
+struct LogicalLine {
+    clean: String,
+    cursor: GraphemeCursor,
+    next_byte: usize,
+    done: bool,
+}
+
+impl LogicalLine {
+    fn new(line: &str, width: usize) -> Self {
+        let clean = if width == 0 {
+            String::new()
         } else {
-            grapheme.width()
+            clean_line(line)
         };
-        if cells == 0 && column == 0 {
-            continue;
+        Self {
+            cursor: GraphemeCursor::new(0, clean.len(), true),
+            clean,
+            next_byte: 0,
+            done: false,
         }
-        if column + cells > width {
-            if column != 0 {
-                lines.push(std::mem::take(&mut output));
-                column = 0;
+    }
+
+    fn peek_grapheme(&mut self) -> Option<&str> {
+        if self.next_byte == self.cursor.cur_cursor() {
+            self.cursor
+                .next_boundary(&self.clean, 0)
+                .expect("full sanitized logical line")?;
+        }
+        Some(&self.clean[self.next_byte..self.cursor.cur_cursor()])
+    }
+
+    fn next_row(&mut self, width: usize) -> Option<String> {
+        if self.done {
+            return None;
+        }
+        let mut output = String::new();
+        let mut column = 0;
+        while let Some(grapheme) = self.peek_grapheme() {
+            let grapheme_width = grapheme.width();
+            if column == width && grapheme_width != 0 {
+                return Some(output);
+            }
+            let cells = if grapheme == "\t" {
+                (8 - column % 8).min(width - column)
+            } else {
+                grapheme_width
+            };
+            if cells > width - column && column != 0 {
+                return Some(output);
             }
             if cells > width {
                 output.push('�');
                 column = 1;
-                continue;
+            } else if grapheme == "\t" {
+                output.extend(std::iter::repeat_n(' ', cells));
+                column += cells;
+            } else if cells != 0 || column != 0 {
+                output.push_str(grapheme);
+                column += cells;
             }
+            self.next_byte = self.cursor.cur_cursor();
         }
-        if grapheme == "\t" {
-            output.extend(std::iter::repeat_n(' ', cells));
-        } else {
-            output.push_str(grapheme);
-        }
-        column += cells;
+        self.done = true;
+        Some(output)
     }
-    lines.push(output);
-    lines
 }
 
 pub fn content_width(width: u16, has_sidebar: bool) -> usize {
@@ -813,6 +893,45 @@ mod tests {
         assert_eq!(wrap_line("a\tb", 8), ["a       ", "b"]);
         assert_eq!(wrap_line("", 42), [""]);
         assert_eq!(wrap_line("日a", 1), ["�", "a"]);
+    }
+
+    #[test]
+    fn wraps_only_requested_rows_of_a_long_logical_line() {
+        let long = "日🇨🇦👩‍💻a\tCafe\u{301}\u{1b}".repeat(4096);
+        let text = format!("{long}\n\nLast\t行\n");
+        let mut cache = WrappedText::new(11);
+        assert_eq!(cache.width(), 11);
+        assert!(cache.through(&text, 0).is_empty());
+        assert_eq!(cache.next_line, Some(0));
+
+        assert_eq!(cache.through(&text, 2).len(), 2);
+        assert_eq!(cache.rows.len(), 2);
+        let line = cache.line.as_ref().unwrap();
+        assert!(line.next_byte < 128);
+        assert!(line.cursor.cur_cursor() < line.clean.len());
+
+        let expected: Vec<_> = text
+            .split('\n')
+            .flat_map(|line| wrap_line(line, 11))
+            .collect();
+        assert_eq!(cache.through(&text, 2), &expected[..2]);
+        assert_eq!(cache.through(&text, 217), &expected[..217]);
+        assert_eq!(cache.through(&text, 3), &expected[..3]);
+        assert_eq!(cache.rows.len(), 217);
+        assert_eq!(cache.through(&text, usize::MAX), expected);
+        assert!(cache.line.is_none());
+        assert_eq!(cache.next_line, None);
+    }
+
+    #[test]
+    fn incremental_wrap_preserves_empty_and_trailing_logical_lines() {
+        assert_eq!(WrappedText::new(5).through("", 4), [""]);
+        assert_eq!(WrappedText::new(5).through("\n\n", 5), ["", "", ""]);
+        assert_eq!(WrappedText::new(0).through("abc\n\n", 5), ["", "", ""]);
+        assert_eq!(
+            WrappedText::new(1).through("日e\u{301}\tX\n", 10),
+            ["�", "e\u{301}", " ", "X", ""]
+        );
     }
 
     #[test]

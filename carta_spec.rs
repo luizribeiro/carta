@@ -342,7 +342,10 @@ const fn binding(
         keys,
         actions,
         help,
-        repeat: matches!(actions, [A::Move(_) | A::Page(_)]),
+        repeat: matches!(
+            actions,
+            [A::Move(_) | A::Page(_)] | [A::Message(_), A::MarkRead]
+        ),
         alternative: None,
     }
 }

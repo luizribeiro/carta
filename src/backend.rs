@@ -89,6 +89,8 @@ struct ShowMessage {
     headers: Headers,
     tags: Vec<String>,
     filename: Vec<PathBuf>,
+    #[serde(default, rename = "match")]
+    matched: bool,
     #[serde(default)]
     timestamp: i64,
     #[serde(default)]
@@ -189,11 +191,24 @@ impl Backend {
     }
 
     pub fn thread(&self, query: &str) -> Result<Vec<Message>> {
+        self.show_thread(query, false)
+    }
+
+    pub fn thread_headers(&self, query: &str) -> Result<Vec<Message>> {
+        self.show_thread(query, true)
+    }
+
+    fn show_thread(&self, query: &str, headers_only: bool) -> Result<Vec<Message>> {
+        let body_option = if headers_only {
+            "--body=false"
+        } else {
+            "--include-html"
+        };
         let threads: Vec<Vec<ThreadNode>> =
-            self.json("show", &["--entire-thread=true", "--include-html"], query)?;
+            self.json("show", &["--entire-thread=true", body_option], query)?;
         let mut messages = Vec::new();
         for thread in threads {
-            collect_messages(thread, &mut messages);
+            collect_messages(thread, &mut messages, headers_only);
         }
         Ok(messages)
     }
@@ -380,7 +395,7 @@ impl Backend {
     fn run<'a>(&self, action: &str, args: impl IntoIterator<Item = &'a str>) -> Result<Vec<u8>> {
         let mut command = self.command(action, args);
         let result = match self.cancel.as_deref() {
-            Some(cancel) => cancellable_output(&mut command, cancel),
+            Some(cancel) => cancellable_output(command, cancel),
             None => command.output().map_err(Into::into),
         }
         .with_context(|| format!("run notmuch {action}"))?;
@@ -425,18 +440,14 @@ fn stream_search(
         .is_err_and(|error| error.is_syntax() || error.is_data())
     {
         let Some(status) = child.try_status()? else {
-            stop_search(&mut child)?;
+            stop_child(&mut child)?;
             return parsed.context("decode notmuch search JSON");
         };
-        Ok(status)
+        ensure!(!cancel.load(Ordering::Relaxed), "cancelled");
+        status
     } else {
-        wait_or_cancel(cancel, child.status())
+        wait_for_child(&mut child, cancel)?
     };
-    if cancel.load(Ordering::Relaxed) {
-        stop_search(&mut child)?;
-        bail!("cancelled");
-    }
-    let status = status.context("wait for search")?;
     if !status.success() {
         let mut output = Vec::new();
         stderr.rewind()?;
@@ -446,9 +457,18 @@ fn stream_search(
     parsed.context("decode notmuch search JSON")
 }
 
-fn stop_search(child: &mut smol::process::Child) -> Result<()> {
+fn wait_for_child(child: &mut smol::process::Child, cancel: &AtomicBool) -> Result<ExitStatus> {
+    let status = wait_or_cancel(cancel, child.status());
+    if cancel.load(Ordering::Relaxed) {
+        stop_child(child)?;
+        bail!("cancelled");
+    }
+    status.context("wait for command")
+}
+
+fn stop_child(child: &mut smol::process::Child) -> Result<()> {
     let _ = child.kill();
-    smol::block_on(child.status()).context("reap stopped search")?;
+    smol::block_on(child.status()).context("reap stopped command")?;
     Ok(())
 }
 
@@ -515,31 +535,17 @@ fn parse_streamed_rows(
     Ok(tail)
 }
 
-fn cancellable_output(command: &mut Command, cancel: &AtomicBool) -> Result<Output> {
+fn cancellable_output(command: Command, cancel: &AtomicBool) -> Result<Output> {
     ensure!(!cancel.load(Ordering::Relaxed), "cancelled");
     let mut stdout = tempfile::tempfile().context("allocate command stdout")?;
     let mut stderr = tempfile::tempfile().context("allocate command stderr")?;
-    let mut child = command
+    let mut child = smol::process::Command::from(command)
         .stdin(Stdio::null())
         .stdout(stdout.try_clone()?)
         .stderr(stderr.try_clone()?)
+        .kill_on_drop(true)
         .spawn()?;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if !cancel.load(Ordering::Relaxed) => {
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            result => {
-                // Reap the child even if it exits between the status check and the kill.
-                let _ = child.kill();
-                child.wait().context("reap cancelled command")?;
-                result?;
-                bail!("cancelled");
-            }
-        }
-    };
-    ensure!(!cancel.load(Ordering::Relaxed), "cancelled");
+    let status = wait_for_child(&mut child, cancel)?;
     let mut output = Output {
         status,
         stdout: Vec::new(),
@@ -571,12 +577,14 @@ fn tag_argument(direction: char, tag: &str) -> Result<String> {
     Ok(format!("{direction}{tag}"))
 }
 
-fn collect_messages(nodes: Vec<ThreadNode>, output: &mut Vec<Message>) {
+fn collect_messages(nodes: Vec<ThreadNode>, output: &mut Vec<Message>, matched_only: bool) {
     for ThreadNode(message, replies) in nodes {
-        if let Some(message) = message {
+        if let Some(message) = message
+            && (!matched_only || message.matched)
+        {
             output.push(message.into());
         }
-        collect_messages(replies, output);
+        collect_messages(replies, output, matched_only);
     }
 }
 
@@ -996,7 +1004,7 @@ mod tests {
         }, []]]]]]"#;
         let mut messages = Vec::new();
         for thread in serde_json::from_str::<Vec<Vec<ThreadNode>>>(json)? {
-            collect_messages(thread, &mut messages);
+            collect_messages(thread, &mut messages, false);
         }
         assert_eq!(
             messages,
@@ -1136,7 +1144,7 @@ mod tests {
                         "test",
                     ])
                     .arg(&started);
-                cancellable_output(&mut command, &cancel)
+                cancellable_output(command, &cancel)
             });
             let deadline = std::time::Instant::now() + Duration::from_secs(3);
             while !started.exists() && std::time::Instant::now() < deadline {
@@ -1359,7 +1367,10 @@ mod tests {
         let other_id = "other@example.invalid";
         fs::write(
             maildir.join("new").join("other"),
-            message.replace(&sample.id, other_id),
+            message.replace(&sample.id, other_id).replace(
+                "References: <parent@example.invalid>",
+                "References: <sample@example.invalid>",
+            ),
         )?;
         backend.reindex()?;
         for id in [sample.id.as_str(), other_id] {
@@ -1375,6 +1386,27 @@ mod tests {
         assert!(updated_tags.iter().any(|tag| tag == "retained"));
         assert!(!updated_tags.iter().any(|tag| tag == "staged"));
         assert_eq!(backend.message_tags(other_id)?, other_tags);
+        let light = backend.thread_headers(&rows[0].id)?;
+        assert_eq!(
+            light
+                .iter()
+                .map(|message| message.id.as_str())
+                .collect::<Vec<_>>(),
+            [sample.id.as_str(), other_id]
+        );
+        assert_eq!(light[0].files, files);
+        assert_eq!(light[0].tags, updated_tags);
+        assert_eq!(light[1].tags, other_tags);
+        let mut full = backend.thread(&rows[0].id)?;
+        assert!(full.iter().all(|message| !message.body.is_empty()));
+        for message in &mut full {
+            message.body.clear();
+            message.attachment_count = 0;
+        }
+        assert_eq!(light, full);
+        let scoped_query = format!("({}) AND tag:archived", rows[0].id);
+        assert_eq!(backend.thread_headers(&scoped_query)?, [light[0].clone()]);
+        assert_eq!(backend.thread(&scoped_query)?.len(), 2);
         Ok(())
     }
 }

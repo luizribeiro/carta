@@ -439,7 +439,9 @@ with source.open("rb") as incoming, target.open("xb") as received:
     return [sys.executable, str(hook), str(notmuch_config)]
 
 
-def watch_notmuch(work, env, *, delay_query=None, delay_show=None, hold_tag=None, stream_query=None):
+def watch_notmuch(
+    work, env, *, delay_query=None, delay_show=None, hold_tag=None, stream_query=None, hold_body=None,
+):
     real_notmuch = shutil.which("notmuch", path=env["PATH"])
     if real_notmuch is None:
         raise RuntimeError("notmuch is required for the PTY fixture")
@@ -460,12 +462,21 @@ arguments = sys.argv[1:]
 with open({str(log)!r}, "a", encoding="utf-8") as calls:
     calls.write(json.dumps(arguments) + "\\n")
 delayed = {{"search": {delay_query!r}, "show": {delay_show!r}}}
-if any(command in arguments and query in arguments for command, query in delayed.items()):
+if any(command in arguments and (
+    query in arguments or (command == "show" and query and arguments[-1].endswith(" AND " + query))
+) for command, query in delayed.items()):
     time.sleep(6)
 if "-unread" in arguments and {hold_tag!r} in arguments:
     released = Path({str(work / 'release-tag')!r})
     deadline = time.monotonic() + 8
     while not released.exists() and time.monotonic() < deadline:
+        time.sleep(0.02)
+if "show" in arguments and "--part=0" in arguments and {hold_body!r} in arguments:
+    released = Path({str(work / 'release-body')!r})
+    deadline = time.monotonic() + 8
+    while not released.exists():
+        if time.monotonic() >= deadline:
+            raise SystemExit("body fixture did not receive release marker")
         time.sleep(0.02)
 command = [{real_notmuch!r}, *arguments]
 if "search" in arguments and "--output=summary" in arguments and {stream_query!r} in arguments:
@@ -743,7 +754,10 @@ def exercise_reader_ui(terminal):
 
 def wait_notmuch_call(log, command, query, after):
     deadline = time.monotonic() + 3
-    while not any(command in call and query in call for call in notmuch_calls(log)[after:]):
+    while not any(
+        command in call and (query in call or (command == "show" and call[-1].endswith(" AND " + query)))
+        for call in notmuch_calls(log)[after:]
+    ):
         if time.monotonic() >= deadline:
             raise AssertionError(f"Carta did not launch {command} for {query!r} promptly")
         time.sleep(0.025)
@@ -975,6 +989,108 @@ def exercise_refresh(terminal, open_key, work, env, log):
     terminal.expect(LEAVE_SCREEN, after=start)
     if any("new" in call for call in notmuch_calls(log)):
         raise AssertionError("The timed refresh ran notmuch new")
+
+
+def exercise_responsive_reader(terminal, open_key, work, env, log):
+    first_query = 'id:"first@example.test"'
+    second_query = 'id:"second@example.test"'
+    second_id = "id:second@example.test"
+    loading = "Loading body…"
+    footer = "Loading message… · Esc cancels"
+    blocked = "Wait for the selected message to load or press Esc"
+    terminal.expect(ENTER_SCREEN, "Carta · Inbox · 2 threads", THREAD_SUBJECT)
+    terminal.send("j")
+    open_thread(terminal, open_key)
+    expect_count(env, "id:first@example.test AND tag:unread", 0)
+
+    calls = notmuch_calls(log)
+    thread_calls = [
+        call for call in calls
+        if "show" in call and "--entire-thread=true" in call
+    ]
+    if not thread_calls or any("--body=false" not in call for call in thread_calls):
+        raise AssertionError("Opening the thread fetched full bodies in its header query")
+    body_calls = [call for call in calls if "show" in call and "--part=0" in call]
+    if len(body_calls) != 1 or first_query not in body_calls[0]:
+        raise AssertionError(f"Opening the thread fetched unselected message bodies: {body_calls!r}")
+
+    begin = len(notmuch_calls(log))
+    start = len(terminal.output)
+    pending_start = start
+    terminal.send("n")
+    terminal.expect("Message 2/2", loading, footer, after=start, timeout=3)
+    wait_notmuch_call(log, "show", second_query, begin)
+
+    start = len(terminal.output)
+    terminal.resize(110, 27)
+    terminal.expect("Message 2/2", loading, footer, after=start, timeout=3)
+    if any(body.encode() in terminal.output[pending_start:] for body in (FIRST_BODY, SECOND_BODY)):
+        raise AssertionError("Carta painted a message body while the second body was pending")
+
+    before = set(notmuch_json(env, "tags", second_id))
+    start = len(terminal.output)
+    terminal.send("e")
+    terminal.expect(blocked, after=start, timeout=3)
+    start = len(terminal.output)
+    terminal.resize(106, 26)
+    terminal.expect("Message 2/2", loading, blocked, after=start, timeout=3)
+    if set(notmuch_json(env, "tags", second_id)) != before:
+        raise AssertionError("Triage mutated the second message while its body was pending")
+    stage = scoped_move_tag("two/Inbox", "to-archive")
+    expect_count(env, f"{second_id} AND tag:{stage}", 0)
+
+    start = len(terminal.output)
+    terminal.send("p")
+    terminal.expect("Message 1/2", FIRST_BODY, after=start, timeout=3)
+
+    begin = len(notmuch_calls(log))
+    start = len(terminal.output)
+    terminal.send("n")
+    terminal.expect("Message 2/2", loading, footer, after=start, timeout=3)
+    wait_notmuch_call(log, "show", second_query, begin)
+    if FIRST_BODY.encode() in terminal.output[start:]:
+        raise AssertionError("The second request repainted the first body")
+    start = len(terminal.output)
+    (work / "release-body").touch()
+    terminal.expect(SECOND_BODY, after=start, timeout=3)
+
+    return_to_index(terminal)
+    start = len(terminal.output)
+    terminal.send("q")
+    terminal.expect(LEAVE_SCREEN, after=start)
+
+
+def exercise_removed_reader_copy(terminal, open_key, work, env):
+    second = "id:second@example.test"
+    terminal.expect("Carta · Inbox · 2 threads", after=0)
+    start = len(terminal.output)
+    terminal.send("gP")
+    terminal.expect("Carta · two · Inbox · 1 threads", after=start)
+    start = len(terminal.output)
+    terminal.send(open_key)
+    terminal.expect("Message 1/2", SECOND_BODY, after=start)
+    expect_count(env, f"{second} AND tag:unread", 0)
+    start = len(terminal.output)
+    terminal.send("n")
+    terminal.expect("Message 2/2", "Later physical Inbox reply", after=start)
+    expect_count(env, "id:later-physical@example.test AND tag:unread", 0)
+
+    folder = work / "mail" / "two" / "Inbox"
+    local = next(Path(file) for file in notmuch_json(env, "files", second)
+                 if Path(file).parent.parent == folder)
+    local.unlink()
+    subprocess.run(["notmuch", "new", "--no-hooks"], env=env, cwd=work, check=True, capture_output=True, timeout=5)
+    subprocess.run(["notmuch", "tag", "+unread", "--", second], env=env, cwd=work, check=True, capture_output=True, timeout=5)
+
+    start = len(terminal.output)
+    terminal.send("p")
+    terminal.expect("message no longer has a file in the selected physical mailbox", after=start)
+    start = len(terminal.output)
+    terminal.resize(104, 25)
+    terminal.expect("Message 2/2", "Later physical Inbox reply", after=start)
+    expect_count(env, f"{second} AND tag:unread", 1)
+    terminal.send("qq")
+    terminal.expect(LEAVE_SCREEN, after=start)
 
 
 def exercise_background_read_mark(terminal, open_key, work, env, log):
@@ -1725,6 +1841,10 @@ def main():
         "--exercise-neomutt-drafts", action="store_true",
         help="also check opening, postponing, and submitting a NeoMutt multipart draft",
     )
+    parser.add_argument(
+        "--exercise-responsive-reader", action="store_true",
+        help="also check responsive reader navigation while Notmuch holds a selected body",
+    )
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
     with tempfile.TemporaryDirectory(prefix="carta-smoke-") as directory:
@@ -1887,6 +2007,29 @@ def main():
             smoke(
                 binary, work, profile, env,
                 lambda terminal: exercise_neomutt_drafts(terminal, args.open_key, work, source),
+                writable=True,
+            )
+    if args.exercise_responsive_reader:
+        with tempfile.TemporaryDirectory(prefix="carta-smoke-reader-load-") as directory:
+            work = Path(directory)
+            profile, env = create_fixture(work, archive=True)
+            launch_env, log = watch_notmuch(work, env, hold_body='id:"second@example.test"')
+            smoke(
+                binary, work, profile, launch_env,
+                lambda terminal: exercise_responsive_reader(terminal, args.open_key, work, env, log),
+                writable=True,
+            )
+        with tempfile.TemporaryDirectory(prefix="carta-smoke-removed-reader-copy-") as directory:
+            work = Path(directory)
+            profile, env = create_fixture(work, duplicate=True)
+            write_message(
+                work / "mail" / "two" / "Inbox", "later-physical", "two@example.test",
+                f"Re: {THREAD_SUBJECT}", 4, "Later physical Inbox reply", parent="first",
+            )
+            subprocess.run(["notmuch", "new", "--no-hooks"], env=env, cwd=work, check=True, capture_output=True, timeout=5)
+            smoke(
+                binary, work, profile, env,
+                lambda terminal: exercise_removed_reader_copy(terminal, args.open_key, work, env),
                 writable=True,
             )
     print("Carta PTY smoke test passed")

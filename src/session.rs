@@ -1,5 +1,5 @@
 use crate::{
-    app::{App, LoadedThread, MarkedRead},
+    app::{App, MarkedRead, ReaderResult},
     backend::Row,
     config::Config,
     loader::LoadResult,
@@ -12,7 +12,7 @@ use std::{thread, time::Duration};
 enum Event {
     Input(Input),
     Mailbox(LoadResult<Vec<Row>>),
-    Thread(LoadResult<LoadedThread>),
+    Reader(LoadResult<ReaderResult>),
     MarkedRead(MarkedRead),
     Closed,
 }
@@ -79,14 +79,14 @@ pub fn run(
 
 fn drive(mut app: App, inputs: Receiver<Input>, updates: Sender<Update>) -> App {
     let mailboxes = app.mailbox_results();
-    let threads = app.thread_results();
+    let readers = app.reader_results();
     let read_marks = app.read_mark_results();
     let _ = updates.try_send(Update::Continue(app.frame()));
     smol::block_on(async {
         loop {
             let input = async { inputs.recv().await.map_or(Event::Closed, Event::Input) };
             let mailbox = async { mailboxes.recv().await.map_or(Event::Closed, Event::Mailbox) };
-            let thread = async { threads.recv().await.map_or(Event::Closed, Event::Thread) };
+            let thread = async { readers.recv().await.map_or(Event::Closed, Event::Reader) };
             let mark = async {
                 read_marks
                     .recv()
@@ -97,7 +97,7 @@ fn drive(mut app: App, inputs: Receiver<Input>, updates: Sender<Update>) -> App 
             let update = match smol::future::race(input, background).await {
                 Event::Input(input) => app.update(input),
                 Event::Mailbox(result) => app.mailbox_loaded(result),
-                Event::Thread(result) => app.thread_loaded(result),
+                Event::Reader(result) => app.reader_loaded(result),
                 Event::MarkedRead(mark) => app.read_mark_finished(mark),
                 Event::Closed => break,
             };
