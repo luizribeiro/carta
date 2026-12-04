@@ -1,6 +1,7 @@
 notmuch_config = "/absolute/path/to/notmuch-config"
 mail_root = "/absolute/path/to/mail"
 editor = "nvim"
+refresh_seconds = 90
 
 # Set these to the commands you use on this machine. They run with the profile's
 # NOTMUCH_CONFIG. Carta reindexes after a successful command.

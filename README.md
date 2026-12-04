@@ -10,7 +10,7 @@ helpers.
 nix develop
 cargo build --locked
 cargo test --locked --workspace --features carta-codegen/emit
-python3 tests/terminal_smoke.py target/debug/carta --exercise-writes --exercise-compose --exercise-archive --exercise-move-safety --exercise-navigation --exercise-drafts --exercise-outbound-attachment --exercise-sync
+python3 tests/terminal_smoke.py target/debug/carta --exercise-writes --exercise-compose --exercise-archive --exercise-move-safety --exercise-navigation --exercise-drafts --exercise-outbound-attachment --exercise-sync --exercise-refresh
 ```
 
 The terminal test uses disposable Maildirs. The Rust backend tests use the
@@ -36,7 +36,11 @@ nix develop -c cargo run --locked -- --config examples/neomutt-reader.toml
 The reader profile uses `~/mail`, includes the account folders from the NeoMutt
 setup, and enables read-only mode. Confirm that `notmuch count '*'` finds mail on
 the machine before starting. `--check-config` checks the profile without opening
-the database.
+the database. The index refreshes from Notmuch every 90 seconds by default and
+keeps the selected thread. Set `refresh_seconds` in the profile to a different
+interval, or set it to zero to disable refresh. The timer reads the existing
+index, so mail delivered by a separate process appears after that process
+updates Notmuch.
 
 ## Configure a different mailbox
 
@@ -64,9 +68,12 @@ Notmuch query. Carta reads `$XDG_CONFIG_HOME/carta/config.toml` by default, with
 `~/.config/carta/config.toml` as the fallback.
 
 With writes enabled, `e`, `#`, and `!` stage archive, trash, and spam review.
-`A` applies explicit moves first and then runs the configured automatic move
-command. `Ctrl-R` runs the configured sync command. Use `l` from a physical
-mailbox to file one copy when multiple account inboxes contain the same message.
+Archive and trash marks name a physical Inbox. If a message appears in two
+account inboxes, open the intended account Inbox to stage its copy. `A` applies
+explicit moves first and then runs the configured automatic move command.
+`Ctrl-R` runs the configured sync command, and `l` files the selected copy
+directly. Carta still reads legacy archive and trash tags when only one account
+Inbox contains the message.
 `c` opens the external editor for a new message. In Compose, use `a` to attach
 a file, `x` to remove an attachment, `p` to postpone, and `y` to confirm sending.
 Postponed drafts retain their attachments. Reply and forward use the
