@@ -12,9 +12,29 @@ pub fn edit(editor: &str, path: &Path) -> Result<()> {
 }
 
 pub fn write_maildir(folder: &Path, bytes: &[u8], flags: &str) -> Result<PathBuf> {
-    let mut write = MaildirWrite::stage(folder, bytes, flags)?;
-    write.finish()?;
-    Ok(write.path)
+    MaildirWrite::stage(folder, bytes, flags)?.finish_draft()
+}
+
+#[derive(Debug)]
+pub(crate) struct PublishedMaildirError {
+    path: PathBuf,
+    source: anyhow::Error,
+}
+
+impl std::fmt::Display for PublishedMaildirError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "Message written to {:?}, but syncing it failed",
+            self.path
+        )
+    }
+}
+
+impl std::error::Error for PublishedMaildirError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.source.as_ref())
+    }
 }
 
 pub struct MaildirWrite {
@@ -63,6 +83,18 @@ impl MaildirWrite {
             }
         }
         sync_maildir(&self.folder, &self.path)
+    }
+
+    fn finish_draft(mut self) -> Result<PathBuf> {
+        match self.finish() {
+            Ok(()) => Ok(self.path),
+            Err(source) if self.staged.is_none() => Err(PublishedMaildirError {
+                path: self.path,
+                source,
+            }
+            .into()),
+            Err(error) => Err(error),
+        }
     }
 }
 
@@ -203,7 +235,10 @@ impl MaildirSource {
             .persist(&self.path)
             .map_err(|error| error.error)
             .context("replace original Maildir draft")?;
-        sync_maildir(folder, &self.path)?;
+        sync_maildir(folder, &self.path).map_err(|source| PublishedMaildirError {
+            path: self.path.clone(),
+            source,
+        })?;
         Ok(Some(self.path.clone()))
     }
 
@@ -945,6 +980,35 @@ mod tests {
             assert_eq!(fs::read(&path)?, b"Original");
             assert_eq!(fs::read_dir(outside)?.count(), before);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn draft_finish_retains_published_path_on_later_failure() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let folder = root.path().join("Drafts");
+        let write = MaildirWrite::stage(&folder, b"Unpublished", "DS")?;
+        let cur = folder.join("cur");
+        fs::rename(&cur, folder.join("pending"))?;
+        let error = write.finish_draft().unwrap_err();
+        assert!(error.downcast_ref::<PublishedMaildirError>().is_none());
+        assert_eq!(fs::read_dir(folder.join("pending"))?.count(), 0);
+        fs::rename(folder.join("pending"), &cur)?;
+
+        let mut write = MaildirWrite::stage(&folder, b"Published", "DS")?;
+        write.finish()?;
+        let path = write.path.clone();
+        fs::remove_dir(folder.join("tmp"))?;
+        let error = write.finish_draft().unwrap_err();
+        let published = error.downcast_ref::<PublishedMaildirError>().unwrap();
+        assert_eq!(published.path, path);
+        assert!(error.to_string().contains("but syncing it failed"));
+        assert!(error.chain().any(|cause| {
+            cause
+                .to_string()
+                .contains("inspect destination Maildir directory")
+        }));
+        assert_eq!(fs::read(path)?, b"Published");
         Ok(())
     }
 
