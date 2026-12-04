@@ -9,7 +9,7 @@ use crate::{
     operations,
     terminal::{
         self, Frame, Input, Pointer, PointerAction, PointerPane, SplitPane, SplitPlacement,
-        ThreadRows, Update, one_line,
+        ThreadRows, one_line,
     },
 };
 use anyhow::{Context, Result, ensure};
@@ -309,6 +309,14 @@ pub enum ReaderResult {
         height: u16,
     },
     MessageCommand(Vec<u8>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AppUpdate {
+    Keep,
+    Redraw,
+    Exit,
+    Suspend,
 }
 
 struct AttachmentPreview {
@@ -856,7 +864,7 @@ impl App {
         Ok(app)
     }
 
-    pub fn update(&mut self, input: Input) -> Update {
+    pub fn update(&mut self, input: Input) -> AppUpdate {
         let result = match input {
             Input::Resize(width, height) => {
                 self.width = width;
@@ -869,7 +877,7 @@ impl App {
                     || (matches!(event.action, PointerAction::Click(_))
                         && event.revision != self.revision) =>
             {
-                return Update::Keep;
+                return AppUpdate::Keep;
             }
             Input::Pointer(event) => self.handle_pointer(event),
             Input::Tick
@@ -894,14 +902,14 @@ impl App {
         self.terminal_update()
     }
 
-    fn terminal_update(&mut self) -> Update {
+    fn terminal_update(&mut self) -> AppUpdate {
         if self.quitting {
-            Update::Exit
+            AppUpdate::Exit
         } else if self.external.is_some() {
-            Update::Suspend
+            AppUpdate::Suspend
         } else {
             self.revision = self.revision.wrapping_add(1);
-            Update::Continue(self.frame())
+            AppUpdate::Redraw
         }
     }
 
@@ -909,9 +917,9 @@ impl App {
         self.loader.results()
     }
 
-    pub fn mailbox_loaded(&mut self, result: LoadResult<Vec<Row>>) -> Update {
+    pub fn mailbox_loaded(&mut self, result: LoadResult<Vec<Row>>) -> AppUpdate {
         if self.pending.as_ref().map(|request| request.ticket) != Some(result.ticket) {
-            return Update::Keep;
+            return AppUpdate::Keep;
         }
         let mut request = self.pending.take().expect("active mailbox request");
         let already_showing = matches!(request.output, MailboxOutput::Showing);
@@ -930,7 +938,7 @@ impl App {
                     self.write_notice = Some(notice.into());
                 }
                 if !redraw && notice.is_none() {
-                    return Update::Keep;
+                    return AppUpdate::Keep;
                 }
             }
             Err(error) => {
@@ -945,7 +953,7 @@ impl App {
             }
         }
         if already_showing {
-            Update::Continue(self.frame())
+            AppUpdate::Redraw
         } else {
             self.terminal_update()
         }
@@ -959,9 +967,12 @@ impl App {
         self.outgoing_files.results()
     }
 
-    pub fn outgoing_attachment_loaded(&mut self, result: LoadResult<OutgoingAttachment>) -> Update {
+    pub fn outgoing_attachment_loaded(
+        &mut self,
+        result: LoadResult<OutgoingAttachment>,
+    ) -> AppUpdate {
         if self.pending_attachment != Some(result.ticket) {
-            return Update::Keep;
+            return AppUpdate::Keep;
         }
         self.pending_attachment = None;
         let installed = result.result.and_then(|file| {
@@ -977,20 +988,20 @@ impl App {
         self.terminal_update()
     }
 
-    pub fn outgoing_attachment_worker_stopped(&mut self) -> Update {
+    pub fn outgoing_attachment_worker_stopped(&mut self) -> AppUpdate {
         if self.pending_attachment.take().is_none() {
-            return Update::Keep;
+            return AppUpdate::Keep;
         }
         self.resume(Err(anyhow::anyhow!("Outgoing attachment worker stopped")));
         self.terminal_update()
     }
 
-    pub fn reader_loaded(&mut self, result: LoadResult<ReaderResult>) -> Update {
+    pub fn reader_loaded(&mut self, result: LoadResult<ReaderResult>) -> AppUpdate {
         let Some(pending) = self.pending_read.as_ref() else {
-            return Update::Keep;
+            return AppUpdate::Keep;
         };
         if pending.ticket != result.ticket {
-            return Update::Keep;
+            return AppUpdate::Keep;
         }
         let mut pending = self.pending_read.take().expect("active reader request");
         let install = result.result.and_then(|loaded| match loaded {
@@ -1219,7 +1230,7 @@ impl App {
         self.write_results.clone()
     }
 
-    pub fn write_finished(&mut self, result: WriteResult) -> Update {
+    pub fn write_finished(&mut self, result: WriteResult) -> AppUpdate {
         match result {
             WriteResult::MarkedRead { id, result } => self.read_mark_finished(&id, result),
             WriteResult::TagsUpdated { changes, result } => self.tags_finished(changes, result),
@@ -2352,7 +2363,10 @@ impl App {
                     || self.pending_attachment.is_some()
             }
             Condition::SplitReader => {
-                self.mode == Mode::Pager && self.frame_shell().split.is_some()
+                self.mode == Mode::Pager
+                    && generated::screen(self.mode).1 == Content::Message
+                    && !self.showing_raw()
+                    && self.split_message("", Vec::new()).is_some()
             }
             Condition::AttachmentMime(mime) => self
                 .attachments
@@ -3672,10 +3686,8 @@ mod tests {
         };
         assert_eq!(draft.text, DRAFT_TEXT);
         assert!(!root.path().join("Drafts").exists());
-        let Update::Continue(frame) = app.update(Input::Resize(120, 30)) else {
-            anyhow::bail!("resize stopped the terminal during save");
-        };
-        assert_eq!(frame.status, "Saving draft…");
+        assert_eq!(app.update(Input::Resize(120, 30)), AppUpdate::Redraw);
+        assert_eq!(app.frame().status, "Saving draft…");
         app.act(Action::Back)?;
         assert_eq!(app.mode, Mode::Index);
         assert!(app.act(Action::Quit).is_err());
@@ -3711,10 +3723,11 @@ mod tests {
         app.apply_text(TextInput::AttachFile, input.clone())?;
         let cancelled_ticket = app.pending_attachment.unwrap();
         let first_read = observed.recv_timeout(timeout)?;
-        let Update::Continue(frame) = app.update(Input::Resize(120, 30)) else {
-            anyhow::bail!("resize stopped the terminal during attachment load");
-        };
-        assert_eq!(frame.status, "Loading outgoing attachment… · Esc cancels");
+        assert_eq!(app.update(Input::Resize(120, 30)), AppUpdate::Redraw);
+        assert_eq!(
+            app.frame().status,
+            "Loading outgoing attachment… · Esc cancels"
+        );
         assert!(app.act(Action::Prompt(PromptId::ConfirmSend)).is_err());
         assert!(app.act(Action::Prompt(PromptId::ConfirmDiscard)).is_err());
         assert!(
@@ -3752,7 +3765,7 @@ mod tests {
                 complete: true,
                 result: Ok(stale),
             }),
-            Update::Keep
+            AppUpdate::Keep
         ));
 
         release.send(())?;

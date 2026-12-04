@@ -1,5 +1,5 @@
 use crate::{
-    app::{App, ReaderResult, WriteResult},
+    app::{App, AppUpdate, ReaderResult, WriteResult},
     backend::Row,
     compose::OutgoingAttachment,
     config::Config,
@@ -38,7 +38,7 @@ pub fn run(
             App::frame,
         );
         let (input, events) = channel::unbounded();
-        let (output, updates) = channel::unbounded();
+        let (output, updates) = channel::bounded(1);
         let ready = resumed.take();
         let startup = initialization.take();
         let worker = thread::Builder::new()
@@ -52,7 +52,7 @@ pub fn run(
                 match app {
                     Ok(app) => Ok(drive(app, events, output)),
                     Err(error) => {
-                        let _ = output.try_send(Update::Exit);
+                        let _ = output.force_send(Update::Exit);
                         Err(error)
                     }
                 }
@@ -85,7 +85,7 @@ fn drive(mut app: App, inputs: Receiver<Input>, updates: Sender<Update>) -> App 
     let readers = app.reader_results();
     let mut attachments = Some(app.outgoing_attachment_results());
     let writes = app.write_results();
-    let _ = updates.try_send(Update::Continue(app.frame()));
+    let _ = updates.force_send(Update::Continue(app.frame()));
     smol::block_on(async {
         loop {
             let input = async { inputs.recv().await.map_or(Event::Closed, Event::Input) };
@@ -117,8 +117,14 @@ fn drive(mut app: App, inputs: Receiver<Input>, updates: Sender<Update>) -> App 
                 Event::Write(result) => app.write_finished(result),
                 Event::Closed => break,
             };
+            let update = match update {
+                AppUpdate::Keep => continue,
+                AppUpdate::Redraw => Update::Continue(app.frame()),
+                AppUpdate::Exit => Update::Exit,
+                AppUpdate::Suspend => Update::Suspend,
+            };
             let finished = matches!(update, Update::Exit | Update::Suspend);
-            if updates.try_send(update).is_err() || finished {
+            if updates.force_send(update).is_err() || finished {
                 break;
             }
         }
