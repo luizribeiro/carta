@@ -268,9 +268,21 @@ fn scroll_start(lines: usize, scroll: usize, rows: usize) -> usize {
 
 fn clean_line(line: &str) -> String {
     line.chars()
-        .filter(|ch| !ch.is_control() || *ch == '\t')
-        .filter(|ch| !matches!(ch, '\u{2028}' | '\u{2029}'))
+        .filter(|&ch| !strip_terminal_char(ch))
         .collect()
+}
+
+fn strip_terminal_char(ch: char) -> bool {
+    (ch.is_control() && ch != '\t') || matches!(ch, '\u{2028}' | '\u{2029}')
+}
+
+pub fn clean_body(text: &str) -> Option<String> {
+    let unsafe_char = |ch: char| ch != '\n' && strip_terminal_char(ch);
+    let start = text.find(unsafe_char)?;
+    let mut clean = String::with_capacity(text.len());
+    clean.push_str(&text[..start]);
+    clean.extend(text[start..].chars().filter(|&ch| !unsafe_char(ch)));
+    Some(clean)
 }
 
 fn clip_line(line: &str, width: usize) -> String {
@@ -305,23 +317,41 @@ pub fn fit_cell(text: &str, width: u16) -> String {
 }
 
 pub fn wrap_line(line: &str, width: usize) -> Vec<String> {
-    let mut line = LogicalLine::new(line, width);
-    std::iter::from_fn(|| line.next_row(width)).collect()
+    if width == 0 {
+        return vec![String::new()];
+    }
+    let text = clean_line(line);
+    let mut cursor = TextRows::new(&text);
+    std::iter::from_fn(|| cursor.next_row(&text, width)).collect()
 }
 
 pub struct WrappedText {
     width: u16,
-    next_line: Option<usize>,
-    line: Option<LogicalLine>,
+    source: WrapSource,
     rows: Vec<String>,
+}
+
+enum WrapSource {
+    Body(Option<TextRows>),
+    Raw(RawRows),
 }
 
 impl WrappedText {
     pub fn new(width: u16) -> Self {
         Self {
             width,
-            next_line: Some(0),
-            line: None,
+            source: WrapSource::Body(None),
+            rows: Vec::new(),
+        }
+    }
+
+    pub fn raw(width: u16) -> Self {
+        Self {
+            width,
+            source: WrapSource::Raw(RawRows {
+                next_line: Some(0),
+                current: None,
+            }),
             rows: Vec::new(),
         }
     }
@@ -330,74 +360,104 @@ impl WrappedText {
         self.width
     }
 
-    /// Returns up to `needed` visual rows. Reuse the same text until replacing this cache.
+    /// Reuse the same text until replacing this cache. Non-raw text must be terminal-safe.
     pub fn through(&mut self, text: &str, needed: usize) -> &[String] {
-        let width = usize::from(self.width);
-        while self.rows.len() < needed {
-            if let Some(line) = &mut self.line
-                && let Some(row) = line.next_row(width)
-            {
-                self.rows.push(row);
-                if line.done {
-                    self.line = None;
+        if self.rows.len() < needed {
+            let width = usize::from(self.width);
+            let needed = needed - self.rows.len();
+            match &mut self.source {
+                WrapSource::Body(cursor) => {
+                    let cursor = cursor.get_or_insert_with(|| TextRows::new(text));
+                    self.rows
+                        .extend(std::iter::from_fn(|| cursor.next_row(text, width)).take(needed));
                 }
-                continue;
+                WrapSource::Raw(raw) => self
+                    .rows
+                    .extend(std::iter::from_fn(|| raw.next_row(text, width)).take(needed)),
             }
-
-            let Some(start) = self.next_line.take() else {
-                break;
-            };
-            let tail = &text[start..];
-            let line = if let Some(end) = tail.find('\n') {
-                self.next_line = Some(start + end + 1);
-                &tail[..end]
-            } else {
-                tail
-            };
-            self.line = Some(LogicalLine::new(line, width));
         }
         &self.rows[..self.rows.len().min(needed)]
     }
 }
 
-struct LogicalLine {
-    clean: String,
+struct RawRows {
+    next_line: Option<usize>,
+    current: Option<(String, TextRows)>,
+}
+
+impl RawRows {
+    fn next_row(&mut self, text: &str, width: usize) -> Option<String> {
+        if let Some((line, cursor)) = &mut self.current
+            && let Some(row) = cursor.next_row(line, width)
+        {
+            if cursor.done {
+                self.current = None;
+            }
+            return Some(row);
+        }
+        let start = self.next_line.take()?;
+        let tail = &text[start..];
+        let line = if let Some((line, _)) = tail.split_once('\n') {
+            self.next_line = Some(start + line.len() + 1);
+            line
+        } else {
+            tail
+        };
+        let line = if width == 0 {
+            String::new()
+        } else {
+            clean_line(line)
+        };
+        let mut cursor = TextRows::new(&line);
+        let row = cursor.next_row(&line, width);
+        self.current = (!cursor.done).then_some((line, cursor));
+        row
+    }
+}
+
+struct TextRows {
     cursor: GraphemeCursor,
     next_byte: usize,
     done: bool,
 }
 
-impl LogicalLine {
-    fn new(line: &str, width: usize) -> Self {
-        let clean = if width == 0 {
-            String::new()
-        } else {
-            clean_line(line)
-        };
+impl TextRows {
+    fn new(text: &str) -> Self {
         Self {
-            cursor: GraphemeCursor::new(0, clean.len(), true),
-            clean,
+            cursor: GraphemeCursor::new(0, text.len(), true),
             next_byte: 0,
             done: false,
         }
     }
 
-    fn peek_grapheme(&mut self) -> Option<&str> {
+    fn peek_grapheme<'a>(&mut self, text: &'a str) -> Option<&'a str> {
         if self.next_byte == self.cursor.cur_cursor() {
             self.cursor
-                .next_boundary(&self.clean, 0)
-                .expect("full sanitized logical line")?;
+                .next_boundary(text, 0)
+                .expect("full sanitized text")?;
         }
-        Some(&self.clean[self.next_byte..self.cursor.cur_cursor()])
+        Some(&text[self.next_byte..self.cursor.cur_cursor()])
     }
 
-    fn next_row(&mut self, width: usize) -> Option<String> {
+    fn next_row(&mut self, text: &str, width: usize) -> Option<String> {
         if self.done {
             return None;
         }
+        if width == 0 {
+            if let Some(end) = text[self.next_byte..].find('\n') {
+                self.next_byte += end + 1;
+            } else {
+                self.done = true;
+            }
+            return Some(String::new());
+        }
         let mut output = String::new();
         let mut column = 0;
-        while let Some(grapheme) = self.peek_grapheme() {
+        while let Some(grapheme) = self.peek_grapheme(text) {
+            if grapheme == "\n" {
+                self.next_byte = self.cursor.cur_cursor();
+                return Some(output);
+            }
             let grapheme_width = grapheme.width();
             if column == width && grapheme_width != 0 {
                 return Some(output);
@@ -899,28 +959,33 @@ mod tests {
     fn wraps_only_requested_rows_of_a_long_logical_line() {
         let long = "日🇨🇦👩‍💻a\tCafe\u{301}\u{1b}".repeat(4096);
         let text = format!("{long}\n\nLast\t行\n");
+        let clean = clean_body(&text).unwrap();
         let mut cache = WrappedText::new(11);
         assert_eq!(cache.width(), 11);
-        assert!(cache.through(&text, 0).is_empty());
-        assert_eq!(cache.next_line, Some(0));
+        assert!(cache.through(&clean, 0).is_empty());
+        assert!(matches!(cache.source, WrapSource::Body(None)));
 
-        assert_eq!(cache.through(&text, 2).len(), 2);
+        assert_eq!(cache.through(&clean, 2).len(), 2);
         assert_eq!(cache.rows.len(), 2);
-        let line = cache.line.as_ref().unwrap();
-        assert!(line.next_byte < 128);
-        assert!(line.cursor.cur_cursor() < line.clean.len());
+        let WrapSource::Body(Some(cursor)) = &cache.source else {
+            panic!("body cursor")
+        };
+        assert!(cursor.next_byte < 128);
+        assert!(cursor.cursor.cur_cursor() < 128);
 
         let expected: Vec<_> = text
             .split('\n')
             .flat_map(|line| wrap_line(line, 11))
             .collect();
-        assert_eq!(cache.through(&text, 2), &expected[..2]);
-        assert_eq!(cache.through(&text, 217), &expected[..217]);
-        assert_eq!(cache.through(&text, 3), &expected[..3]);
+        assert_eq!(cache.through(&clean, 2), &expected[..2]);
+        assert_eq!(cache.through(&clean, 217), &expected[..217]);
+        assert_eq!(cache.through(&clean, 3), &expected[..3]);
         assert_eq!(cache.rows.len(), 217);
-        assert_eq!(cache.through(&text, usize::MAX), expected);
-        assert!(cache.line.is_none());
-        assert_eq!(cache.next_line, None);
+        assert_eq!(cache.through(&clean, usize::MAX), expected);
+        assert!(matches!(
+            cache.source,
+            WrapSource::Body(Some(TextRows { done: true, .. }))
+        ));
     }
 
     #[test]
@@ -932,6 +997,17 @@ mod tests {
             WrappedText::new(1).through("日e\u{301}\tX\n", 10),
             ["�", "e\u{301}", " ", "X", ""]
         );
+        assert_eq!(WrappedText::new(2).through("ab\ncd", 5), ["ab", "cd"]);
+        assert_eq!(clean_body("ab\t\n日"), None);
+        assert_eq!(
+            clean_body("a\u{1b}\r\nb\u{2028}\t").as_deref(),
+            Some("a\nb\t")
+        );
+        let input = "ab\r\ne\u{301}\u{1b}f\r\n";
+        let clean = clean_body(input).unwrap();
+        let expected = ["ab", "e\u{301}f", ""];
+        assert_eq!(WrappedText::new(2).through(&clean, 10), expected);
+        assert_eq!(WrappedText::raw(2).through(input, 10), expected);
     }
 
     #[test]

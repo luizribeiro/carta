@@ -20,7 +20,7 @@ use iocraft::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use smol::channel::{self, Receiver, Sender};
 use std::{
     cell::RefCell,
-    collections::{BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     fs,
     path::PathBuf,
     sync::Arc,
@@ -102,7 +102,10 @@ pub struct ThreadHeaders {
 
 pub enum ReaderResult {
     Headers(ThreadHeaders),
-    Message(Message),
+    Body {
+        message: Message,
+        cleaned: Option<String>,
+    },
 }
 
 enum MailWrite {
@@ -186,7 +189,7 @@ pub struct App {
     rows_complete: bool,
     selected: usize,
     messages: Vec<Message>,
-    decoded_messages: BTreeSet<usize>,
+    decoded_messages: BTreeMap<usize, Option<String>>,
     attachments: Vec<Attachment>,
     attachment: usize,
     links: Vec<String>,
@@ -236,8 +239,9 @@ impl App {
                     read_thread_headers(&backend, request).map(ReaderResult::Headers)
                 }
                 ReadRequest::Message { view, id, files } => {
-                    read_body(&backend, &reader_config, &view, &id, &files)
-                        .map(ReaderResult::Message)
+                    let message = read_body(&backend, &reader_config, &view, &id, &files)?;
+                    let cleaned = terminal::clean_body(&message.body);
+                    Ok(ReaderResult::Body { message, cleaned })
                 }
             }
         });
@@ -314,7 +318,7 @@ impl App {
             rows_complete: true,
             selected: 0,
             messages: Vec::new(),
-            decoded_messages: BTreeSet::new(),
+            decoded_messages: BTreeMap::new(),
             attachments: Vec::new(),
             attachment: 0,
             links: Vec::new(),
@@ -450,8 +454,8 @@ impl App {
                 pending.ticket = self.preview_thread(thread, headers)?;
                 Ok(false)
             }
-            ReaderResult::Message(message) => {
-                self.install_message(&mut pending.target, message)?;
+            ReaderResult::Body { message, cleaned } => {
+                self.install_message(&mut pending.target, message, cleaned)?;
                 Ok(true)
             }
         });
@@ -483,7 +487,12 @@ impl App {
         Ok(ticket)
     }
 
-    fn install_message(&mut self, target: &mut ReadTarget, message: Message) -> Result<()> {
+    fn install_message(
+        &mut self,
+        target: &mut ReadTarget,
+        message: Message,
+        cleaned: Option<String>,
+    ) -> Result<()> {
         match target {
             ReadTarget::Thread(target) => {
                 let row = target
@@ -501,7 +510,7 @@ impl App {
                 *current = message;
                 self.selected = row;
                 self.messages = preview.messages;
-                self.decoded_messages = BTreeSet::from([preview.selected]);
+                self.decoded_messages = BTreeMap::from([(preview.selected, cleaned)]);
                 self.select_message(preview.selected);
             }
             ReadTarget::Message { position, id } => {
@@ -514,7 +523,7 @@ impl App {
                     "selected message changed while loading"
                 );
                 *current = message;
-                self.decoded_messages.insert(*position);
+                self.decoded_messages.insert(*position, cleaned);
                 self.select_message(*position);
             }
         }
@@ -1488,7 +1497,9 @@ impl App {
                 "Last message"
             })?;
         let message = &messages[position];
-        if !staging_thread && self.decoded_messages.contains(&position) && message.files.len() <= 1
+        if !staging_thread
+            && self.decoded_messages.contains_key(&position)
+            && message.files.len() <= 1
         {
             self.cancel_read();
             self.select_message(position);
@@ -1993,15 +2004,19 @@ impl App {
 
     fn wrapped_body<T>(&self, width: u16, needed: usize, read: impl FnOnce(&[String]) -> T) -> T {
         let Some(text) = self.raw_pager.as_deref().or_else(|| {
-            self.current_message()
-                .ok()
-                .map(|message| message.body.as_str())
+            let message = self.messages.get(self.message)?;
+            let cleaned = self.decoded_messages.get(&self.message)?.as_deref();
+            Some(cleaned.unwrap_or(&message.body))
         }) else {
             return read(&[]);
         };
         let mut cache = self.wrapped_message.borrow_mut();
         if cache.as_ref().is_none_or(|body| body.width() != width) {
-            *cache = Some(terminal::WrappedText::new(width));
+            *cache = Some(if self.raw_pager.is_some() {
+                terminal::WrappedText::raw(width)
+            } else {
+                terminal::WrappedText::new(width)
+            });
         }
         let lines = cache.as_mut().expect("wrapped body").through(text, needed);
         read(lines)
