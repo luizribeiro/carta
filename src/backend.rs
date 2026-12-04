@@ -256,8 +256,9 @@ impl Backend {
         self.run("show", ["--format=raw", "--", &message_query(id)?])
     }
 
-    pub fn attachments(&self, id: &str, duplicate: Option<usize>) -> Result<Vec<Attachment>> {
-        let message = self.show_message(id, duplicate, &[])?;
+    pub fn attachments(&self, id: &str, copy: Option<(usize, &Path)>) -> Result<Vec<Attachment>> {
+        let message = self.show_message(id, copy.map(|(index, _)| index), &[])?;
+        check_message_copy(&message.filename, copy, "listing attachments")?;
         let mut attachments = Vec::new();
         visit_attachments(&message.body, &mut |part| {
             attachments.push(part.to_attachment())
@@ -271,8 +272,9 @@ impl Backend {
             .into())
     }
 
-    pub fn links(&self, id: &str, duplicate: Option<usize>) -> Result<Vec<String>> {
-        let message = self.show_message(id, duplicate, &["--include-html"])?;
+    pub fn links(&self, id: &str, copy: Option<(usize, &Path)>) -> Result<Vec<String>> {
+        let message = self.show_message(id, copy.map(|(index, _)| index), &["--include-html"])?;
+        check_message_copy(&message.filename, copy, "listing links")?;
         let mut links = LinkList::default();
         for part in message.body {
             links.collect(part);
@@ -307,17 +309,8 @@ impl Backend {
         part: usize,
     ) -> Result<Vec<u8>> {
         let duplicate = copy.map(|(index, _)| index);
-        let check_copy = |files: &[PathBuf]| -> Result<()> {
-            if let Some((index, path)) = copy {
-                ensure!(
-                    files.get(index).map(PathBuf::as_path) == Some(path),
-                    "selected message copy changed while reading attachment"
-                );
-            }
-            Ok(())
-        };
         let message = self.show_message(id, duplicate, &[])?;
-        check_copy(&message.filename)?;
+        check_message_copy(&message.filename, copy, "reading attachment")?;
         let mut found = false;
         visit_attachments(&message.body, &mut |attachment| {
             found |= attachment.number == part
@@ -331,7 +324,7 @@ impl Backend {
         args.extend(["--", &query]);
         let bytes = self.run("show", args)?;
         if copy.is_some() {
-            check_copy(&self.message_files(id)?)?;
+            check_message_copy(&self.message_files(id)?, copy, "reading attachment")?;
         }
         Ok(bytes)
     }
@@ -577,6 +570,20 @@ fn cancellable_output(command: Command, cancel: &Cancellation) -> Result<Output>
 fn message_query(id: &str) -> Result<String> {
     ensure!(!id.is_empty(), "message ID is empty");
     Ok(format!("id:\"{}\"", id.replace('"', "\"\"")))
+}
+
+fn check_message_copy(
+    files: &[PathBuf],
+    copy: Option<(usize, &Path)>,
+    operation: &str,
+) -> Result<()> {
+    if let Some((index, path)) = copy {
+        ensure!(
+            files.get(index).map(PathBuf::as_path) == Some(path),
+            "selected message copy changed while {operation}"
+        );
+    }
+    Ok(())
 }
 
 fn duplicate_option(duplicate: Option<usize>) -> Result<Option<String>> {
@@ -1350,28 +1357,44 @@ mod tests {
             String::from_utf8(backend.reply_duplicate(&sample.id, true, Some(index))?)?;
         assert!(copy_reply.contains("> Plain (https://second.example.invalid/topic_(example))."));
         assert!(!copy_reply.contains("Café"));
+        let original_copy = Some((1 - index, files[1 - index].as_path()));
+        let attachment_copy = Some((index, duplicate.as_path()));
+        let mismatched_copy = Some((index, files[1 - index].as_path()));
         assert_eq!(
-            backend.links(&sample.id, Some(1 - index))?,
+            backend.links(&sample.id, original_copy)?,
             ["https://first.example.invalid/view?one=1&two=2"]
         );
         assert_eq!(
-            backend.links(&sample.id, Some(index))?,
+            backend.links(&sample.id, attachment_copy)?,
             [
                 "https://second.example.invalid/topic_(example)",
                 "https://third.example.invalid/?x=1&y=2",
             ]
         );
         assert_eq!(
+            backend
+                .links(&sample.id, mismatched_copy)
+                .unwrap_err()
+                .to_string(),
+            "selected message copy changed while listing links"
+        );
+        assert_eq!(
             backend.message(&sample.id, None)?,
             backend.message(&sample.id, Some(0))?
         );
-        assert!(backend.attachments(&sample.id, Some(1 - index))?.is_empty());
-        let attachments = backend.attachments(&sample.id, Some(index))?;
+        assert!(backend.attachments(&sample.id, original_copy)?.is_empty());
+        let attachments = backend.attachments(&sample.id, attachment_copy)?;
         assert_eq!(attachments.len(), 3);
         assert_eq!(attachments[0].name, "part-5.ics");
         assert_eq!(attachments[1].name, "test.bin");
         assert_eq!(attachments[2].name, "empty.txt");
-        let attachment_copy = Some((index, duplicate.as_path()));
+        assert_eq!(
+            backend
+                .attachments(&sample.id, mismatched_copy)
+                .unwrap_err()
+                .to_string(),
+            "selected message copy changed while listing attachments"
+        );
         assert_eq!(backend.attachment(&sample.id, attachment_copy, 6)?, [1, 2]);
         assert!(
             backend
@@ -1381,12 +1404,16 @@ mod tests {
         assert!(backend.attachment(&sample.id, attachment_copy, 4).is_err());
         assert_eq!(
             backend
-                .attachment(&sample.id, Some((index, files[1 - index].as_path())), 6)
+                .attachment(&sample.id, mismatched_copy, 6)
                 .unwrap_err()
                 .to_string(),
             "selected message copy changed while reading attachment"
         );
-        assert!(backend.attachments(&sample.id, Some(2)).is_err());
+        assert!(
+            backend
+                .attachments(&sample.id, Some((2, duplicate.as_path())))
+                .is_err()
+        );
 
         let other_id = "other@example.invalid";
         fs::write(

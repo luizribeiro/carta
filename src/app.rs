@@ -1375,8 +1375,9 @@ impl App {
             Action::ToggleUnread => self.queue_triage(TagOperation::Unread)?,
             Action::Attachments => {
                 let message = self.current_message()?;
-                let duplicate = self.message_file(message)?.map(|(index, _)| index);
-                self.attachments = self.backend.attachments(&message.id, duplicate)?;
+                let file = self.message_file(message)?;
+                let copy = file.as_ref().map(|(index, path)| (*index, path.as_path()));
+                self.attachments = self.backend.attachments(&message.id, copy)?;
                 self.attachment = 0;
             }
             Action::OpenAttachment => {
@@ -1392,8 +1393,9 @@ impl App {
             }
             Action::ShowLinks => {
                 let message = self.target_message()?;
-                let duplicate = self.message_file(&message)?.map(|(index, _)| index);
-                self.links = self.backend.links(&message.id, duplicate)?;
+                let file = self.message_file(&message)?;
+                let copy = file.as_ref().map(|(index, path)| (*index, path.as_path()));
+                self.links = self.backend.links(&message.id, copy)?;
                 self.link = 0;
                 if self.links.is_empty() {
                     self.status = "No links found".into();
