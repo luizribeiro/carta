@@ -4,6 +4,7 @@ use std::{
     fs,
     io::{self, Read, Write},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 use tempfile::TempDir;
 
@@ -11,9 +12,9 @@ pub use crate::draft::OutgoingAttachment;
 
 pub struct DraftSession {
     pub account: usize,
-    pub text: String,
+    pub text: Arc<String>,
     submission: Submission,
-    source: Option<operations::MaildirSource>,
+    source: Option<Arc<operations::MaildirSource>>,
     attachments: Vec<OutgoingAttachment>,
 }
 
@@ -35,6 +36,34 @@ enum SentCopy {
 enum Recovery {
     Created(PathBuf),
     Existing(PathBuf),
+}
+
+pub struct EditorPreparation {
+    editor: String,
+    text: Arc<String>,
+    source: Option<Arc<operations::MaildirSource>>,
+}
+
+impl EditorPreparation {
+    pub fn stage(self) -> Result<EditorJob> {
+        ensure_source_editable(self.source.as_deref())?;
+        let mut builder = tempfile::Builder::new();
+        builder.prefix("carta-editor-");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            builder.permissions(fs::Permissions::from_mode(0o700));
+        }
+        let directory = builder
+            .tempdir()
+            .context("create private editor directory")?;
+        fs::write(directory.path().join("draft.eml"), self.text.as_bytes())
+            .context("write editor buffer")?;
+        Ok(EditorJob {
+            editor: self.editor,
+            directory,
+        })
+    }
 }
 
 pub struct EditorJob {
@@ -64,7 +93,7 @@ impl DraftSession {
     pub fn new(account: usize, text: String) -> Self {
         Self {
             account,
-            text,
+            text: Arc::new(text),
             submission: Submission::Editing,
             source: None,
             attachments: Vec::new(),
@@ -72,7 +101,7 @@ impl DraftSession {
     }
 
     pub fn with_source(mut self, source: operations::MaildirSource) -> Self {
-        self.source = Some(source);
+        self.source = Some(Arc::new(source));
         self
     }
 
@@ -128,37 +157,26 @@ impl DraftSession {
         Ok(())
     }
 
-    pub fn editor_job(&self, editor: String) -> Result<EditorJob> {
-        self.ensure_editable()?;
-        let mut builder = tempfile::Builder::new();
-        builder.prefix("carta-editor-");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            builder.permissions(fs::Permissions::from_mode(0o700));
-        }
-        let directory = builder
-            .tempdir()
-            .context("create private editor directory")?;
-        fs::write(directory.path().join("draft.eml"), self.text.as_bytes())
-            .context("write editor buffer")?;
-        Ok(EditorJob { editor, directory })
+    pub fn editor_preparation(&self, editor: String) -> Result<EditorPreparation> {
+        self.ensure_editing()?;
+        Ok(EditorPreparation {
+            editor,
+            text: self.text.clone(),
+            source: self.source.clone(),
+        })
     }
 
-    pub fn ensure_editable(&self) -> Result<()> {
+    fn ensure_editing(&self) -> Result<()> {
         ensure!(
             matches!(self.submission, Submission::Editing),
             "submission already attempted"
         );
-        if let Some(source) = &self.source {
-            let path = draft_recovery_path(&recovery_directory()?, source)?;
-            match fs::symlink_metadata(&path) {
-                Ok(_) => return unknown_submission(&path),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error).context("check for an unresolved submission"),
-            }
-        }
         Ok(())
+    }
+
+    pub fn ensure_editable(&self) -> Result<()> {
+        self.ensure_editing()?;
+        ensure_source_editable(self.source.as_deref())
     }
 
     pub fn finish_accepted(&mut self) -> Result<bool> {
@@ -348,6 +366,18 @@ fn unknown_submission(path: &Path) -> Result<()> {
         "submission outcome is unknown. Verify delivery before retrying. Recovery: {}",
         path.display()
     )
+}
+
+fn ensure_source_editable(source: Option<&operations::MaildirSource>) -> Result<()> {
+    if let Some(source) = source {
+        let path = draft_recovery_path(&recovery_directory()?, source)?;
+        match fs::symlink_metadata(&path) {
+            Ok(_) => return unknown_submission(&path),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error).context("check for an unresolved submission"),
+        }
+    }
+    Ok(())
 }
 
 fn recovery_directory() -> Result<PathBuf> {
@@ -666,7 +696,7 @@ mod tests {
         };
         assert!(fs::read_to_string(recovery)?.contains("Subject: Follow-up"));
         assert!(session.postpone(&root.path().join("Drafts")).is_err());
-        assert!(session.editor_job("false".into()).is_err());
+        assert!(session.editor_preparation("false".into()).is_err());
         assert!(
             session
                 .submit_with_recovery(&account, None, || panic!("must not retry"))

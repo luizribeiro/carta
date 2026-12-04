@@ -2881,7 +2881,7 @@ impl App {
             .or_else(|| std::env::var("VISUAL").ok())
             .or_else(|| std::env::var("EDITOR").ok())
             .unwrap_or_else(|| "nvim".into());
-        self.external = Some(External::Edit(draft.editor_job(editor)?));
+        self.external = Some(External::Edit(draft.editor_preparation(editor)?.stage()?));
         Ok(())
     }
 
@@ -2891,7 +2891,7 @@ impl App {
             Some(External::OpenUrl(url)) => operations::open_url(&url),
             Some(External::Edit(job)) => job.finish().map(|text| {
                 if let Some(draft) = &mut self.draft {
-                    draft.text = text;
+                    draft.text = Arc::new(text);
                 }
             }),
             Some(External::MessageCommand(command, raw)) => {
@@ -3055,7 +3055,7 @@ impl App {
                 .draft
                 .as_ref()
                 .map(|draft| {
-                    let mut text = draft.text.clone();
+                    let mut text = draft.text.as_ref().clone();
                     for (index, name) in draft.attachment_names().enumerate() {
                         if !text.ends_with('\n') {
                             text.push('\n');
@@ -3684,7 +3684,7 @@ mod tests {
         let MailWrite::WriteDraft { mut draft, task } = jobs.try_recv()? else {
             anyhow::bail!("expected a queued draft write");
         };
-        assert_eq!(draft.text, DRAFT_TEXT);
+        assert_eq!(draft.text.as_str(), DRAFT_TEXT);
         assert!(!root.path().join("Drafts").exists());
         assert_eq!(app.update(Input::Resize(120, 30)), AppUpdate::Redraw);
         assert_eq!(app.frame().status, "Saving draft…");
@@ -3775,7 +3775,7 @@ mod tests {
         let result = completed(app.outgoing_attachment_results(), timeout)?;
         app.outgoing_attachment_loaded(result);
         let draft = app.draft.as_ref().unwrap();
-        assert_eq!(draft.text, DRAFT_TEXT);
+        assert_eq!(draft.text.as_str(), DRAFT_TEXT);
         assert_eq!(draft.attachment_names().collect::<Vec<_>>(), ["report.pdf"]);
         Ok(())
     }
