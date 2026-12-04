@@ -281,7 +281,7 @@ impl Backend {
     pub fn message(&self, id: &str, duplicate: Option<usize>) -> Result<Message> {
         Ok(self
             .show_message(id, duplicate, &["--include-html"])?
-            .into())
+            .into_message())
     }
 
     pub fn links(&self, id: &str, copy: Option<(usize, &Path)>) -> Result<Vec<String>> {
@@ -624,7 +624,7 @@ fn collect_messages(nodes: Vec<ThreadNode>, output: &mut Vec<Message>, matched_o
         if let Some(message) = message
             && (!matched_only || message.matched)
         {
-            output.push(message.into());
+            output.push(message.into_message());
         }
         collect_messages(replies, output, matched_only);
     }
@@ -650,22 +650,23 @@ fn quote_html_reply(headers: &str, body: &str, html_text: &str) -> String {
     reply
 }
 
-impl From<ShowMessage> for Message {
-    fn from(message: ShowMessage) -> Self {
+impl ShowMessage {
+    fn into_message(self) -> Message {
         let mut attachment_count = 0;
-        visit_attachments(&message.body, &mut |_| attachment_count += 1);
-        Self {
-            id: message.id,
-            subject: message.headers.subject,
-            from: message.headers.from,
-            to: message.headers.to,
-            cc: message.headers.cc,
-            date: message.headers.date,
-            timestamp: message.timestamp,
+        visit_attachments(&self.body, &mut |_| attachment_count += 1);
+        let rendered = render_parts(self.body);
+        Message {
+            id: self.id,
+            subject: self.headers.subject,
+            from: self.headers.from,
+            to: self.headers.to,
+            cc: self.headers.cc,
+            date: self.headers.date,
+            timestamp: self.timestamp,
             attachment_count,
-            body: Arc::new(render_parts(message.body).text),
-            tags: message.tags,
-            files: message.filename,
+            body: Arc::new(rendered.text),
+            tags: self.tags,
+            files: self.filename,
         }
     }
 }
@@ -674,13 +675,18 @@ fn render_parts(parts: Vec<MimePart>) -> BodyText {
     let mut body = BodyText::default();
     for part in parts {
         let rendered = render_part(part);
-        if !rendered.text.is_empty() {
-            if !body.text.is_empty() && !body.text.ends_with('\n') {
-                body.text.push('\n');
-            }
-            body.text.push_str(&rendered.text);
-            body.kind = body.kind.max(rendered.kind);
+        if rendered.text.is_empty() {
+            continue;
         }
+        if body.text.is_empty() {
+            body = rendered;
+            continue;
+        }
+        if !body.text.ends_with('\n') {
+            body.text.push('\n');
+        }
+        body.text.push_str(&rendered.text);
+        body.kind = body.kind.max(rendered.kind);
     }
     body
 }
