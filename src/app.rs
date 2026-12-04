@@ -68,7 +68,7 @@ enum ReadRequest {
     },
     List {
         view: Mailbox,
-        source: ListSource,
+        source: MessageSource,
         kind: MessageList,
     },
     Attachment {
@@ -116,9 +116,21 @@ enum MessageInput {
     },
 }
 
-enum ListSource {
+enum MessageSource {
     Message(String),
     Thread(ThreadRequest),
+}
+
+impl MessageSource {
+    fn resolve(self, backend: &Backend) -> Result<String> {
+        match self {
+            Self::Message(id) => Ok(id),
+            Self::Thread(request) => read_thread_headers(backend, request)?
+                .pop()
+                .map(|message| message.id)
+                .context("no messages match this view"),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -240,6 +252,36 @@ enum MailWrite {
         draft: Box<DraftSession>,
         task: DraftWrite,
     },
+    Export {
+        source: ExportSource,
+        path: PathBuf,
+    },
+}
+
+enum ExportSource {
+    Message {
+        view: Mailbox,
+        source: MessageSource,
+    },
+    Attachment(AttachmentSource),
+}
+
+impl ExportSource {
+    fn read(self, backend: &Backend, config: &Config) -> Result<Vec<u8>> {
+        match self {
+            Self::Message { view, source } => {
+                read_raw_message(backend, config, &view, &source.resolve(backend)?)
+            }
+            Self::Attachment(source) => source.read(backend, config),
+        }
+    }
+
+    fn saving(&self) -> &'static str {
+        match self {
+            Self::Message { .. } => "Saving message source…",
+            Self::Attachment(_) => "Saving attachment…",
+        }
+    }
 }
 
 pub enum WriteResult {
@@ -266,6 +308,10 @@ pub enum WriteResult {
     DraftWriteFailed {
         draft: Box<DraftSession>,
         error: anyhow::Error,
+    },
+    ExportFinished {
+        path: PathBuf,
+        result: Result<()>,
     },
 }
 
@@ -416,6 +462,7 @@ pub struct App {
     active_maintenance: Option<ActiveMaintenance>,
     active_filing: Option<ActiveFiling>,
     active_draft_write: Option<ActiveDraftWrite>,
+    active_export: Option<&'static str>,
     write_notice: Option<String>,
     deferred_reads: BTreeSet<String>,
     marking_read: BTreeSet<String>,
@@ -535,15 +582,7 @@ impl App {
                     }
                 },
                 ReadRequest::List { view, source, kind } => {
-                    let id = match source {
-                        ListSource::Message(id) => id,
-                        ListSource::Thread(request) => {
-                            read_thread_headers(&backend, request)?
-                                .pop()
-                                .context("no messages match this view")?
-                                .id
-                        }
-                    };
+                    let id = source.resolve(&backend)?;
                     let file = message_file(&backend, &reader_config, &view, &id)?;
                     let copy = file.as_ref().map(|(index, path)| (*index, path.as_path()));
                     match kind {
@@ -615,6 +654,13 @@ impl App {
                                 Err(error) => WriteResult::DraftWriteFailed { draft, error },
                             }
                         }
+                        MailWrite::Export { source, path } => {
+                            let result = source
+                                .read(&writer, &write_config)
+                                .and_then(|bytes| save_private(&path, &bytes))
+                                .with_context(|| format!("Could not save {}", path.display()));
+                            WriteResult::ExportFinished { path, result }
+                        }
                     };
                     if finished.try_send(result).is_err() {
                         break;
@@ -649,6 +695,7 @@ impl App {
             active_maintenance: None,
             active_filing: None,
             active_draft_write: None,
+            active_export: None,
             write_notice: None,
             deferred_reads: BTreeSet::new(),
             marking_read: BTreeSet::new(),
@@ -1016,6 +1063,13 @@ impl App {
                 self.draft = Some(*draft);
                 let _ = self.flush_deferred_reads();
                 self.write_notice = Some(format!("{error:#}"));
+            }
+            WriteResult::ExportFinished { path, result } => {
+                self.active_export = None;
+                self.write_notice = Some(match result {
+                    Ok(()) => format!("Saved {}", path.display()),
+                    Err(error) => format!("{error:#}"),
+                });
             }
         }
         self.terminal_update()
@@ -1410,6 +1464,10 @@ impl App {
             Action::Message(by) => self.change_message(by)?,
             Action::Back => self.back()?,
             Action::Quit => {
+                ensure!(
+                    self.active_export.is_none(),
+                    "File save is still running. Quit after it finishes"
+                );
                 ensure!(
                     self.draft.is_none(),
                     "open compose to send, postpone, or discard the retained draft"
@@ -1967,10 +2025,12 @@ impl App {
     }
 
     fn raw_message(&self, message: &Message) -> Result<Vec<u8>> {
-        match self.message_file(message)? {
-            Some((_, path)) => fs::read(path).context("read selected Maildir file"),
-            None => self.backend.raw(&message.id),
-        }
+        read_raw_message(
+            &self.backend,
+            &self.config,
+            &self.mailboxes[self.mailbox],
+            &message.id,
+        )
     }
 
     fn selected_attachment(&self) -> Result<(AttachmentSource, &Attachment)> {
@@ -2005,15 +2065,14 @@ impl App {
     }
 
     fn load_message_list(&mut self, kind: MessageList) -> Result<()> {
-        let source = if self.mode == Mode::Pager || matches!(kind, MessageList::Attachments) {
-            ListSource::Message(self.current_message()?.id.clone())
+        let source = if matches!(kind, MessageList::Attachments) {
+            MessageSource::Message(self.current_message()?.id.clone())
         } else {
-            let thread = self.selected_thread()?.to_owned();
-            self.cancel_pending_limit();
-            ListSource::Thread(ThreadRequest {
-                query: self.query(),
-                thread,
-            })
+            let source = self.message_source()?;
+            if matches!(source, MessageSource::Thread(_)) {
+                self.cancel_pending_limit();
+            }
+            source
         };
         let ticket = self.reader.request(ReadRequest::List {
             view: self.mailboxes[self.mailbox].clone(),
@@ -2025,6 +2084,17 @@ impl App {
         }
         self.pending_read = Some(PendingRead::new(ticket, ReadTarget::List(kind)));
         Ok(())
+    }
+
+    fn message_source(&self) -> Result<MessageSource> {
+        if self.mode == Mode::Pager {
+            Ok(MessageSource::Message(self.current_message()?.id.clone()))
+        } else {
+            Ok(MessageSource::Thread(ThreadRequest {
+                query: self.query(),
+                thread: self.selected_thread()?.to_owned(),
+            }))
+        }
     }
 
     pub(crate) fn matches(&self, condition: Condition) -> bool {
@@ -2482,16 +2552,25 @@ impl App {
                 self.chooser = 0;
             }
             kind @ (TextInput::SaveRaw | TextInput::SaveAttachment) => {
-                let raw = match kind {
-                    TextInput::SaveRaw => self.raw_message(&self.target_message()?)?,
-                    _ => self
-                        .selected_attachment()?
-                        .0
-                        .read(&self.backend, &self.config)?,
+                ensure!(
+                    self.active_export.is_none(),
+                    "A file is already being saved"
+                );
+                let source = match kind {
+                    TextInput::SaveRaw => ExportSource::Message {
+                        view: self.mailboxes[self.mailbox].clone(),
+                        source: self.message_source()?,
+                    },
+                    _ => ExportSource::Attachment(self.selected_attachment()?.0),
                 };
-                let path = PathBuf::from(value);
-                save_private(&path, &raw)?;
-                self.status = format!("Saved {}", path.display());
+                let saving = source.saving();
+                self.writes
+                    .try_send(MailWrite::Export {
+                        source,
+                        path: PathBuf::from(value),
+                    })
+                    .context("mail writer stopped")?;
+                self.active_export = Some(saving);
             }
             TextInput::AttachFile => {
                 self.writable()?;
@@ -3043,6 +3122,8 @@ impl App {
             .into()
         } else if let Some(maintenance) = &self.active_maintenance {
             maintenance.task.label(maintenance.reindexing).into()
+        } else if let Some(saving) = self.active_export {
+            saving.into()
         } else if self.pending_write.is_some() && !self.marking_read.is_empty() {
             "Waiting for Notmuch to finish marking read… · Esc cancels".into()
         } else if self.pending_write.is_some() && self.pending_tags != 0 {
@@ -3388,6 +3469,18 @@ fn run_filing(
                 }
             }
         }
+    }
+}
+
+fn read_raw_message(
+    backend: &Backend,
+    config: &Config,
+    view: &Mailbox,
+    id: &str,
+) -> Result<Vec<u8>> {
+    match message_file(backend, config, view, id)? {
+        Some((_, path)) => fs::read(path).context("read selected Maildir file"),
+        None => backend.raw(id),
     }
 }
 

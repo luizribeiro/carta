@@ -19,6 +19,7 @@ python3 tests/terminal_smoke.py target/debug/carta \
 python3 -B tests/reader_preview_smoke.py target/debug/carta
 python3 -B tests/message_lists_smoke.py target/debug/carta
 python3 -B tests/calendar_preview_smoke.py target/debug/carta
+python3 -B tests/attachment_io_smoke.py target/debug/carta
 python3 -B tests/filing_smoke.py target/debug/carta
 python3 -B tests/index_refresh_smoke.py target/debug/carta
 python3 -B tests/triage_smoke.py target/debug/carta
@@ -103,7 +104,9 @@ the previous loaded message or the index if you just opened the reader.
 Press `v` in the reader to load the attachment list in the background. Open a
 calendar attachment with Enter to view the event, time zone, organizer, and
 description in Carta. In the attachment list, `s` saves the original file and
-`O` opens it in your system viewer.
+`O` prepares it in the background before opening it in your system viewer.
+You can press Escape while the viewer is being prepared. Attachment and message
+source saves continue in the background after you choose a destination.
 
 With writes enabled, `e`, `#`, and `!` stage archive, trash, and spam review.
 These tag updates and `U` for unread run in the background. You can keep
