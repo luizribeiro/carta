@@ -13,7 +13,7 @@ use crate::{
         self, Frame, Input, Pointer, PointerAction, PointerPane, SplitPane, SplitPlacement,
         ThreadRows, one_line,
     },
-    viewport::{DraftPreview, DraftViewport},
+    viewport::{DraftPreview, PreviewResult},
 };
 use anyhow::{Context, Result, ensure};
 use carta_codegen::{
@@ -978,11 +978,11 @@ impl App {
         self.outgoing_files.results()
     }
 
-    pub fn draft_preview_results(&self) -> Receiver<LoadResult<DraftViewport>> {
+    pub fn draft_preview_results(&self) -> Receiver<PreviewResult> {
         self.draft_preview.results()
     }
 
-    pub fn draft_preview_loaded(&mut self, result: LoadResult<DraftViewport>) -> AppUpdate {
+    pub fn draft_preview_loaded(&mut self, result: PreviewResult) -> AppUpdate {
         match self.draft_preview.loaded(result) {
             Ok(false) => AppUpdate::Keep,
             Ok(true) => {

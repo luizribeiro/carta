@@ -8,10 +8,13 @@ use smol::channel::Receiver;
 use std::{cell::RefCell, sync::Arc};
 
 pub struct DraftPreview {
-    loader: Loader<PreviewRequest, DraftViewport>,
+    loader: Loader<Option<PreviewRequest>, Option<DraftViewport>>,
     requested: Option<(u64, PreviewRequest)>,
     visible: Option<DraftViewport>,
+    cache_may_exist: bool,
 }
+
+pub type PreviewResult = LoadResult<Option<DraftViewport>>;
 
 pub struct DraftViewport {
     pub scroll: usize,
@@ -69,8 +72,12 @@ impl DraftPreview {
         let cache = RefCell::new(None::<PreviewCache>);
         let loader = Loader::start(
             "carta-draft-preview",
-            move |request: PreviewRequest, cancel| {
+            move |request: Option<PreviewRequest>, cancel| {
                 let mut cache = cache.borrow_mut();
+                let Some(request) = request else {
+                    *cache = None;
+                    return Ok(None);
+                };
                 if cache
                     .as_ref()
                     .is_none_or(|cache| !cache.content.same_content(&request.content))
@@ -78,13 +85,16 @@ impl DraftPreview {
                     *cache = Some(PreviewCache::new(request.content, request.width));
                 }
                 let cache = cache.as_mut().expect("draft preview cache");
-                cache.viewport(request.width, request.height, request.scroll, &cancel)
+                cache
+                    .viewport(request.width, request.height, request.scroll, &cancel)
+                    .map(Some)
             },
         );
         Self {
             loader,
             requested: None,
             visible: None,
+            cache_may_exist: false,
         }
     }
 
@@ -117,30 +127,40 @@ impl DraftPreview {
             height,
             scroll,
         };
-        let ticket = self.loader.request(request.clone())?;
+        let ticket = self.loader.request(Some(request.clone()))?;
         self.requested = Some((ticket, request));
+        self.cache_may_exist = true;
         Ok(())
     }
 
-    pub fn clear(&mut self) {
+    pub fn cancel(&mut self) {
         if self.requested.take().is_some() {
             self.loader.cancel();
         }
         self.visible = None;
     }
 
-    pub fn results(&self) -> Receiver<LoadResult<DraftViewport>> {
+    pub fn clear(&mut self) {
+        self.cancel();
+        if std::mem::take(&mut self.cache_may_exist) {
+            let _ = self.loader.request(None);
+        }
+    }
+
+    pub fn results(&self) -> Receiver<PreviewResult> {
         self.loader.results()
     }
 
-    pub fn loaded(&mut self, result: LoadResult<DraftViewport>) -> Result<bool> {
+    pub fn loaded(&mut self, result: PreviewResult) -> Result<bool> {
         let Some((ticket, request)) = self.requested.as_mut() else {
             return Ok(false);
         };
         if *ticket != result.ticket {
             return Ok(false);
         }
-        let viewport = result.result?;
+        let Some(viewport) = result.result? else {
+            return Ok(false);
+        };
         request.scroll = viewport.scroll;
         self.visible = Some(viewport);
         Ok(true)
@@ -208,6 +228,33 @@ mod tests {
     use crate::terminal::wrap_line;
 
     #[test]
+    fn leaving_the_viewport_releases_its_worker_cache() -> Result<()> {
+        let mut preview = DraftPreview::new();
+        let draft = DraftSession::new(0, "a\nb\n".to_owned());
+        let retained = Arc::downgrade(&draft.text);
+        let results = preview.results();
+        let receive = || -> Result<PreviewResult> {
+            smol::block_on(smol::future::race(
+                async { Ok(results.recv().await?) },
+                async {
+                    smol::Timer::after(std::time::Duration::from_secs(3)).await;
+                    anyhow::bail!("viewport worker did not finish");
+                },
+            ))
+        };
+        preview.request(&draft, 80, 2, 0)?;
+        assert!(preview.loaded(receive()?)?);
+        drop(draft);
+
+        preview.cancel();
+        assert!(retained.upgrade().is_some());
+        preview.clear();
+        assert!(receive()?.result?.is_none());
+        assert!(retained.upgrade().is_none());
+        Ok(())
+    }
+
+    #[test]
     fn draft_rows_match_the_previous_rendering() -> Result<()> {
         let cancel = Cancellation::new();
         for text in ["", "\n", "a\n", "a\n\n", "日\t\r\n\n\u{1b}e\u{301}\u{2028}"] {
@@ -265,13 +312,13 @@ mod tests {
         let result = |ticket, scroll| LoadResult {
             ticket,
             complete: true,
-            result: Ok(DraftViewport {
+            result: Ok(Some(DraftViewport {
                 scroll,
                 max_scroll: Some(3),
                 lines: Vec::new(),
                 width: 80,
                 height: 2,
-            }),
+            })),
         };
         assert!(preview.loaded(result(first, 3))?);
         assert_eq!(preview.clamp_scroll(80, 2, 4), 3);

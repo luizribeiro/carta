@@ -5,7 +5,7 @@ use crate::{
     config::Config,
     loader::LoadResult,
     terminal::{self, ExitReason, Frame, Input, Update},
-    viewport::DraftViewport,
+    viewport::PreviewResult,
 };
 use anyhow::{Result, anyhow};
 use smol::channel::{self, Receiver, Sender};
@@ -17,7 +17,7 @@ enum Event {
     Reader(LoadResult<ReaderResult>),
     OutgoingAttachment(LoadResult<OutgoingAttachment>),
     OutgoingAttachmentWorkerStopped,
-    DraftPreview(LoadResult<DraftViewport>),
+    DraftPreview(PreviewResult),
     DraftPreviewWorkerStopped,
     Write(WriteResult),
     Closed,
