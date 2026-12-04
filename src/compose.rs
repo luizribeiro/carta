@@ -153,14 +153,13 @@ impl DraftSession {
         &self.attachments
     }
 
-    pub fn remove_attachment(&mut self, index: usize) -> Result<()> {
+    pub fn remove_attachment(&mut self, index: usize) -> Result<OutgoingAttachment> {
         self.ensure_editable()?;
         ensure!(
             index < self.attachments.len(),
             "attachment number is out of range"
         );
-        self.attachments.remove(index);
-        Ok(())
+        Ok(self.attachments.remove(index))
     }
 
     pub fn editor_preparation(&self, editor: String) -> Result<EditorPreparation> {

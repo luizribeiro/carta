@@ -123,7 +123,12 @@ const POINTERS: &[PointerRule] = &[
         wheel: Some(WheelTarget::Primary),
     },
     PointerRule {
-        modes: &[Mode::FileTo, Mode::Links, Mode::Attachments],
+        modes: &[
+            Mode::FileTo,
+            Mode::Links,
+            Mode::Attachments,
+            Mode::DraftAttachments,
+        ],
         pane: MousePane::Primary,
         click: Some(ClickTarget::Selection),
         then: &[],
@@ -673,7 +678,7 @@ pub const BINDINGS: &[Binding] = &[
         "Save draft",
     ),
     binding(
-        COMPOSE,
+        &[Mode::Compose, Mode::DraftAttachments],
         &[C('a')],
         &[A::Prompt(PromptId::AttachFile)],
         "Attach file",
@@ -683,6 +688,12 @@ pub const BINDINGS: &[Binding] = &[
         &[C('x')],
         &[A::Prompt(PromptId::RemoveAttachment)],
         "Remove attachment",
+    ),
+    binding(
+        &[Mode::DraftAttachments],
+        &[C('x')],
+        &[A::RemoveDraftAttachment],
+        "Remove selected attachment",
     ),
     binding(
         COMPOSE,
@@ -716,9 +727,14 @@ pub const BINDINGS: &[Binding] = &[
         &[A::Move(-1)],
         "Previous attachment",
     ),
-    binding(ATTACHMENTS, &[Key::Down], &[A::Move(1)], "Next attachment"),
     binding(
-        ATTACHMENTS,
+        ATTACHMENT_LISTS,
+        &[Key::Down],
+        &[A::Move(1)],
+        "Next attachment",
+    ),
+    binding(
+        ATTACHMENT_LISTS,
         &[Key::Up],
         &[A::Move(-1)],
         "Previous attachment",

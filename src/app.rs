@@ -1494,6 +1494,9 @@ impl App {
                         Content::Mailboxes | Content::Destinations => &mut self.chooser,
                         Content::Links => &mut self.link,
                         Content::Attachments => &mut self.attachment,
+                        Content::DraftAttachments if row < self.draft_attachments().len() => {
+                            &mut self.draft_attachment
+                        }
                         _ => return Ok(()),
                     };
                     *target = row;
@@ -1589,6 +1592,7 @@ impl App {
                         action,
                         Action::PrepareDraft { .. }
                             | Action::Edit
+                            | Action::RemoveDraftAttachment
                             | Action::ClearDraft
                             | Action::Prompt(
                                 PromptId::ConfirmSend
@@ -1625,12 +1629,12 @@ impl App {
                 maintenance.return_to = None;
             }
         }
-        let scrolls_body = matches!(
+        let moves_in_place = matches!(
             action,
             Action::Move(_) | Action::Page(_) | Action::First | Action::Last
         ) && matches!(
             generated::screen(self.mode).1,
-            Content::Message | Content::Preview | Content::Draft
+            Content::Message | Content::Preview | Content::Draft | Content::DraftAttachments
         );
         if self.pending_write.is_some() {
             if matches!(action, Action::RawPager)
@@ -1648,7 +1652,7 @@ impl App {
             if waits_for_read_mark(action) {
                 anyhow::bail!("An operation is already waiting for Notmuch");
             }
-            if !scrolls_body
+            if !moves_in_place
                 && !matches!(
                     action,
                     Action::OpenThread { .. } | Action::Sidebar | Action::CycleReadingLayout
@@ -1657,7 +1661,7 @@ impl App {
                 self.cancel_pending_write();
             }
         }
-        if (self.pending_read.is_some() || self.pending_attachment.is_some()) && !scrolls_body {
+        if (self.pending_read.is_some() || self.pending_attachment.is_some()) && !moves_in_place {
             let attachment_pending = matches!(
                 self.pending_target(),
                 Some(ReadTarget::Preview(_) | ReadTarget::OpenAttachment)
@@ -1669,6 +1673,10 @@ impl App {
                 | Action::Sidebar
                 | Action::CycleReadingLayout => {}
                 Action::PreviewAttachment { .. } | Action::OpenAttachment if attachment_pending => {
+                }
+                Action::Screen(Mode::DraftAttachments) if self.pending_attachment.is_some() => {}
+                Action::Back
+                    if self.mode == Mode::DraftAttachments && self.pending_attachment.is_some() => {
                 }
                 Action::Attachments | Action::ShowLinks
                     if matches!(self.pending_target(), Some(ReadTarget::List(_))) => {}
@@ -1923,6 +1931,13 @@ impl App {
             }
             Action::PrepareDraft { source, sender } => self.prepare_draft(source, sender)?,
             Action::Edit => self.edit()?,
+            Action::RemoveDraftAttachment => {
+                ensure!(
+                    !self.draft_attachments().is_empty(),
+                    "No attachment selected"
+                );
+                self.remove_draft_attachment(self.draft_attachment)?;
+            }
             Action::Postpone { folder, success } => {
                 self.start_draft_write(DraftWrite::Postpone(folder), success)?
             }
@@ -2911,19 +2926,26 @@ impl App {
                 self.pending_attachment = Some(self.outgoing_files.request(PathBuf::from(value))?);
             }
             TextInput::RemoveAttachment => {
-                self.writable()?;
                 let index = value
                     .trim()
                     .parse::<usize>()
                     .ok()
                     .and_then(|n| n.checked_sub(1))
                     .context("enter an attachment number from the draft")?;
-                self.draft
-                    .as_mut()
-                    .context("no draft")?
-                    .remove_attachment(index)?;
+                self.remove_draft_attachment(index)?;
             }
         }
+        Ok(())
+    }
+
+    fn remove_draft_attachment(&mut self, index: usize) -> Result<()> {
+        self.writable()?;
+        let draft = self.draft.as_mut().context("no draft")?;
+        let removed = draft.remove_attachment(index)?;
+        self.draft_attachment = self
+            .draft_attachment
+            .min(draft.attachments().len().saturating_sub(1));
+        self.status = format!("Removed attachment {}", one_line(&removed.name));
         Ok(())
     }
 
@@ -3753,6 +3775,36 @@ mod tests {
         app.update(key('q'));
         assert_eq!(app.mode, Mode::Compose);
         assert_eq!(app.scroll, ScrollPosition::Start(20));
+        Ok(())
+    }
+
+    #[test]
+    fn removing_the_clicked_attachment_clamps_the_draft_cursor() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut app = compose_fixture(root.path())?;
+        let files = ["keep.txt", "remove.txt"]
+            .into_iter()
+            .map(|name| OutgoingAttachment {
+                name: name.into(),
+                content_type: "text/plain".into(),
+                bytes: b"Notes".to_vec(),
+            });
+        let draft = app.draft.as_mut().unwrap();
+        draft.restore_attachments(files.collect())?;
+        app.enter(Mode::DraftAttachments)?;
+        app.update(Input::Pointer(Pointer {
+            revision: app.revision,
+            pane: PointerPane::Primary,
+            action: PointerAction::Click(1),
+        }));
+        let remove = || Input::Key(KeyEvent::new(KeyEventKind::Press, KeyCode::Char('x')));
+        app.update(remove());
+        assert_eq!(app.draft_attachments()[0].name, "keep.txt");
+        assert_eq!(app.frame().selected, Some(0));
+        app.update(remove());
+        assert_eq!(app.frame().selected, None);
+        app.update(remove());
+        assert_eq!(app.frame().status, "No attachment selected");
         Ok(())
     }
 
