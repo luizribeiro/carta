@@ -33,20 +33,102 @@ struct Inbox<'a> {
     path: PathBuf,
 }
 
-pub fn stage(
+pub(crate) struct TagToggle<'a> {
+    pub tag: &'a str,
+    pub remove: &'a [&'a str],
+}
+
+#[derive(Debug)]
+pub(crate) struct TagDelta {
+    add: Option<String>,
+    remove: BTreeSet<String>,
+}
+
+impl TagDelta {
+    pub(crate) fn apply_to(&self, tags: &mut Vec<String>) {
+        tags.retain(|tag| !self.remove.contains(tag));
+        if let Some(tag) = &self.add
+            && !tags.contains(tag)
+        {
+            tags.push(tag.clone());
+            tags.sort_unstable();
+        }
+    }
+
+    pub(crate) fn remove(tag: &str) -> Self {
+        Self {
+            add: None,
+            remove: BTreeSet::from([tag.to_owned()]),
+        }
+    }
+
+    fn write(
+        self,
+        backend: &Backend,
+        id: &str,
+        applied: &mut BTreeMap<String, Self>,
+    ) -> Result<()> {
+        let add = self.add.as_deref();
+        let remove = self.remove.iter().map(String::as_str).collect::<Vec<_>>();
+        backend.update_tags(id, add.as_slice(), &remove)?;
+        applied.insert(id.to_owned(), self);
+        Ok(())
+    }
+}
+
+pub(crate) fn toggle_tags(
+    backend: &Backend,
+    ids: &BTreeSet<String>,
+    preferred_inbox: Option<&str>,
+    toggle: TagToggle<'_>,
+    applied: &mut BTreeMap<String, TagDelta>,
+) -> Result<()> {
+    for id in ids {
+        let tags = backend.message_tags(id)?;
+        toggle_change(preferred_inbox, &tags, &toggle).write(backend, id, applied)?;
+    }
+    Ok(())
+}
+
+fn toggle_change(
+    preferred_inbox: Option<&str>,
+    tags: &[String],
+    toggle: &TagToggle<'_>,
+) -> TagDelta {
+    let mut remove = toggle
+        .remove
+        .iter()
+        .map(|tag| (*tag).to_owned())
+        .collect::<BTreeSet<_>>();
+    remove.extend(tags.iter().filter_map(|mark| {
+        let route = scoped_route(mark)?;
+        (toggle.remove.contains(&route)
+            && preferred_inbox.is_none_or(|inbox| *mark == scoped_tag(inbox, route)))
+        .then(|| mark.clone())
+    }));
+    let add = if tags.iter().any(|tag| tag == toggle.tag) {
+        remove.insert(toggle.tag.to_owned());
+        None
+    } else {
+        Some(toggle.tag.to_owned())
+    };
+    TagDelta { add, remove }
+}
+
+pub(crate) fn stage(
     backend: &Backend,
     config: &Config,
     ids: &BTreeSet<String>,
     preferred_inbox: Option<&str>,
-    toggle: &str,
-    remove: &[&str],
+    toggle: TagToggle<'_>,
     routes: &[(&str, Folder)],
+    applied: &mut BTreeMap<String, TagDelta>,
 ) -> Result<()> {
     let root = config.mail_root.as_deref().context("configure mail_root")?;
     let inboxes = configured_inboxes(root, config)?;
     let (_, role) = routes
         .iter()
-        .find(|(tag, _)| *tag == toggle)
+        .find(|(tag, _)| *tag == toggle.tag)
         .context("unknown staged move route")?;
 
     let mut changes = Vec::new();
@@ -59,22 +141,19 @@ pub fn stage(
         let only_selected_inbox = files
             .iter()
             .all(|file| physical_folder(file).as_deref() == Some(inbox.path.as_path()));
-        let (add, remove) = stage_change(
+        let delta = stage_change(
             &inbox.account.inbox,
             matching.len() == 1,
             only_selected_inbox,
             &tags,
-            toggle,
-            remove,
+            &toggle,
             routes,
         );
-        changes.push((id, add, remove));
+        changes.push((id, delta));
     }
 
-    for (id, add, remove) in changes {
-        let add = add.as_deref().into_iter().collect::<Vec<_>>();
-        let remove = remove.iter().map(String::as_str).collect::<Vec<_>>();
-        backend.update_tags(id, &add, &remove)?;
+    for (id, delta) in changes {
+        delta.write(backend, id, applied)?;
     }
     Ok(())
 }
@@ -84,14 +163,13 @@ fn stage_change(
     unique: bool,
     only_selected_inbox: bool,
     tags: &[String],
-    toggle: &str,
-    remove: &[&str],
+    toggle: &TagToggle<'_>,
     routes: &[(&str, Folder)],
-) -> (Option<String>, BTreeSet<String>) {
-    let current = scoped_tag(inbox, toggle);
-    let enabled = tags.contains(&current) || (unique && tags.iter().any(|tag| tag == toggle));
-    let mut cleared = BTreeSet::from([toggle.to_owned()]);
-    for tag in remove {
+) -> TagDelta {
+    let current = scoped_tag(inbox, toggle.tag);
+    let enabled = tags.contains(&current) || (unique && tags.iter().any(|tag| tag == toggle.tag));
+    let mut cleared = BTreeSet::from([toggle.tag.to_owned()]);
+    for tag in toggle.remove {
         if routes.iter().any(|(route, _)| route == tag) {
             cleared.insert((*tag).to_owned());
             cleared.insert(scoped_tag(inbox, tag));
@@ -105,7 +183,10 @@ fn stage_change(
     } else {
         Some(current)
     };
-    (add, cleared)
+    TagDelta {
+        add,
+        remove: cleared,
+    }
 }
 
 struct PlannedMove {
@@ -325,13 +406,15 @@ mod tests {
     #[test]
     fn staging_clears_conflicts_only_for_the_selected_inbox_and_migrates_legacy() {
         let existing = vec![scoped_tag("two/Inbox", "to-trash"), "to-archive".to_owned()];
-        let (add, remove) = stage_change(
+        let TagDelta { add, remove } = stage_change(
             "one/Inbox",
             false,
             false,
             &existing,
-            "to-archive",
-            &["to-trash", "spam-review", "unread"],
+            &TagToggle {
+                tag: "to-archive",
+                remove: &["to-trash", "spam-review", "unread"],
+            },
             ROUTES,
         );
         assert_eq!(add, Some(scoped_tag("one/Inbox", "to-archive")));
@@ -342,18 +425,45 @@ mod tests {
         assert!(!remove.contains("spam-review"));
         assert!(!remove.contains("unread"));
 
-        let (add, remove) = stage_change(
+        let TagDelta { add, remove } = stage_change(
             "one/Inbox",
             true,
             true,
             &existing,
-            "to-archive",
-            &[],
+            &TagToggle {
+                tag: "to-archive",
+                remove: &[],
+            },
             ROUTES,
         );
         assert!(add.is_none());
         assert!(remove.contains("to-archive"));
         assert!(remove.contains(&scoped_tag("one/Inbox", "to-archive")));
+    }
+
+    #[test]
+    fn toggle_delta_removes_only_selected_scoped_conflicts() {
+        let other_scope = scoped_tag("two/Inbox", "to-trash");
+        let existing = vec![
+            scoped_tag("one/Inbox", "to-trash"),
+            other_scope.clone(),
+            "to-trash".to_owned(),
+            "unread".to_owned(),
+        ];
+        let toggle = TagToggle {
+            tag: "spam-review",
+            remove: &["to-trash", "unread"],
+        };
+
+        let mut tags = existing.clone();
+        toggle_change(Some("one/Inbox"), &existing, &toggle).apply_to(&mut tags);
+        assert_eq!(tags, [other_scope, "spam-review".to_owned()]);
+
+        let mut tags = existing;
+        toggle_change(None, &tags, &toggle).apply_to(&mut tags);
+        assert_eq!(tags, ["spam-review"]);
+        toggle_change(None, &tags, &toggle).apply_to(&mut tags);
+        assert!(tags.is_empty());
     }
 
     #[test]

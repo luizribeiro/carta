@@ -779,7 +779,7 @@ impl App {
         match result {
             Ok(()) => {
                 if let Some(message) = self.messages.iter_mut().find(|message| message.id == id) {
-                    message.tags.retain(|tag| tag != "unread");
+                    mail_moves::TagDelta::remove("unread").apply_to(&mut message.tags);
                 }
             }
             Err(error) => self.status = format!("Could not mark message read: {error:#}"),
@@ -1967,34 +1967,26 @@ impl App {
             &self.config,
             &targets,
             self.selected_inbox(),
-            toggle,
-            remove,
+            mail_moves::TagToggle {
+                tag: toggle,
+                remove,
+            },
             generated::MOVE_ROUTES,
+            &mut BTreeMap::new(),
         )?;
         self.refresh_pager_tags()
     }
 
-    fn toggle_tag(&mut self, toggle: &str, remove: &[&str]) -> Result<()> {
+    fn toggle_tag(&mut self, tag: &str, remove: &[&str]) -> Result<()> {
         self.writable()?;
-        for id in self.targeted_ids()? {
-            let staged = self.backend.message_tags(&id)?;
-            let mut to_remove = remove.to_vec();
-            to_remove.extend(staged.iter().filter_map(|mark| {
-                let route = mail_moves::scoped_route(mark)?;
-                (remove.contains(&route)
-                    && self
-                        .selected_inbox()
-                        .is_none_or(|inbox| *mark == mail_moves::scoped_tag(inbox, route)))
-                .then_some(mark.as_str())
-            }));
-            let add = if staged.iter().any(|tag| tag == toggle) {
-                to_remove.push(toggle);
-                &[][..]
-            } else {
-                std::slice::from_ref(&toggle)
-            };
-            self.backend.update_tags(&id, add, &to_remove)?;
-        }
+        let targets = self.targeted_ids()?;
+        mail_moves::toggle_tags(
+            &self.backend,
+            &targets,
+            self.selected_inbox(),
+            mail_moves::TagToggle { tag, remove },
+            &mut BTreeMap::new(),
+        )?;
         self.refresh_pager_tags()
     }
 
