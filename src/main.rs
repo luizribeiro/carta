@@ -3,6 +3,7 @@ mod backend;
 mod compose;
 mod config;
 mod draft;
+mod folders;
 mod mail_moves;
 mod operations;
 mod terminal;

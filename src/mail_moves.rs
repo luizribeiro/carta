@@ -1,7 +1,7 @@
 use crate::{
     backend::Backend,
     config::{Config, folder_query},
-    operations,
+    folders, operations,
 };
 use anyhow::{Context, Result, ensure};
 use carta_codegen::Folder;
@@ -41,7 +41,7 @@ pub fn apply(backend: &Backend, config: &Config, routes: &[(&str, Folder)]) -> R
                             entry.insert((
                                 id.clone(),
                                 operations::MaildirSource::open(&source)?,
-                                root.join(folder),
+                                folders::filing_destination(root, folder, false)?,
                             ));
                         }
                     }
