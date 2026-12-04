@@ -166,6 +166,7 @@ pub fn generate(program: &Program<'_>) -> Result<String> {
                 quote!(ViewSource::Folder { folder: #folder, filter: #filter })
             }
             crate::ViewSource::PendingMoves => quote!(ViewSource::PendingMoves),
+            crate::ViewSource::TagReview(tag) => quote!(ViewSource::TagReview(#tag)),
         };
         quote!(View { id: #id, title: #title, source: #source })
     });

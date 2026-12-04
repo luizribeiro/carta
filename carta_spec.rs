@@ -335,6 +335,11 @@ pub const VIEWS: &[View] = &[
         title: "Pending moves",
         source: ViewSource::PendingMoves,
     },
+    View {
+        id: "spam-review",
+        title: "Spam review",
+        source: ViewSource::TagReview("spam-review"),
+    },
 ];
 
 const fn view(id: &'static str, title: &'static str, folder: Folder, filter: &'static str) -> View {
@@ -520,6 +525,12 @@ pub const BINDINGS: &[Binding] = &[
         &[C('g'), C('m')],
         &[A::View("pending-moves")],
         "Pending moves",
+    ),
+    binding(
+        MAIL,
+        &[C('g'), C('!')],
+        &[A::View("spam-review")],
+        "Spam review",
     ),
     binding(
         MAIL,

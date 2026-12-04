@@ -347,6 +347,7 @@ pub enum ViewSource {
         filter: &'static str,
     },
     PendingMoves,
+    TagReview(&'static str),
 }
 
 #[derive(Clone, Copy, Debug)]

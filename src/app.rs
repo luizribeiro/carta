@@ -40,7 +40,13 @@ struct Mailbox {
     folder: Option<Folder>,
     physical: Option<String>,
     discovered: bool,
-    review: bool,
+    review: Option<Review>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Review {
+    PendingMoves,
+    Tag(&'static str),
 }
 
 struct PendingMailbox {
@@ -818,7 +824,7 @@ impl App {
                 folder: None,
                 physical: None,
                 discovered: false,
-                review: false,
+                review: None,
             });
             mailboxes.len() - 1
         } else {
@@ -1575,7 +1581,7 @@ impl App {
 
     pub(crate) fn act(&mut self, action: Action) -> Result<()> {
         ensure!(
-            !self.mailboxes[self.mailbox].review
+            self.mailboxes[self.mailbox].review.is_none()
                 || !matches!(
                     action,
                     Action::StageMove { .. }
@@ -2012,7 +2018,10 @@ impl App {
     }
 
     fn mark_current_read(&mut self) -> Result<()> {
-        if self.read_only || self.mode != Mode::Pager || self.mailboxes[self.mailbox].review {
+        if self.read_only
+            || self.mode != Mode::Pager
+            || self.mailboxes[self.mailbox].review.is_some()
+        {
             return Ok(());
         }
         let message = self.current_message()?;
@@ -3829,7 +3838,10 @@ mod tests {
             .iter()
             .position(|view| view.id == "pending-moves")
             .unwrap();
-        assert!(app.mailboxes[app.mailbox].review);
+        assert!(matches!(
+            app.mailboxes[app.mailbox].review,
+            Some(Review::PendingMoves)
+        ));
         assert!(
             !app.chooser_mailboxes(true)
                 .any(|(index, _)| index == app.mailbox)
@@ -3846,6 +3858,13 @@ mod tests {
         assert!(error.to_string().contains("inspection"));
         assert!(app.target_tagged);
         assert!(app.act(Action::ChooseDestination).is_err());
+        let spam = app
+            .mailboxes
+            .iter()
+            .find(|view| view.id == "spam-review")
+            .unwrap();
+        assert_eq!(spam.query, "tag:\"spam-review\"");
+        assert!(spam.physical.is_none());
         Ok(())
     }
 
@@ -4605,36 +4624,35 @@ fn combined_folder_query(config: &Config, folder: Folder, filter: &str) -> Optio
 fn mailboxes(config: &Config) -> Vec<Mailbox> {
     let mut mailboxes = Vec::new();
     for view in generated::VIEWS {
-        let ViewSource::Folder { folder, filter } = view.source else {
-            if let Some(query) = mail_moves::pending_query(
-                config.accounts.iter().map(|account| account.inbox.as_str()),
-                generated::MOVE_ROUTES,
-            ) {
-                mailboxes.push(Mailbox {
-                    id: view.id.into(),
-                    title: view.title.into(),
-                    query,
-                    account: None,
-                    folder: Some(Folder::Inbox),
-                    physical: None,
-                    discovered: false,
-                    review: true,
-                });
+        let (query, folder, review) = match view.source {
+            ViewSource::Folder { folder, filter } => {
+                let Some(query) = combined_folder_query(config, folder, filter) else {
+                    continue;
+                };
+                (query, Some(folder), None)
             }
-            continue;
-        };
-        let Some(query) = combined_folder_query(config, folder, filter) else {
-            continue;
+            ViewSource::PendingMoves => {
+                let Some(query) = mail_moves::pending_query(
+                    config.accounts.iter().map(|account| account.inbox.as_str()),
+                    generated::MOVE_ROUTES,
+                ) else {
+                    continue;
+                };
+                (query, Some(Folder::Inbox), Some(Review::PendingMoves))
+            }
+            ViewSource::TagReview(tag) => {
+                (mail_moves::tag_query(tag), None, Some(Review::Tag(tag)))
+            }
         };
         mailboxes.push(Mailbox {
             id: view.id.into(),
             title: view.title.into(),
             query,
             account: None,
-            folder: Some(folder),
+            folder,
             physical: None,
             discovered: false,
-            review: false,
+            review,
         });
     }
     for (index, account) in config.accounts.iter().enumerate() {
@@ -4651,7 +4669,7 @@ fn mailboxes(config: &Config) -> Vec<Mailbox> {
                     folder: Some(folder),
                     physical: Some(physical.to_owned()),
                     discovered: false,
-                    review: false,
+                    review: None,
                 });
             }
         }
@@ -4676,7 +4694,7 @@ fn append_discovered(config: &Config, mailboxes: &mut Vec<Mailbox>, folders: Vec
             folder: None,
             physical: Some(name),
             discovered: true,
-            review: false,
+            review: None,
         });
     }
 }
