@@ -10,16 +10,17 @@ helpers.
 nix develop
 cargo build --locked
 cargo test --locked --workspace --features carta-codegen/emit
-python3 tests/terminal_smoke.py target/debug/carta --exercise-writes --exercise-compose --exercise-archive --exercise-move-safety --exercise-navigation --exercise-drafts --exercise-outbound-attachment --exercise-sync --exercise-refresh
+python3 tests/terminal_smoke.py target/debug/carta --exercise-writes --exercise-compose --exercise-archive --exercise-move-safety --exercise-navigation --exercise-drafts --exercise-outbound-attachment --exercise-sync --exercise-refresh --exercise-reader-ui --exercise-responsive-load
 ```
 
 The terminal test uses disposable Maildirs. The Rust backend tests use the
 Notmuch executable from the development shell.
 
-Edit [carta_spec.rs](carta_spec.rs) to change a screen, mailbox view, binding, or
-workflow rule. The spec selects the Drafts reader or editor, controls sender
-selection, and declares compose prompts and their success paths. Cargo runs [the generator](codegen/src/emit.rs) and owns the generated
-module in `OUT_DIR`. The same declarations drive dispatch, context help, and
+Edit [carta_spec.rs](carta_spec.rs) to change a screen, mailbox view, binding,
+reader layout, metadata column, or workflow rule. The spec selects the Drafts
+reader or editor, controls sender selection, and declares compose prompts and
+their success paths. Cargo runs [the generator](codegen/src/emit.rs) and owns the
+generated module in `OUT_DIR`. The same declarations drive dispatch, context help, and
 confirmation text. To inspect the emitted Rust after a debug build, look for
 `target/debug/build/carta-*/out/carta.rs`. Local accounts and commands are
 runtime settings.
@@ -61,10 +62,17 @@ cargo run --locked -- --config /path/to/carta.toml --read-only
 Press `?` in any screen for commands. In the index, `j` and `k` select a thread,
 `o` opens it, `/` limits the current view with a Notmuch query, and `gf` opens the
 mailbox picker. Use `/` in a mailbox picker to filter folder names, including
-Maildirs discovered under the configured mail root. In the pager, `n` and `p`
-move within the thread, `L` lists links, the backtick toggles raw source, and `q`
-returns to the index. `--query` opens a one-off
-Notmuch query. Carta reads `$XDG_CONFIG_HOME/carta/config.toml` by default, with
+Maildirs discovered under the configured mail root. The reader opens below the
+index on narrower terminals and beside it on wider terminals. Press `P` to cycle
+through adaptive, right, bottom, and full-screen layouts. Click a thread to open
+it and use the wheel over either pane to scroll it. `b` toggles the mailbox
+sidebar. The index shows relative dates and thread counts. The reader keeps the
+message headers visible while you scroll. Escape cancels an active folder or
+message read.
+
+In the pager, `n` and `p` move within the thread, `L` lists links, the backtick
+toggles full-screen raw source, and `q` returns to the index. `--query` opens a
+one-off Notmuch query. Carta reads `$XDG_CONFIG_HOME/carta/config.toml` by default, with
 `~/.config/carta/config.toml` as the fallback.
 
 With writes enabled, `e`, `#`, and `!` stage archive, trash, and spam review.
