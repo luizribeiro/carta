@@ -24,6 +24,7 @@ python3 -B tests/filing_smoke.py target/debug/carta
 python3 -B tests/index_refresh_smoke.py target/debug/carta
 python3 -B tests/triage_smoke.py target/debug/carta
 python3 -B tests/postpone_smoke.py target/debug/carta
+python3 -B tests/compose_prepare_smoke.py target/debug/carta
 ```
 
 The terminal tests use disposable Maildirs. The Rust backend tests use the
@@ -135,6 +136,10 @@ file is written, Carta keeps the draft available to retry.
 Reply and forward use the physical account when it can be identified from the
 selected message. Open a physical account mailbox to choose the sender when a
 message has multiple copies.
+
+Carta prepares replies, forwards, and saved drafts in the background before
+opening the editor. Press Escape to cancel preparation and stay in the reader
+or index.
 
 Carta opens existing NeoMutt plain-text drafts and ordinary multipart drafts
 with attachments in the editor. It decodes flowed text and retains attachment

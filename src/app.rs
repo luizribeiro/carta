@@ -4,7 +4,7 @@ use crate::{
     compose::{DraftSession, EditorJob},
     config::{Config, folder_query},
     folders, generated,
-    loader::{LoadResult, Loader},
+    loader::{Cancellation, LoadResult, Loader},
     mail_moves::{self, TagDelta, TagToggle},
     operations,
     terminal::{
@@ -79,7 +79,20 @@ enum ReadRequest {
         view: Mailbox,
         selection: MailSelection,
     },
+    Draft(DraftRequest),
     DiscoverFolders,
+}
+
+struct DraftRequest {
+    view: Mailbox,
+    message: DraftMessage,
+    source: DraftSource,
+    senders: &'static [SenderRule],
+}
+
+enum DraftMessage {
+    Open(Box<Message>),
+    Thread(ThreadRequest),
 }
 
 struct AttachmentSource {
@@ -181,6 +194,7 @@ enum ReadTarget {
     OpenAttachment,
     FilingSources,
     Folders,
+    Draft,
 }
 
 struct PendingRead {
@@ -232,6 +246,7 @@ pub enum ReaderResult {
         folders: Vec<String>,
     },
     Folders(Vec<String>),
+    Draft(Box<DraftSession>),
 }
 
 struct AttachmentPreview {
@@ -600,6 +615,11 @@ impl App {
                         folders: discover(),
                     })
                 }
+                ReadRequest::Draft(request) => {
+                    prepare_message_draft(&backend, &reader_config, &cancel, request)
+                        .map(Box::new)
+                        .map(ReaderResult::Draft)
+                }
                 ReadRequest::DiscoverFolders => Ok(ReaderResult::Folders(discover())),
             }
         });
@@ -945,6 +965,15 @@ impl App {
                 self.install_discovered_folders(folders);
                 Ok(true)
             }
+            ReaderResult::Draft(draft) => {
+                ensure!(
+                    matches!(pending.target, ReadTarget::Draft),
+                    "received an unexpected draft"
+                );
+                ensure!(self.draft.is_none(), "a draft is already open");
+                self.draft = Some(*draft);
+                Ok(true)
+            }
         });
         if matches!(install, Ok(false)) {
             self.pending_read = Some(pending);
@@ -1018,6 +1047,7 @@ impl App {
             | ReadTarget::OpenAttachment
             | ReadTarget::List(_)
             | ReadTarget::FilingSources
+            | ReadTarget::Draft
             | ReadTarget::Folders => {
                 anyhow::bail!("received a body for a different reader request")
             }
@@ -1377,6 +1407,8 @@ impl App {
                 }
                 Action::Attachments | Action::ShowLinks
                     if matches!(self.pending_target(), Some(ReadTarget::List(_))) => {}
+                Action::PrepareDraft { .. }
+                    if matches!(self.pending_target(), Some(ReadTarget::Draft)) => {}
                 Action::ChooseDestination
                     if matches!(self.pending_target(), Some(ReadTarget::FilingSources)) =>
                 {
@@ -1591,6 +1623,7 @@ impl App {
                         Some(ReadTarget::List(kind)) => kind.cancelled(),
                         Some(ReadTarget::Preview(_)) => "Calendar preview cancelled",
                         Some(ReadTarget::OpenAttachment) => "Attachment open cancelled",
+                        Some(ReadTarget::Draft) => "Draft preparation cancelled",
                         Some(ReadTarget::FilingSources) => "Filing preparation cancelled",
                         Some(ReadTarget::Folders) => "Mailbox discovery cancelled",
                         _ => "Message load cancelled",
@@ -2015,15 +2048,6 @@ impl App {
         .unwrap_or(message))
     }
 
-    fn message_file(&self, message: &Message) -> Result<Option<(usize, PathBuf)>> {
-        message_file(
-            &self.backend,
-            &self.config,
-            &self.mailboxes[self.mailbox],
-            &message.id,
-        )
-    }
-
     fn raw_message(&self, message: &Message) -> Result<Vec<u8>> {
         read_raw_message(
             &self.backend,
@@ -2125,31 +2149,6 @@ impl App {
             .map(|(index, _)| index)
             .context("no mailbox matches this filter")?;
         self.switch(index)
-    }
-
-    fn stored_draft(&self, message: Message, account: usize, role: Folder) -> Result<DraftSession> {
-        let (_, path) = self
-            .message_file(&message)?
-            .context("select a physical Drafts mailbox")?;
-        let root = self
-            .config
-            .mail_root
-            .as_ref()
-            .context("configure mail_root for Drafts")?;
-        let folder = self.config.accounts[account]
-            .folder(role)
-            .context("configure a Drafts folder")?;
-        let expected = fs::canonicalize(root.join(folder)).context("resolve Drafts folder")?;
-        ensure!(
-            mail_moves::physical_folder(&path).as_deref() == Some(expected.as_path()),
-            "selected message has no file in that Drafts folder"
-        );
-        let source = operations::MaildirSource::open(&path)?;
-        let imported = crate::draft::import_stored(source.read_bytes()?)?;
-        source.ensure_current()?;
-        let mut draft = DraftSession::new(account, imported.text).with_source(source);
-        draft.restore_attachments(imported.attachments)?;
-        Ok(draft)
     }
 
     fn open_thread(&mut self, prefer_tag: &'static str, target: Mode, step: isize) -> Result<()> {
@@ -2594,65 +2593,44 @@ impl App {
         Ok(())
     }
 
-    fn unique_owner(&self, message: &Message) -> Option<usize> {
-        unique_owner(&self.config, &message.files)
-    }
-
-    fn sender(&self, rules: &[SenderRule], message: Option<&Message>) -> Result<usize> {
-        rules
-            .iter()
-            .find_map(|rule| match rule {
-                SenderRule::SelectedMailbox => self.mailboxes[self.mailbox].account,
-                SenderRule::UniqueMessageFolder => self.unique_owner(message?),
-                SenderRule::OnlyAccount => (self.config.accounts.len() == 1).then_some(0),
-                SenderRule::FirstAccount => (!self.config.accounts.is_empty()).then_some(0),
-            })
-            .context("select a physical account mailbox to choose a sender")
-    }
-
-    fn prepare_draft(&mut self, source: DraftSource, rules: &[SenderRule]) -> Result<()> {
+    fn prepare_draft(&mut self, source: DraftSource, senders: &'static [SenderRule]) -> Result<()> {
         self.writable()?;
         ensure!(
             self.draft.is_none(),
             "a draft is open. Send or postpone it first"
         );
-        let message = match source {
-            DraftSource::New => None,
-            DraftSource::Stored(_) => {
-                Some(self.scoped_messages()?.pop().context("draft is missing")?)
-            }
-            _ => Some(self.target_message()?),
+        let view = self.mailboxes[self.mailbox].clone();
+        if matches!(source, DraftSource::New) {
+            self.cancel_read();
+            let account = select_sender(&self.config, &view, senders, None)?;
+            let sender = self.config.accounts[account].sender()?;
+            self.draft = Some(DraftSession::new(
+                account,
+                crate::draft::new_message(&sender),
+            ));
+            return Ok(());
+        }
+
+        let message = if self.mode == Mode::Pager && !matches!(source, DraftSource::Stored(_)) {
+            DraftMessage::Open(Box::new(self.current_message()?.clone()))
+        } else {
+            let thread = self.selected_thread()?.to_owned();
+            self.cancel_pending_limit();
+            DraftMessage::Thread(ThreadRequest {
+                query: self.query(),
+                thread,
+            })
         };
-        let account = self.sender(rules, message.as_ref())?;
-        let sender = || self.config.accounts[account].sender();
-        let draft = match (source, message) {
-            (DraftSource::New, _) => {
-                DraftSession::new(account, crate::draft::new_message(&sender()?))
-            }
-            (DraftSource::Stored(role), Some(message)) => {
-                self.stored_draft(message, account, role)?
-            }
-            (DraftSource::Reply { all }, Some(message)) => {
-                let duplicate = self.message_file(&message)?.map(|(index, _)| index);
-                let reply = self.backend.reply_duplicate(&message.id, all, duplicate)?;
-                DraftSession::new(
-                    account,
-                    set_from(&String::from_utf8(reply)?, &sender()?.to_string()),
-                )
-            }
-            (DraftSource::Forward { introduction }, Some(message)) => {
-                let text = format!(
-                    "From: {}\nTo: \nSubject: Fwd: {}\n\n{introduction}\nFrom: {}\n\n{}",
-                    sender()?,
-                    one_line(&message.subject),
-                    one_line(&message.from),
-                    message.body
-                );
-                DraftSession::new(account, text)
-            }
-            _ => anyhow::bail!("no message selected"),
-        };
-        self.draft = Some(draft);
+        let ticket = self.reader.request(ReadRequest::Draft(DraftRequest {
+            view,
+            message,
+            source,
+            senders,
+        }))?;
+        if self.pending_read.is_some() {
+            self.continuations.clear();
+        }
+        self.pending_read = Some(PendingRead::new(ticket, ReadTarget::Draft));
         Ok(())
     }
 
@@ -3095,6 +3073,7 @@ impl App {
                     Some(ReadTarget::List(kind)) => kind.loading(),
                     Some(ReadTarget::Preview(_)) => "Loading calendar invitation… · Esc cancels",
                     Some(ReadTarget::OpenAttachment) => "Opening attachment… · Esc cancels",
+                    Some(ReadTarget::Draft) => "Preparing draft… · Esc cancels",
                     Some(ReadTarget::FilingSources) => "Preparing messages to move… · Esc cancels",
                     Some(ReadTarget::Folders) => "Searching for mailboxes… · Esc cancels",
                     _ => "Loading message… · Esc cancels",
@@ -3396,6 +3375,100 @@ fn scoped_messages(backend: &Backend, query: &str, thread: &str) -> Result<Vec<M
         .into_iter()
         .filter(|message| ids.contains(&message.id))
         .collect())
+}
+
+fn select_sender(
+    config: &Config,
+    view: &Mailbox,
+    rules: &[SenderRule],
+    files: Option<&[PathBuf]>,
+) -> Result<usize> {
+    rules
+        .iter()
+        .find_map(|rule| match rule {
+            SenderRule::SelectedMailbox => view.account,
+            SenderRule::UniqueMessageFolder => unique_owner(config, files?),
+            SenderRule::OnlyAccount => (config.accounts.len() == 1).then_some(0),
+            SenderRule::FirstAccount => (!config.accounts.is_empty()).then_some(0),
+        })
+        .context("select a physical account mailbox to choose a sender")
+}
+
+fn prepare_message_draft(
+    backend: &Backend,
+    config: &Config,
+    cancel: &Cancellation,
+    request: DraftRequest,
+) -> Result<DraftSession> {
+    let DraftRequest {
+        view,
+        message,
+        source,
+        senders,
+    } = request;
+    let message = match message {
+        DraftMessage::Open(message) => *message,
+        DraftMessage::Thread(thread) => {
+            let message = read_thread_headers(backend, thread)?
+                .pop()
+                .context("no messages match this view")?;
+            if matches!(source, DraftSource::Forward { .. }) {
+                read_body(backend, config, &view, &message.id, &message.files)?
+            } else {
+                message
+            }
+        }
+    };
+    ensure!(!cancel.is_cancelled(), "cancelled");
+    let account = select_sender(config, &view, senders, Some(&message.files))?;
+    let sender = || config.accounts[account].sender();
+    match source {
+        DraftSource::Stored(role) => {
+            let (_, path) = message_file(backend, config, &view, &message.id)?
+                .context("select a physical Drafts mailbox")?;
+            let root = config
+                .mail_root
+                .as_ref()
+                .context("configure mail_root for Drafts")?;
+            let folder = config.accounts[account]
+                .folder(role)
+                .context("configure a Drafts folder")?;
+            let expected = fs::canonicalize(root.join(folder)).context("resolve Drafts folder")?;
+            ensure!(
+                mail_moves::physical_folder(&path).as_deref() == Some(expected.as_path()),
+                "selected message has no file in that Drafts folder"
+            );
+            let source = operations::MaildirSource::open(&path)?;
+            let bytes = source.read_bytes()?;
+            ensure!(!cancel.is_cancelled(), "cancelled");
+            let imported = crate::draft::import_stored(bytes)?;
+            ensure!(!cancel.is_cancelled(), "cancelled");
+            source.ensure_current()?;
+            let mut draft = DraftSession::new(account, imported.text).with_source(source);
+            draft.restore_attachments(imported.attachments)?;
+            Ok(draft)
+        }
+        DraftSource::Reply { all } => {
+            let duplicate =
+                message_file(backend, config, &view, &message.id)?.map(|(index, _)| index);
+            let reply = backend.reply_duplicate(&message.id, all, duplicate)?;
+            Ok(DraftSession::new(
+                account,
+                set_from(&String::from_utf8(reply)?, &sender()?.to_string()),
+            ))
+        }
+        DraftSource::Forward { introduction } => {
+            let text = format!(
+                "From: {}\nTo: \nSubject: Fwd: {}\n\n{introduction}\nFrom: {}\n\n{}",
+                sender()?,
+                one_line(&message.subject),
+                one_line(&message.from),
+                message.body
+            );
+            Ok(DraftSession::new(account, text))
+        }
+        DraftSource::New => anyhow::bail!("new draft does not have a source message"),
+    }
 }
 
 fn read_thread_headers(backend: &Backend, request: ThreadRequest) -> Result<Vec<Message>> {
