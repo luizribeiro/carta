@@ -183,6 +183,29 @@ struct ActiveMaintenance {
     reindexing: bool,
 }
 
+enum MailSelection {
+    Message(String),
+    Threads { query: String, threads: Vec<String> },
+}
+
+impl MailSelection {
+    fn resolve(self, backend: &Backend) -> Result<BTreeSet<String>> {
+        let mut ids = BTreeSet::new();
+        match self {
+            Self::Message(id) => {
+                ids.insert(id);
+            }
+            Self::Threads { query, threads } => {
+                for thread in threads {
+                    ids.extend(backend.message_ids(&format!("({query}) AND {thread}"))?);
+                }
+            }
+        }
+        ensure!(!ids.is_empty(), "no matching messages");
+        Ok(ids)
+    }
+}
+
 struct ActiveDelivery {
     account: usize,
     success: &'static str,
@@ -1744,26 +1767,24 @@ impl App {
             .min(length.saturating_sub(1));
     }
 
-    fn targeted_ids(&mut self) -> Result<BTreeSet<String>> {
-        let mut ids = BTreeSet::new();
-        if std::mem::take(&mut self.target_tagged) {
-            for thread in &self.tagged {
-                ids.extend(
-                    self.backend
-                        .message_ids(&format!("({}) AND {thread}", self.query()))?,
-                );
+    fn mail_selection(&mut self) -> Result<MailSelection> {
+        Ok(if std::mem::take(&mut self.target_tagged) {
+            MailSelection::Threads {
+                query: self.query(),
+                threads: self.tagged.iter().cloned().collect(),
             }
         } else if self.mode == Mode::Pager {
-            ids.insert(self.current_message()?.id.clone());
+            MailSelection::Message(self.current_message()?.id.clone())
         } else {
-            ids.extend(self.backend.message_ids(&format!(
-                "({}) AND {}",
-                self.query(),
-                self.selected_thread()?
-            ))?);
-        }
-        ensure!(!ids.is_empty(), "no matching messages");
-        Ok(ids)
+            MailSelection::Threads {
+                query: self.query(),
+                threads: vec![self.selected_thread()?.to_owned()],
+            }
+        })
+    }
+
+    fn targeted_ids(&mut self) -> Result<BTreeSet<String>> {
+        self.mail_selection()?.resolve(&self.backend)
     }
 
     fn selected_inbox(&self) -> Option<&str> {
