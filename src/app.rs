@@ -49,6 +49,12 @@ enum Review {
     Tag(&'static str),
 }
 
+impl Mailbox {
+    fn includes_excluded(&self) -> bool {
+        matches!(self.review, Some(Review::Tag(_)))
+    }
+}
+
 struct PendingMailbox {
     ticket: u64,
     view: Mailbox,
@@ -67,6 +73,7 @@ enum MailboxOutput {
 struct ThreadRequest {
     query: String,
     thread: String,
+    include_excluded: bool,
 }
 
 enum ReadRequest {
@@ -475,7 +482,11 @@ struct ActiveFiling {
 
 enum MailSelection {
     Message(String),
-    Threads { query: String, threads: Vec<String> },
+    Threads {
+        query: String,
+        threads: Vec<String>,
+        include_excluded: bool,
+    },
 }
 
 enum TagTargets {
@@ -502,9 +513,16 @@ impl MailSelection {
             Self::Message(id) => {
                 ids.insert(id);
             }
-            Self::Threads { query, threads } => {
+            Self::Threads {
+                query,
+                threads,
+                include_excluded,
+            } => {
                 for thread in threads {
-                    ids.extend(backend.message_ids(&format!("({query}) AND {thread}"), false)?);
+                    ids.extend(
+                        backend
+                            .message_ids(&format!("({query}) AND {thread}"), include_excluded)?,
+                    );
                 }
             }
         }
@@ -565,7 +583,7 @@ type Continuation = fn(&mut App) -> Result<()>;
 
 pub struct App {
     config: Arc<Config>,
-    loader: Loader<String, Vec<Row>>,
+    loader: Loader<(String, bool), Vec<Row>>,
     reader: Loader<ReadRequest, ReaderResult>,
     outgoing_files: Loader<PathBuf, OutgoingAttachment>,
     writes: Sender<MailWrite>,
@@ -634,8 +652,8 @@ impl App {
         let search = backend.clone();
         let loader = Loader::stream(
             "carta-mailbox-loader",
-            move |query: String, cancel, publish| {
-                search.stream_rows(&query, false, &cancel, publish)
+            move |(query, include_excluded): (String, bool), cancel, publish| {
+                search.stream_rows(&query, include_excluded, &cancel, publish)
             },
         );
         let read_backend = backend.clone();
@@ -2213,9 +2231,19 @@ impl App {
         mailbox_query(&self.mailboxes[self.mailbox], &self.limit)
     }
 
+    fn thread_request(&self, thread: String) -> ThreadRequest {
+        ThreadRequest {
+            query: self.query(),
+            thread,
+            include_excluded: self.mailboxes[self.mailbox].includes_excluded(),
+        }
+    }
+
     fn request_mailbox(&mut self, index: usize, limit: String, switch: bool) -> Result<()> {
         let view = self.mailboxes[index].clone();
-        let ticket = self.loader.request(mailbox_query(&view, &limit))?;
+        let ticket = self
+            .loader
+            .request((mailbox_query(&view, &limit), view.includes_excluded()))?;
         let output = if switch || self.rows.is_empty() {
             MailboxOutput::Awaiting
         } else {
@@ -2472,10 +2500,9 @@ impl App {
         if self.mode == Mode::Pager {
             Ok(MessageSource::Message(self.current_message()?.id.clone()))
         } else {
-            Ok(MessageSource::Thread(ThreadRequest {
-                query: self.query(),
-                thread: self.selected_thread()?.to_owned(),
-            }))
+            Ok(MessageSource::Thread(
+                self.thread_request(self.selected_thread()?.to_owned()),
+            ))
         }
     }
 
@@ -2532,10 +2559,9 @@ impl App {
         let opened = entering
             || matches!(self.pending_target(), Some(ReadTarget::Thread(thread)) if thread.opened);
         self.cancel_pending_limit();
-        let ticket = self.reader.request(ReadRequest::Thread(ThreadRequest {
-            query: self.query(),
-            thread: id.clone(),
-        }))?;
+        let ticket = self
+            .reader
+            .request(ReadRequest::Thread(self.thread_request(id.clone())))?;
         self.cancel_attachment();
         self.continuations.clear();
         self.thread_scroll = None;
@@ -2758,18 +2784,17 @@ impl App {
     }
 
     fn mail_selection(&mut self) -> Result<MailSelection> {
-        Ok(if std::mem::take(&mut self.target_tagged) {
-            MailSelection::Threads {
-                query: self.query(),
-                threads: self.tagged.iter().cloned().collect(),
-            }
+        let threads = if std::mem::take(&mut self.target_tagged) {
+            self.tagged.iter().cloned().collect()
         } else if self.mode == Mode::Pager {
-            MailSelection::Message(self.current_message()?.id.clone())
+            return Ok(MailSelection::Message(self.current_message()?.id.clone()));
         } else {
-            MailSelection::Threads {
-                query: self.query(),
-                threads: vec![self.selected_thread()?.to_owned()],
-            }
+            vec![self.selected_thread()?.to_owned()]
+        };
+        Ok(MailSelection::Threads {
+            query: self.query(),
+            threads,
+            include_excluded: self.mailboxes[self.mailbox].includes_excluded(),
         })
     }
 
@@ -3026,10 +3051,7 @@ impl App {
         } else {
             let thread = self.selected_thread()?.to_owned();
             self.cancel_pending_limit();
-            DraftMessage::Thread(ThreadRequest {
-                query: self.query(),
-                thread,
-            })
+            DraftMessage::Thread(self.thread_request(thread))
         };
         self.request_read(
             ReadRequest::Draft(DraftRequest {
@@ -4305,7 +4327,7 @@ fn prepare_message_draft(
 fn read_thread_headers(backend: &Backend, request: ThreadRequest) -> Result<Vec<Message>> {
     let messages = backend.thread_headers(
         &format!("({}) AND {}", request.query, request.thread),
-        false,
+        request.include_excluded,
     )?;
     ensure!(!messages.is_empty(), "no messages match this view");
     Ok(messages)
