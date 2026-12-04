@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, bail, ensure};
-use smol::io::AsyncReadExt;
+use smol::io::{AsyncReadExt, AsyncWriteExt};
 use std::fs::{self, DirBuilder};
 use std::io::{self, Read, Seek, Write};
 use std::path::{Path, PathBuf};
@@ -474,71 +474,173 @@ pub fn run_mail_hook(command: &[String], config: Option<&Path>) -> Result<()> {
     let (program, args) = command
         .split_first()
         .context("mail hook command is empty")?;
-    let label = hook_excerpt(program.as_bytes());
-    let mut child = smol::process::Command::from(mail_command(program, args, config))
+    let label = format!("mail hook {}", hook_excerpt(program.as_bytes()));
+    let child = mail_command(program, args, config)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
-        .with_context(|| format!("start mail hook {label}"))?;
-    let mut stderr = child
-        .stderr
+        .with_context(|| format!("start {label}"))?;
+    wait_mail_process(child, &label, None)
+}
+
+pub fn run_mail_transport(program: &str, args: &[String], input: &[u8]) -> Result<()> {
+    let program_label = hook_excerpt(program.as_bytes());
+    let child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|source| SpawnError {
+            program: program_label.clone(),
+            source,
+        })?;
+    wait_mail_process(
+        child,
+        &format!("mail transport {program_label}"),
+        Some(input),
+    )
+}
+
+fn wait_mail_process(
+    mut child: std::process::Child,
+    label: &str,
+    input: Option<&[u8]>,
+) -> Result<()> {
+    let input = input.filter(|input| !input.is_empty());
+    let stdin = child
+        .stdin
         .take()
-        .expect("requested mail hook stderr pipe");
+        .filter(|_| input.is_some())
+        .map(mail_pipe)
+        .transpose();
+    let mut stderr = child.stderr.take().and_then(|pipe| mail_pipe(pipe).ok());
     let mut diagnostics = Vec::with_capacity(HOOK_TAIL_BYTES);
+    let mut written = input.is_none().then_some(Ok(()));
     let status = smol::block_on(async {
-        enum Progress {
-            Exited(io::Result<std::process::ExitStatus>),
-            Drained(io::Result<()>),
-        }
-        let mut wait = std::pin::pin!(child.status());
-        match smol::future::race(async { Progress::Exited(wait.as_mut().await) }, async {
-            Progress::Drained(drain_hook_stderr(&mut stderr, &mut diagnostics).await)
-        })
-        .await
-        {
-            Progress::Exited(status) => {
-                if status.as_ref().is_ok_and(|status| !status.success()) {
-                    // Descendants can inherit stderr after the command has exited.
-                    let mut buffer = [0; HOOK_TAIL_BYTES];
-                    for _ in 0..256 {
-                        let Some(Ok(count)) =
-                            smol::future::poll_once(stderr.read(&mut buffer)).await
-                        else {
-                            break;
-                        };
-                        if count == 0 {
-                            break;
-                        }
-                        append_hook_tail(&mut diagnostics, &buffer[..count]);
+        let mut wait = std::pin::pin!(wait_for_mail_child(&mut child));
+        let pump = async {
+            smol::future::zip(
+                async {
+                    if let Some(input) = input {
+                        written = Some(write_transport_input(stdin, input).await);
                     }
-                }
-                status.with_context(|| format!("wait for mail hook {label}"))
-            }
-            Progress::Drained(drain) => {
-                drop(stderr);
-                let status = wait
-                    .await
-                    .with_context(|| format!("wait for mail hook {label}"))?;
-                drain.with_context(|| format!("read mail hook {label} stderr ({status})"))?;
-                Ok(status)
-            }
+                },
+                async {
+                    if let Some(pipe) = &mut stderr {
+                        let _ = drain_hook_stderr(pipe, &mut diagnostics).await;
+                    }
+                    drop(stderr.take());
+                },
+            )
+            .await;
+            None
+        };
+        let status = match smol::future::race(async { Some(wait.as_mut().await) }, pump).await {
+            Some(status) => status,
+            None => wait.await,
         }
+        .with_context(|| format!("wait for {label}"))?;
+
+        if (!status.success() || !matches!(written, Some(Ok(()))))
+            && let Some(pipe) = &mut stderr
+        {
+            drain_ready_stderr(pipe, &mut diagnostics).await;
+        }
+        Ok::<_, anyhow::Error>(status)
     })?;
-    if !status.success() {
+    let diagnostic_suffix = || {
         let excerpt = hook_excerpt(&diagnostics);
         if excerpt.is_empty() {
-            bail!("mail hook {label} failed ({status})");
+            String::new()
+        } else {
+            format!(": {excerpt}")
         }
-        bail!("mail hook {label} failed ({status}): {excerpt}");
+    };
+    if !status.success() {
+        bail!("{label} failed ({status}){}", diagnostic_suffix());
+    }
+    match written {
+        Some(Ok(())) => {}
+        Some(Err(error)) if error.kind() == io::ErrorKind::BrokenPipe => {
+            bail!(
+                "{label} closed stdin before receiving all input ({status}){}",
+                diagnostic_suffix()
+            );
+        }
+        Some(Err(error)) => {
+            return Err(error)
+                .with_context(|| format!("write to {label} ({status}){}", diagnostic_suffix()));
+        }
+        None => bail!(
+            "{label} exited before receiving all input ({status}){}",
+            diagnostic_suffix()
+        ),
     }
     Ok(())
+}
+
+#[cfg(unix)]
+type MailPipe<T> = smol::Async<T>;
+
+#[cfg(unix)]
+fn mail_pipe<T: std::os::fd::AsFd>(pipe: T) -> io::Result<MailPipe<T>> {
+    smol::Async::new(pipe)
+}
+
+#[cfg(not(unix))]
+type MailPipe<T> = smol::Unblock<T>;
+
+#[cfg(not(unix))]
+fn mail_pipe<T: Send + 'static>(pipe: T) -> io::Result<MailPipe<T>> {
+    Ok(smol::Unblock::new(pipe))
+}
+
+async fn wait_for_mail_child(
+    child: &mut std::process::Child,
+) -> io::Result<std::process::ExitStatus> {
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
+        }
+        smol::Timer::after(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+async fn write_transport_input(
+    stdin: io::Result<Option<MailPipe<std::process::ChildStdin>>>,
+    input: &[u8],
+) -> io::Result<()> {
+    let mut stdin = stdin?.ok_or_else(|| io::Error::other("missing mail transport stdin"))?;
+    let mut chunks = input.chunks(16 * 1024).peekable();
+    while let Some(chunk) = chunks.next() {
+        stdin.write_all(chunk).await?;
+        if chunks.peek().is_some() {
+            smol::future::yield_now().await;
+        }
+    }
+    stdin.flush().await
+}
+
+async fn drain_ready_stderr(stderr: &mut MailPipe<std::process::ChildStderr>, tail: &mut Vec<u8>) {
+    // Descendants can inherit stderr after the command has exited.
+    let mut buffer = [0; HOOK_TAIL_BYTES];
+    for _ in 0..256 {
+        let Some(Ok(count)) = smol::future::poll_once(stderr.read(&mut buffer)).await else {
+            break;
+        };
+        if count == 0 {
+            break;
+        }
+        append_hook_tail(tail, &buffer[..count]);
+    }
 }
 
 const HOOK_TAIL_BYTES: usize = 4096;
 
 async fn drain_hook_stderr(
-    stderr: &mut smol::process::ChildStderr,
+    stderr: &mut MailPipe<std::process::ChildStderr>,
     tail: &mut Vec<u8>,
 ) -> io::Result<()> {
     let mut buffer = [0; HOOK_TAIL_BYTES];
@@ -669,6 +771,68 @@ fn run_command(command: &mut Command) -> Result<()> {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    #[cfg(unix)]
+    fn mail_transport_writes_the_payload_and_ignores_inherited_output() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let recording = root.path().join("original transport argument");
+        let args = [
+            "-c".into(),
+            "cat > \"$1\" && { sleep 5 >&2 & printf discarded; }".into(),
+            "test".into(),
+            recording.to_string_lossy().into_owned(),
+        ];
+        let payload = b"Subject: Transport test\r\n\r\nBody line.\r\n".repeat(16_384);
+        let started = std::time::Instant::now();
+        run_mail_transport("sh", &args, &payload)?;
+        assert!(started.elapsed() < std::time::Duration::from_secs(3));
+        assert_eq!(fs::read(recording)?, payload);
+        run_mail_transport("true", &[], b"")?;
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn mail_transport_reports_incomplete_input_when_a_descendant_holds_stdin() {
+        let args = [
+            "-c".into(),
+            "exec 3<&0; sleep 5 <&3 >&2 & printf 'sleeping descendant' >&2; exit 0".into(),
+        ];
+        let payload = vec![b'a'; 1024 * 1024];
+        let started = std::time::Instant::now();
+        let error = run_mail_transport("sh", &args, &payload).unwrap_err();
+        assert!(!error.is::<SpawnError>());
+        assert!(
+            error.to_string().contains("before receiving all input"),
+            "{error}"
+        );
+        assert!(error.to_string().contains("sleeping descendant"), "{error}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(3));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn mail_transport_separates_spawn_failure_from_direct_exit_status() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let missing = root.path().join("missing");
+        let error = run_mail_transport(&missing.to_string_lossy(), &[], b"").unwrap_err();
+        assert!(error.is::<SpawnError>());
+        let args = [
+            "-c".into(),
+            "cat >/dev/null; sleep 5 >&2 & printf 'direct child diagnostic' >&2; exit 19".into(),
+        ];
+        let started = std::time::Instant::now();
+        let error = run_mail_transport("sh", &args, b"test message").unwrap_err();
+        assert!(!error.is::<SpawnError>());
+        assert!(error.to_string().contains("exit status: 19"), "{error}");
+        assert!(
+            error.to_string().ends_with("direct child diagnostic"),
+            "{error}"
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(3));
+        Ok(())
+    }
 
     #[test]
     #[cfg(unix)]

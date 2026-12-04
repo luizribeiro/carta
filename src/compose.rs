@@ -224,7 +224,7 @@ impl DraftSession {
             }
         };
         self.submission = Submission::Unknown(recovery.clone());
-        if let Err(error) = operations::pipe(program, args, &bytes) {
+        if let Err(error) = operations::run_mail_transport(program, args, &bytes) {
             if error.is::<operations::SpawnError>() {
                 let cleanup = remove_if_present(&recovery)
                     .context("remove submission recovery file")
