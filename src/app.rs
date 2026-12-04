@@ -569,12 +569,9 @@ impl App {
                     == Some(root.join(folder).as_path()),
                 "selected message has no file in that Drafts folder"
             );
-            let raw = fs::read_to_string(&source).context("read draft from Maildir")?;
-            self.start_draft(Some((message.clone(), raw)))?;
-            if let Some(draft) = self.draft.take() {
-                self.draft = Some(draft.with_source(source));
-            }
-            return Ok(());
+            let source = operations::MaildirSource::open(&source)?;
+            let raw = source.read_text()?;
+            return self.open_draft(Some((message.clone(), raw)), Some(source));
         }
         self.message = messages
             .iter()
@@ -799,6 +796,14 @@ impl App {
     }
 
     fn start_draft(&mut self, source: Option<(Message, String)>) -> Result<()> {
+        self.open_draft(source, None)
+    }
+
+    fn open_draft(
+        &mut self,
+        source: Option<(Message, String)>,
+        file: Option<operations::MaildirSource>,
+    ) -> Result<()> {
         self.writable()?;
         if self.draft.is_some() {
             ensure!(
@@ -815,7 +820,12 @@ impl App {
         let text = source
             .map(|(_, text)| text)
             .unwrap_or_else(|| crate::draft::new_message(&account.address));
-        self.draft = Some(DraftSession::new(index, text));
+        let draft = DraftSession::new(index, text);
+        self.draft = Some(if let Some(file) = file {
+            draft.with_source(file)
+        } else {
+            draft
+        });
         self.enter(Mode::Compose);
         self.edit()
     }

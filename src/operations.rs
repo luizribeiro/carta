@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, bail, ensure};
 use std::fs::{self, DirBuilder};
-use std::io::{self, Write};
+use std::io::{self, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -66,39 +66,6 @@ impl MaildirWrite {
     }
 }
 
-pub fn replace_maildir_draft(folder: &Path, source: &Path, bytes: &[u8]) -> Result<bool> {
-    let Some(parent) = source.parent() else {
-        return Ok(false);
-    };
-    if !matches!(
-        parent.file_name().and_then(|name| name.to_str()),
-        Some("cur" | "new")
-    ) {
-        return Ok(false);
-    }
-
-    let Some(source_folder) = optional_canonical_path(parent.parent().unwrap_or(Path::new(".")))?
-    else {
-        return Ok(false);
-    };
-    if optional_canonical_path(folder)?.as_ref() != Some(&source_folder) {
-        return Ok(false);
-    }
-
-    match fs::symlink_metadata(source) {
-        Ok(metadata) => ensure!(metadata.is_file(), "draft source is not a regular file"),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
-        Err(error) => return Err(error).context("inspect original draft"),
-    }
-    create_private_directory(&folder.join("tmp"))?;
-    stage_message(folder, bytes)?
-        .persist(source)
-        .map_err(|error| error.error)
-        .context("replace original Maildir draft")?;
-    sync_maildir(folder, source)?;
-    Ok(true)
-}
-
 fn optional_canonical_path(path: &Path) -> Result<Option<PathBuf>> {
     let path = if path.as_os_str().is_empty() {
         Path::new(".")
@@ -119,17 +86,115 @@ pub struct MaildirSource {
 
 impl MaildirSource {
     pub fn open(path: &Path) -> Result<Self> {
-        let expected = fs::symlink_metadata(path).context("inspect selected Maildir file")?;
+        let directory = path.parent().context("missing Maildir source directory")?;
+        ensure!(
+            matches!(
+                directory.file_name().and_then(|name| name.to_str()),
+                Some("cur" | "new")
+            ),
+            "Maildir source must be directly in cur or new"
+        );
+        let filename = path
+            .file_name()
+            .context("missing Maildir source filename")?;
+        let path = directory
+            .canonicalize()
+            .context("resolve Maildir source directory")?
+            .join(filename);
+        let expected = fs::symlink_metadata(&path).context("inspect selected Maildir file")?;
         ensure!(expected.is_file(), "Maildir source is not a regular file");
-        let file = fs::File::open(path).context("open selected Maildir file")?;
+        let file = fs::File::open(&path).context("open selected Maildir file")?;
         ensure!(
             same_inode(&expected, &file.metadata()?),
             "Maildir source changed during selection"
         );
-        Ok(Self {
-            path: path.to_owned(),
-            file,
-        })
+        Ok(Self { path, file })
+    }
+
+    pub fn read_text(&self) -> Result<String> {
+        self.ensure_current()?;
+        let mut file = &self.file;
+        let mut text = String::new();
+        file.rewind().context("rewind selected Maildir file")?;
+        file.read_to_string(&mut text)
+            .context("read selected Maildir file")?;
+        Ok(text)
+    }
+
+    pub fn ensure_current(&self) -> Result<()> {
+        ensure!(
+            self.is_current()?,
+            "selected Maildir file disappeared: {}",
+            self.path.display()
+        );
+        Ok(())
+    }
+
+    pub fn recovery_key(&self) -> Result<String> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            use std::time::UNIX_EPOCH;
+
+            let metadata = self
+                .file
+                .metadata()
+                .context("identify selected Maildir source")?;
+            let mut key = format!("{:x}-{:x}", metadata.dev(), metadata.ino());
+            if let Ok(created) = metadata.created()
+                && let Ok(created) = created.duration_since(UNIX_EPOCH)
+            {
+                key.push_str(&format!("-{:x}", created.as_nanos()));
+            }
+            Ok(key)
+        }
+        #[cfg(not(unix))]
+        bail!("persistent Maildir source identity is unavailable on this platform")
+    }
+
+    fn is_current(&self) -> Result<bool> {
+        match fs::symlink_metadata(&self.path) {
+            Ok(current) => {
+                ensure!(
+                    same_inode(&self.file.metadata()?, &current),
+                    "selected Maildir file was replaced: {}",
+                    self.path.display()
+                );
+                Ok(true)
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error).context("inspect selected Maildir file"),
+        }
+    }
+
+    pub fn replace_draft(&self, folder: &Path, bytes: &[u8]) -> Result<Option<PathBuf>> {
+        if !self.is_current()?
+            || optional_canonical_path(folder)?.as_deref()
+                != self.path.parent().and_then(Path::parent)
+        {
+            return Ok(None);
+        }
+
+        create_private_directory(&folder.join("tmp"))?;
+        let staged = stage_message(folder, bytes)?;
+        self.ensure_current()?;
+        staged
+            .persist(&self.path)
+            .map_err(|error| error.error)
+            .context("replace original Maildir draft")?;
+        sync_maildir(folder, &self.path)?;
+        Ok(Some(self.path.clone()))
+    }
+
+    pub fn remove_draft(&self) -> Result<()> {
+        if self.is_current()? {
+            fs::remove_file(&self.path).context("unlink selected Maildir draft")?;
+        }
+        sync_directory(
+            self.path
+                .parent()
+                .context("missing Maildir source directory")?,
+        )
     }
 
     pub fn move_to(&self, destination: &Path) -> Result<PathBuf> {
@@ -163,9 +228,7 @@ fn move_selected_maildir(
         "selected Maildir file changed before filing"
     );
 
-    for directory in ["tmp", "new", "cur"] {
-        create_private_directory(&destination.join(directory))?;
-    }
+    create_move_directories(destination)?;
     let target_directory = destination.join(mailbox_state);
     if target_directory
         .canonicalize()
@@ -181,22 +244,7 @@ fn move_selected_maildir(
     let name = moved_maildir_name(&resolved_source, original)?;
     let target = target_directory.join(name);
 
-    match fs::hard_link(&resolved_source, &target) {
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-            let existing =
-                fs::symlink_metadata(&target).context("inspect existing Maildir destination")?;
-            ensure!(
-                same_inode(original, &existing),
-                "Maildir destination already exists: {}",
-                target.display()
-            );
-        }
-        Err(error) if error.kind() == io::ErrorKind::CrossesDevices => {
-            bail!("Maildir source and destination are on different filesystems");
-        }
-        Err(error) => return Err(error).context("link message into destination Maildir"),
-    }
+    publish_selected_link(&resolved_source, destination, &target, original)?;
     sync_maildir(destination, &target)?;
     #[cfg(unix)]
     {
@@ -213,6 +261,81 @@ fn move_selected_maildir(
     sync_directory(&source_directory)
         .context("message moved, but syncing its previous directory failed")?;
     Ok(target)
+}
+
+fn publish_selected_link(
+    source: &Path,
+    destination: &Path,
+    target: &Path,
+    original: &fs::Metadata,
+) -> Result<()> {
+    // Verify the link in tmp, before a Maildir reader can see it or act on it.
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("carta-link-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(fs::Permissions::from_mode(0o700));
+    }
+    let staging = builder
+        .tempdir_in(destination.join("tmp"))
+        .context("create private Maildir link directory")?;
+    let link = staging.path().join("message");
+    hard_link(source, &link).context("stage selected Maildir file")?;
+    let staged = fs::symlink_metadata(&link).context("inspect staged Maildir file")?;
+    ensure!(
+        same_inode(original, &staged),
+        "selected Maildir file changed before publishing"
+    );
+
+    match hard_link(&link, target) {
+        Ok(()) => Ok(()),
+        Err(error)
+            if error
+                .downcast_ref::<io::Error>()
+                .is_some_and(|error| error.kind() == io::ErrorKind::AlreadyExists) =>
+        {
+            let existing =
+                fs::symlink_metadata(target).context("inspect existing Maildir destination")?;
+            ensure!(
+                same_inode(original, &existing),
+                "Maildir destination already exists: {}",
+                target.display()
+            );
+            Ok(())
+        }
+        Err(error) => Err(error).context("link message into destination Maildir"),
+    }
+}
+
+fn hard_link(source: &Path, target: &Path) -> Result<()> {
+    match fs::hard_link(source, target) {
+        Err(error) if error.kind() == io::ErrorKind::CrossesDevices => {
+            bail!("Maildir source and destination are on different filesystems");
+        }
+        result => Ok(result?),
+    }
+}
+
+fn create_move_directories(destination: &Path) -> Result<()> {
+    for name in ["tmp", "new", "cur"] {
+        let directory = destination.join(name);
+        match fs::symlink_metadata(&directory) {
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                create_private_directory(&directory)?;
+            }
+            Err(error) => return Err(error).context("inspect destination Maildir directory"),
+        }
+        let metadata =
+            fs::symlink_metadata(&directory).context("inspect destination Maildir directory")?;
+        ensure!(
+            metadata.is_dir(),
+            "destination Maildir requires a real directory: {}",
+            directory.display()
+        );
+    }
+    Ok(())
 }
 
 fn moved_maildir_name(source: &Path, _metadata: &fs::Metadata) -> Result<String> {
@@ -295,7 +418,7 @@ fn sync_maildir(folder: &Path, published: &Path) -> Result<()> {
     Ok(())
 }
 
-fn create_private_directory(path: &Path) -> Result<()> {
+pub(crate) fn create_private_directory(path: &Path) -> Result<()> {
     let mut builder = DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]
@@ -306,7 +429,7 @@ fn create_private_directory(path: &Path) -> Result<()> {
     builder.create(path).context("create Maildir directory")
 }
 
-fn sync_directory(_path: &Path) -> Result<()> {
+pub(crate) fn sync_directory(_path: &Path) -> Result<()> {
     #[cfg(unix)]
     std::fs::File::open(_path)
         .and_then(|directory| directory.sync_all())
@@ -384,6 +507,50 @@ fn run_command(command: &mut Command) -> Result<()> {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    #[cfg(unix)]
+    fn filing_refuses_symlinks_in_the_destination_maildir() -> Result<()> {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir()?;
+        let source = write_maildir(&root.path().join("Inbox"), b"Selected", "S")?;
+        let real = root.path().join("elsewhere");
+        fs::create_dir(&real)?;
+        for name in ["tmp", "new", "cur"] {
+            let destination = root.path().join(format!("archive-{name}"));
+            fs::create_dir(&destination)?;
+            symlink(&real, destination.join(name))?;
+            let error = move_maildir(&source, &destination).unwrap_err();
+            assert!(error.to_string().contains("requires a real directory"));
+            assert_eq!(fs::read(&source)?, b"Selected");
+            assert_eq!(fs::read_dir(&real)?.count(), 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn avoids_publishing_a_replacement_link_during_filing() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let source = write_maildir(&root.path().join("Inbox"), b"Selected", "S")?;
+        let selection = MaildirSource::open(&source)?;
+        let original = selection.file.metadata()?;
+        let destination = root.path().join("Archive");
+        for directory in ["tmp", "cur"] {
+            fs::create_dir_all(destination.join(directory))?;
+        }
+        let target = destination.join("cur/message:2,S");
+        fs::rename(&source, source.with_extension("original"))?;
+        fs::write(&source, "Replacement")?;
+
+        let error = publish_selected_link(&source, &destination, &target, &original).unwrap_err();
+        assert!(error.to_string().contains("changed before publishing"));
+        assert!(!target.exists());
+        assert_eq!(fs::read_dir(destination.join("tmp"))?.count(), 0);
+        assert_eq!(fs::read_to_string(&source)?, "Replacement");
+        Ok(())
+    }
 
     #[cfg(unix)]
     #[test]

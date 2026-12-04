@@ -2,7 +2,7 @@ use crate::{config::Account, draft, operations};
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     fs,
-    io::Write,
+    io::{self, Write},
     path::{Path, PathBuf},
 };
 use tempfile::TempDir;
@@ -11,7 +11,7 @@ pub struct DraftSession {
     pub account: usize,
     pub text: String,
     submission: Submission,
-    source: Option<PathBuf>,
+    source: Option<operations::MaildirSource>,
 }
 
 enum Submission {
@@ -27,6 +27,11 @@ enum SentCopy {
     Pending { folder: PathBuf, bytes: Vec<u8> },
     Filing(operations::MaildirWrite),
     Filed,
+}
+
+enum Recovery {
+    Created(PathBuf),
+    Existing(PathBuf),
 }
 
 pub struct EditorJob {
@@ -62,7 +67,7 @@ impl DraftSession {
         }
     }
 
-    pub fn with_source(mut self, source: PathBuf) -> Self {
+    pub fn with_source(mut self, source: operations::MaildirSource) -> Self {
         self.source = Some(source);
         self
     }
@@ -70,9 +75,9 @@ impl DraftSession {
     pub fn postpone(&self, folder: &Path) -> Result<PathBuf> {
         self.ensure_editable()?;
         if let Some(source) = &self.source
-            && operations::replace_maildir_draft(folder, source, self.text.as_bytes())?
+            && let Some(path) = source.replace_draft(folder, self.text.as_bytes())?
         {
-            return Ok(source.clone());
+            return Ok(path);
         }
         operations::write_maildir(folder, self.text.as_bytes(), "DS")
     }
@@ -99,34 +104,54 @@ impl DraftSession {
             matches!(self.submission, Submission::Editing),
             "submission already attempted"
         );
+        if let Some(source) = &self.source {
+            let path = draft_recovery_path(&recovery_directory()?, source)?;
+            match fs::symlink_metadata(&path) {
+                Ok(_) => return unknown_submission(&path),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error).context("check for an unresolved submission"),
+            }
+        }
         Ok(())
     }
 
     pub fn submit(&mut self, account: &Account, sent_folder: Option<&Path>) -> Result<()> {
-        self.submit_with_recovery(account, sent_folder, recovery_copy)
+        self.submit_with_recovery(account, sent_folder, recovery_directory)
     }
 
     fn submit_with_recovery(
         &mut self,
         account: &Account,
         sent_folder: Option<&Path>,
-        recover: impl FnOnce(&[u8]) -> Result<PathBuf>,
+        state_directory: impl FnOnce() -> Result<PathBuf>,
     ) -> Result<()> {
         match &self.submission {
             Submission::Editing => {}
-            Submission::Unknown(path) => bail!(
-                "submission outcome is unknown. Verify delivery before retrying. Recovery: {}",
-                path.display()
-            ),
+            Submission::Unknown(path) => return unknown_submission(path),
             Submission::Accepted { .. } => return self.finish_sent(),
         }
 
+        if let Some(source) = &self.source {
+            source.ensure_current()?;
+        }
         let (program, args) = account
             .send_command
             .split_first()
             .context("configure a send command")?;
         let bytes = draft::prepare(&self.text, &account.address)?;
-        let recovery = recover(&bytes)?;
+        let directory = state_directory()?;
+        let requested_path = self
+            .source
+            .as_ref()
+            .map(|source| draft_recovery_path(&directory, source))
+            .transpose()?;
+        let recovery = match save_recovery(&directory, &bytes, requested_path)? {
+            Recovery::Created(path) => path,
+            Recovery::Existing(path) => {
+                self.submission = Submission::Unknown(path.clone());
+                return unknown_submission(&path);
+            }
+        };
         self.submission = Submission::Unknown(recovery.clone());
         operations::pipe(program, args, &bytes).with_context(|| {
             format!(
@@ -166,12 +191,9 @@ impl DraftSession {
             *sent_copy = SentCopy::Filed;
         }
         if let Some(source) = &self.source {
-            remove_if_present(source).with_context(|| {
-                format!(
-                    "message accepted. Original draft removal can be retried: {}",
-                    source.display()
-                )
-            })?;
+            source
+                .remove_draft()
+                .context("message accepted. Original draft removal can be retried")?;
             self.source = None;
         }
         remove_if_present(recovery).with_context(|| {
@@ -191,25 +213,54 @@ fn remove_if_present(path: &Path) -> std::io::Result<()> {
     }
 }
 
-fn recovery_copy(bytes: &[u8]) -> Result<PathBuf> {
+fn unknown_submission(path: &Path) -> Result<()> {
+    bail!(
+        "submission outcome is unknown. Verify delivery before retrying. Recovery: {}",
+        path.display()
+    )
+}
+
+fn recovery_directory() -> Result<PathBuf> {
     let base = std::env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::home_dir().map(|home| home.join(".local/state")))
         .context("locate Carta state directory")?;
-    let directory = base.join("carta/submissions");
-    fs::create_dir_all(&directory)?;
-    save_recovery(&directory, bytes)
+    Ok(base.join("carta/submissions"))
 }
 
-fn save_recovery(directory: &Path, bytes: &[u8]) -> Result<PathBuf> {
+fn draft_recovery_path(directory: &Path, source: &operations::MaildirSource) -> Result<PathBuf> {
+    Ok(directory.join(format!("draft-{}.eml", source.recovery_key()?)))
+}
+
+fn save_recovery(
+    directory: &Path,
+    bytes: &[u8],
+    requested_path: Option<PathBuf>,
+) -> Result<Recovery> {
+    operations::create_private_directory(directory)
+        .context("create submission recovery directory")?;
     let mut recovery = tempfile::Builder::new()
         .prefix("submission-")
-        .suffix(".eml")
-        .tempfile_in(directory)?;
-    recovery.write_all(bytes)?;
-    recovery.as_file().sync_all()?;
-    let (_, path) = recovery.keep().map_err(|error| error.error)?;
-    Ok(path)
+        .tempfile_in(directory)
+        .context("create private submission recovery file")?;
+    recovery
+        .write_all(bytes)
+        .context("write submission recovery file")?;
+    recovery
+        .as_file()
+        .sync_all()
+        .context("sync submission recovery file")?;
+    let path = requested_path.unwrap_or_else(|| recovery.path().with_extension("eml"));
+    match recovery.persist_noclobber(&path) {
+        Ok(_) => {
+            operations::sync_directory(directory).context("sync submission recovery directory")?;
+            Ok(Recovery::Created(path))
+        }
+        Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {
+            Ok(Recovery::Existing(path))
+        }
+        Err(error) => Err(error.error).context("publish submission recovery file"),
+    }
 }
 
 fn without_bcc(bytes: &[u8]) -> Vec<u8> {
@@ -246,18 +297,46 @@ mod tests {
         let root = tempfile::tempdir()?;
         let folder = root.path().join("Drafts");
         let original = operations::write_maildir(&folder, b"Old draft", "DS")?;
-        let session = DraftSession::new(0, MESSAGE.into()).with_source(original.clone());
+        let session = DraftSession::new(0, MESSAGE.into())
+            .with_source(operations::MaildirSource::open(&original)?);
+        let other = root.path().join("OtherDrafts");
+        let copy = session.postpone(&other)?;
+        assert!(copy.starts_with(&other));
         assert_eq!(session.postpone(&folder)?, original);
         assert_eq!(fs::read(&original)?, MESSAGE.as_bytes());
         assert_eq!(fs::read_dir(folder.join("cur"))?.count(), 1);
 
-        let other = root.path().join("OtherDrafts");
-        let copy = session.postpone(&other)?;
-        assert!(copy.starts_with(&other));
+        let session = DraftSession::new(0, MESSAGE.into())
+            .with_source(operations::MaildirSource::open(&original)?);
         fs::remove_file(original)?;
         let recreated = session.postpone(&folder)?;
         assert_ne!(recreated, copy);
         assert_eq!(fs::read(recreated)?, MESSAGE.as_bytes());
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn replaced_draft_cannot_be_postponed_or_submitted() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let drafts = root.path().join("Drafts");
+        let source = operations::write_maildir(&drafts, MESSAGE.as_bytes(), "DS")?;
+        let pinned = operations::MaildirSource::open(&source)?;
+        assert_eq!(pinned.read_text()?, MESSAGE);
+        let mut session = DraftSession::new(0, MESSAGE.into()).with_source(pinned);
+        let log = root.path().join("transport-log");
+        let account = account(&log, "cat >> \"$1\"");
+        fs::rename(&source, source.with_extension("original"))?;
+        fs::write(&source, "A different draft")?;
+
+        let error = session.postpone(&drafts).unwrap_err();
+        assert!(error.to_string().contains("was replaced"));
+        let error = session
+            .submit_with_recovery(&account, None, || panic!("must not submit"))
+            .unwrap_err();
+        assert!(error.to_string().contains("was replaced"));
+        assert!(!log.exists());
+        assert_eq!(fs::read_to_string(source)?, "A different draft");
         Ok(())
     }
 
@@ -269,9 +348,10 @@ mod tests {
         let sent = root.path().join("Sent");
         let log = root.path().join("transport-log");
         let source = operations::write_maildir(&drafts, MESSAGE.as_bytes(), "DS")?;
-        let mut session = DraftSession::new(0, MESSAGE.into()).with_source(source.clone());
+        let mut session = DraftSession::new(0, MESSAGE.into())
+            .with_source(operations::MaildirSource::open(&source)?);
         let account = account(&log, "cat >> \"$1\"");
-        let recovery = |bytes: &[u8]| save_recovery(root.path(), bytes);
+        let recovery = || Ok(root.path().join("recovery"));
 
         fs::write(&sent, "temporarily blocked")?;
         let error = session
@@ -282,16 +362,17 @@ mod tests {
         assert!(session.postpone(&drafts).is_err());
 
         fs::remove_file(&sent)?;
-        fs::remove_file(&source)?;
-        fs::create_dir(&source)?;
+        let original = source.with_extension("original");
+        fs::rename(&source, &original)?;
+        fs::write(&source, "A different draft")?;
         let error = session
             .submit_with_recovery(&account, Some(&sent), recovery)
             .unwrap_err();
         assert!(error.to_string().contains("Original draft removal"));
         assert_eq!(fs::read_dir(sent.join("cur"))?.count(), 1);
 
-        fs::remove_dir(&source)?;
-        fs::write(&source, MESSAGE)?;
+        assert_eq!(fs::read_to_string(&source)?, "A different draft");
+        fs::rename(&original, &source)?;
         session.submit_with_recovery(&account, Some(&sent), recovery)?;
         assert!(!source.exists());
         let filed = fs::read_dir(sent.join("cur"))?.next().unwrap()?.path();
@@ -308,12 +389,53 @@ mod tests {
 
     #[test]
     #[cfg(unix)]
+    fn unknown_submission_blocks_a_reopened_draft_after_maildir_flag_change() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir()?;
+        let drafts = root.path().join("Drafts");
+        let source = operations::write_maildir(&drafts, MESSAGE.as_bytes(), "DS")?;
+        let log = root.path().join("transport-log");
+        let account = account(&log, "cat >> \"$1\"; exit 1");
+        let directory = root.path().join("recovery");
+        let state_directory = || Ok(directory.clone());
+        let pinned = operations::MaildirSource::open(&source)?;
+        let record = draft_recovery_path(&directory, &pinned)?;
+        let mut first = DraftSession::new(0, MESSAGE.into()).with_source(pinned);
+
+        let error = first
+            .submit_with_recovery(&account, None, state_directory)
+            .unwrap_err();
+        assert!(error.to_string().contains("submission outcome is unknown"));
+        assert_eq!(fs::metadata(&record)?.permissions().mode() & 0o077, 0);
+        let original_recovery = fs::read(&record)?;
+        drop(first);
+
+        let filename = source.file_name().unwrap().to_str().unwrap();
+        let flagged_source = source.with_file_name(filename.replace(":2,DS", ":2,DFS"));
+        fs::rename(&source, &flagged_source)?;
+        let pinned = operations::MaildirSource::open(&flagged_source)?;
+        assert_eq!(draft_recovery_path(&directory, &pinned)?, record);
+        let changed_text = MESSAGE.replace("Follow-up", "Edited follow-up");
+        let mut reopened = DraftSession::new(0, changed_text).with_source(pinned);
+        let error = reopened
+            .submit_with_recovery(&account, None, state_directory)
+            .unwrap_err();
+        assert!(error.to_string().contains("submission outcome is unknown"));
+        assert_eq!(fs::read(&record)?, original_recovery);
+        assert_eq!(fs::read_dir(&directory)?.count(), 1);
+        assert_eq!(fs::read_to_string(log)?.matches("Subject:").count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(unix)]
     fn unknown_delivery_preserves_recovery_and_disallows_changes() -> Result<()> {
         let root = tempfile::tempdir()?;
         let account = account(&root.path().join("transport-log"), "cat >> \"$1\"; exit 1");
         let mut session = DraftSession::new(0, MESSAGE.into());
         let error = session
-            .submit_with_recovery(&account, None, |bytes| save_recovery(root.path(), bytes))
+            .submit_with_recovery(&account, None, || Ok(root.path().join("recovery")))
             .unwrap_err();
         assert!(error.to_string().contains("submission outcome is unknown"));
         let Submission::Unknown(recovery) = &session.submission else {
@@ -324,7 +446,7 @@ mod tests {
         assert!(session.editor_job("false".into()).is_err());
         assert!(
             session
-                .submit_with_recovery(&account, None, |_| panic!("must not retry"))
+                .submit_with_recovery(&account, None, || panic!("must not retry"))
                 .is_err()
         );
         Ok(())
