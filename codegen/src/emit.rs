@@ -165,6 +165,7 @@ pub fn generate(program: &Program<'_>) -> Result<String> {
                 let folder = unit(quote!(Folder), folder);
                 quote!(ViewSource::Folder { folder: #folder, filter: #filter })
             }
+            crate::ViewSource::PendingMoves => quote!(ViewSource::PendingMoves),
         };
         quote!(View { id: #id, title: #title, source: #source })
     });

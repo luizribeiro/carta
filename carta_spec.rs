@@ -330,6 +330,11 @@ pub const VIEWS: &[View] = &[
     view("drafts", "Drafts", Folder::Drafts, ""),
     view("starred", "Starred", Folder::Starred, ""),
     view("sent", "Sent", Folder::Sent, ""),
+    View {
+        id: "pending-moves",
+        title: "Pending moves",
+        source: ViewSource::PendingMoves,
+    },
 ];
 
 const fn view(id: &'static str, title: &'static str, folder: Folder, filter: &'static str) -> View {
@@ -510,6 +515,12 @@ pub const BINDINGS: &[Binding] = &[
     binding(MAIL, &[C('g'), C('d')], &[A::View("drafts")], "Drafts"),
     binding(MAIL, &[C('g'), C('s')], &[A::View("starred")], "Starred"),
     binding(MAIL, &[C('g'), C('#')], &[A::View("trash")], "Trash"),
+    binding(
+        MAIL,
+        &[C('g'), C('m')],
+        &[A::View("pending-moves")],
+        "Pending moves",
+    ),
     binding(
         MAIL,
         &[C('P')],

@@ -346,6 +346,7 @@ pub enum ViewSource {
         folder: Folder,
         filter: &'static str,
     },
+    PendingMoves,
 }
 
 #[derive(Clone, Copy, Debug)]

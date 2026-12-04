@@ -40,6 +40,7 @@ struct Mailbox {
     folder: Option<Folder>,
     physical: Option<String>,
     discovered: bool,
+    review: bool,
 }
 
 struct PendingMailbox {
@@ -815,6 +816,7 @@ impl App {
                 folder: None,
                 physical: None,
                 discovered: false,
+                review: false,
             });
             mailboxes.len() - 1
         } else {
@@ -1570,6 +1572,18 @@ impl App {
     }
 
     pub(crate) fn act(&mut self, action: Action) -> Result<()> {
+        ensure!(
+            !self.mailboxes[self.mailbox].review
+                || !matches!(
+                    action,
+                    Action::StageMove { .. }
+                        | Action::ToggleTag(..)
+                        | Action::ToggleUnread
+                        | Action::ChooseDestination
+                        | Action::FileMessages { .. }
+                ),
+            "This view is for inspection. Open the account Inbox to change marks or file mail"
+        );
         if self.pending_tags != 0 && matches!(action, Action::Quit) {
             anyhow::bail!("Tag updates are running. Quit after they finish");
         }
@@ -1996,7 +2010,7 @@ impl App {
     }
 
     fn mark_current_read(&mut self) -> Result<()> {
-        if self.read_only || self.mode != Mode::Pager {
+        if self.read_only || self.mode != Mode::Pager || self.mailboxes[self.mailbox].review {
             return Ok(());
         }
         let message = self.current_message()?;
@@ -3805,6 +3819,35 @@ mod tests {
     }
 
     #[test]
+    fn pending_moves_is_an_inspection_view_without_a_physical_destination() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut app = app_fixture(root.path())?;
+        app.mailbox = app
+            .mailboxes
+            .iter()
+            .position(|view| view.id == "pending-moves")
+            .unwrap();
+        assert!(app.mailboxes[app.mailbox].review);
+        assert!(
+            !app.chooser_mailboxes(true)
+                .any(|(index, _)| index == app.mailbox)
+        );
+        app.mode = Mode::Pager;
+        app.mark_current_read()?;
+        app.target_tagged = true;
+        let error = app
+            .act(Action::StageMove {
+                tag: "to-trash",
+                remove: &[],
+            })
+            .unwrap_err();
+        assert!(error.to_string().contains("inspection"));
+        assert!(app.target_tagged);
+        assert!(app.act(Action::ChooseDestination).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn compose_shows_the_attachment_count_above_the_draft() -> Result<()> {
         let root = tempfile::tempdir()?;
         let mut app = compose_fixture(root.path())?;
@@ -4537,7 +4580,24 @@ fn save_private(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
 fn mailboxes(config: &Config) -> Vec<Mailbox> {
     let mut mailboxes = Vec::new();
     for view in generated::VIEWS {
-        let ViewSource::Folder { folder, filter } = view.source;
+        let ViewSource::Folder { folder, filter } = view.source else {
+            if let Some(query) = mail_moves::pending_query(
+                config.accounts.iter().map(|account| account.inbox.as_str()),
+                generated::MOVE_ROUTES,
+            ) {
+                mailboxes.push(Mailbox {
+                    id: view.id.into(),
+                    title: view.title.into(),
+                    query,
+                    account: None,
+                    folder: Some(Folder::Inbox),
+                    physical: None,
+                    discovered: false,
+                    review: true,
+                });
+            }
+            continue;
+        };
         let folders = config
             .accounts
             .iter()
@@ -4563,14 +4623,15 @@ fn mailboxes(config: &Config) -> Vec<Mailbox> {
             folder: Some(folder),
             physical: None,
             discovered: false,
+            review: false,
         });
     }
     for (index, account) in config.accounts.iter().enumerate() {
         for view in generated::VIEWS {
-            let ViewSource::Folder { folder, filter } = view.source;
-            if filter.is_empty()
-                && let Some(physical) = account.folder(folder)
-            {
+            let ViewSource::Folder { folder, filter: "" } = view.source else {
+                continue;
+            };
+            if let Some(physical) = account.folder(folder) {
                 mailboxes.push(Mailbox {
                     id: format!("{}:{}", account.name, view.id),
                     title: format!("{} · {}", account.name, view.title),
@@ -4579,6 +4640,7 @@ fn mailboxes(config: &Config) -> Vec<Mailbox> {
                     folder: Some(folder),
                     physical: Some(physical.to_owned()),
                     discovered: false,
+                    review: false,
                 });
             }
         }
@@ -4603,6 +4665,7 @@ fn append_discovered(config: &Config, mailboxes: &mut Vec<Mailbox>, folders: Vec
             folder: None,
             physical: Some(name),
             discovered: true,
+            review: false,
         });
     }
 }
