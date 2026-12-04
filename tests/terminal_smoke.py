@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import pty
+import re
 import select
 import shlex
 import shutil
@@ -20,6 +21,7 @@ import sys
 import tempfile
 import termios
 import time
+from datetime import datetime, timezone
 from email import policy
 from email.message import EmailMessage
 from email.parser import BytesParser
@@ -35,6 +37,7 @@ REFRESH_SUBJECT = "Message found by timed read-only refresh"
 SECOND_BODY = "Second account fixture body"
 DUPLICATE_BODY = "First account copy of second message"
 DECOY_SUBJECT = "Newer fixture thread"
+DECOY_BODY = "Separate fixture body"
 ATTACHMENT_NAME = "sample.bin"
 OUTBOUND_ATTACHMENT_NAME = "outbound fixture.bin"
 ATTACHMENT_BYTES = b"Carta\x00fixture\xff\r\n" + bytes(range(256))
@@ -75,7 +78,7 @@ def create_maildir(folder):
 
 def create_fixture(
     work, *, compose=False, archive=False, duplicate=False, projects=False, drafts=False,
-    outbound=False, sync=False, trash=False,
+    outbound=False, sync=False, trash=False, reader=False,
 ):
     mail = work / "mail"
     accounts = {"one": "one@example.test", "two": "two@example.test"}
@@ -134,16 +137,19 @@ def create_fixture(
     )
 
     one, two = (mail / name / "Inbox" for name in accounts)
+    first_body = FIRST_BODY
+    if reader:
+        first_body += "\n" + "\n".join(f"Reader body row {row:02}" for row in range(1, 45))
     write_message(
         one, "first", accounts["one"], THREAD_SUBJECT, 1,
-        f"{FIRST_BODY}\n\nMore information: {FIXTURE_URL}",
+        f"{first_body}\n\nMore information: {FIXTURE_URL}",
         attachment=True,
     )
     write_message(
         two, "second", accounts["two"], f"Re: {THREAD_SUBJECT}", 2,
         SECOND_BODY, parent="first",
     )
-    write_message(one, "decoy", accounts["one"], DECOY_SUBJECT, 3, "Separate fixture body")
+    write_message(one, "decoy", accounts["one"], DECOY_SUBJECT, 3, DECOY_BODY)
     if duplicate:
         write_message(
             one, "second", accounts["one"], f"Re: {THREAD_SUBJECT}", 2,
@@ -322,7 +328,7 @@ with source.open("rb") as incoming, target.open("xb") as received:
     return [sys.executable, str(hook), str(notmuch_config)]
 
 
-def watch_notmuch(work, env):
+def watch_notmuch(work, env, *, delay_query=None, delay_show=None):
     real_notmuch = shutil.which("notmuch", path=env["PATH"])
     if real_notmuch is None:
         raise RuntimeError("notmuch is required for the PTY fixture")
@@ -335,10 +341,15 @@ def watch_notmuch(work, env):
 import json
 import os
 import sys
+import time
 
+arguments = sys.argv[1:]
 with open({str(log)!r}, "a", encoding="utf-8") as calls:
-    calls.write(json.dumps(sys.argv[1:]) + "\\n")
-os.execv({real_notmuch!r}, [{real_notmuch!r}, *sys.argv[1:]])
+    calls.write(json.dumps(arguments) + "\\n")
+delayed = {{"search": {delay_query!r}, "show": {delay_show!r}}}
+if any(command in arguments and query in arguments for command, query in delayed.items()):
+    time.sleep(6)
+os.execv({real_notmuch!r}, [{real_notmuch!r}, *arguments])
 """,
         encoding="utf-8",
     )
@@ -361,9 +372,12 @@ class Terminal:
     def send(self, keys):
         os.write(self.master, keys.encode())
 
-    def expect(self, *needles, after=0):
+    def resize(self, width, height):
+        fcntl.ioctl(self.master, termios.TIOCSWINSZ, struct.pack("HHHH", height, width, 0, 0))
+
+    def expect(self, *needles, after=0, timeout=10):
         markers = [needle.encode() if isinstance(needle, str) else needle for needle in needles]
-        deadline = time.monotonic() + 10
+        deadline = time.monotonic() + timeout
         while any(self.output.find(marker, after) < 0 for marker in markers):
             remaining = deadline - time.monotonic()
             if remaining <= 0 or not select.select([self.master], [], [], remaining)[0]:
@@ -406,7 +420,7 @@ def open_thread(terminal, open_key):
 def return_to_index(terminal):
     start = len(terminal.output)
     terminal.send("q")
-    terminal.expect("Carta · Inbox · 2 threads", THREAD_SUBJECT, after=start)
+    terminal.expect("Carta · Inbox · 2 threads", after=start)
     if LEAVE_SCREEN in terminal.output[start:]:
         raise AssertionError("Returning from the pager left fullscreen")
 
@@ -476,7 +490,7 @@ def exercise(terminal, open_key, work, env, writable):
     terminal.expect("Message-ID: <first@example.test>", after=start)
     start = len(terminal.output)
     terminal.send("`")
-    terminal.expect("Message 1/2", FIRST_BODY, after=start)
+    terminal.expect(FIRST_BODY, after=start)
     exercise_attachment(terminal, work)
 
     start = len(terminal.output)
@@ -502,6 +516,171 @@ def exercise(terminal, open_key, work, env, writable):
         open_thread(terminal, open_key)
         return_to_index(terminal)
         exercise_physical_folder(terminal, open_key)
+    start = len(terminal.output)
+    terminal.send("q")
+    terminal.expect(LEAVE_SCREEN, after=start)
+
+
+def exercise_reader_ui(terminal):
+    terminal.expect(
+        ENTER_SCREEN, b"\x1b[?1006h", "Carta · Inbox · 2 threads",
+        "Age", "Correspondents", "Msgs", "Subject", DECOY_SUBJECT, THREAD_SUBJECT,
+    )
+    sent = int(datetime(2025, 1, 1, 12, tzinfo=timezone.utc).timestamp())
+    expected_age = (int(time.time()) - sent) // (365 * 24 * 60 * 60)
+    if not re.search(rb"\b" + str(expected_age).encode() + rb"y\s+Fixture Sender", terminal.output):
+        raise AssertionError("The thread list did not show the fixture's relative age")
+
+    start = len(terminal.output)
+    terminal.send("\x1b[<0;6;4M\x1b[<0;6;4m")
+    terminal.expect(
+        "Carta · Message", THREAD_SUBJECT, "Message 1/2", FIRST_BODY,
+        "From: Fixture Sender <fixture@example.test>",
+        "To: one@example.test", "Date:", "─" * 10,
+        after=start,
+    )
+
+    start = len(terminal.output)
+    terminal.send("\x1b[<65;6;20M")
+    terminal.expect("Reader body row 05", after=start)
+
+    start = len(terminal.output)
+    terminal.send("P")
+    terminal.expect("Carta · Message", "│", "To: one@example.test", after=start)
+    start = len(terminal.output)
+    terminal.send("P")
+    terminal.expect("Carta · Message", "─" * 10, after=start)
+    start = len(terminal.output)
+    terminal.send("P")
+    terminal.expect("Carta · Message", "From: Fixture Sender", "Reader body row 10", after=start)
+    if "│".encode() in terminal.output[start:] or ("─" * 10).encode() in terminal.output[start:]:
+        raise AssertionError("Full-screen reader still draws a split divider")
+    return_to_index(terminal)
+    start = len(terminal.output)
+    terminal.send("q")
+    terminal.expect(LEAVE_SCREEN, b"\x1b[?1006l", after=start)
+
+
+def wait_notmuch_call(log, command, query, after):
+    deadline = time.monotonic() + 3
+    while not any(command in call and query in call for call in notmuch_calls(log)[after:]):
+        if time.monotonic() >= deadline:
+            raise AssertionError(f"Carta did not launch {command} for {query!r} promptly")
+        time.sleep(0.025)
+
+
+def watch_for_late_results(terminal, deadline):
+    while (remaining := deadline - time.monotonic()) > 0:
+        if not select.select([terminal.master], [], [], remaining)[0]:
+            break
+        chunk = os.read(terminal.master, 65536)
+        if not chunk:
+            raise AssertionError("Carta exited while waiting for discarded results")
+        terminal.output.extend(chunk)
+
+
+def exercise_responsive_load(terminal, env, log, open_key, slow_thread):
+    unified = "Carta · Inbox · 2 threads"
+    first = "Carta · one · Inbox · 2 threads"
+    second = "Carta · two · Inbox · 1 threads"
+    loading = "Loading two · Inbox… · Esc cancels"
+    terminal.expect(ENTER_SCREEN, unified, DECOY_SUBJECT)
+    begin = len(notmuch_calls(log))
+    start = len(terminal.output)
+    started_output = start
+    started = time.monotonic()
+    terminal.send("gP")
+    terminal.expect(loading, after=start, timeout=3)
+    wait_notmuch_call(log, 'search', 'folder:"two/Inbox"', begin)
+
+    start = len(terminal.output)
+    terminal.resize(108, 27)
+    terminal.expect(unified, DECOY_SUBJECT, loading, after=start, timeout=3)
+
+    begin = len(notmuch_calls(log))
+    start = len(terminal.output)
+    terminal.send("gG")
+    terminal.expect(first, after=start, timeout=3)
+    wait_notmuch_call(log, 'search', 'folder:"one/Inbox"', begin)
+    if time.monotonic() - started >= 5:
+        raise AssertionError("Replacing the query waited for the six-second search")
+
+    begin = len(notmuch_calls(log))
+    start = len(terminal.output)
+    terminal.send("gP")
+    terminal.expect(loading, after=start, timeout=3)
+    wait_notmuch_call(log, 'search', 'folder:"two/Inbox"', begin)
+    late_start = len(terminal.output)
+    slow_deadline = time.monotonic() + 6.2
+    terminal.send("\x1b")
+    terminal.expect("Mailbox load cancelled", after=late_start, timeout=3)
+    watch_for_late_results(terminal, slow_deadline)
+    if second.encode() in terminal.output[started_output:]:
+        raise AssertionError("A replaced or canceled query overwrote the active mailbox")
+
+    start = len(terminal.output)
+    terminal.resize(100, 24)
+    terminal.expect(first, DECOY_SUBJECT, after=start)
+
+    loading_message = "Loading message… · Esc cancels"
+    begin = len(notmuch_calls(log))
+    start = len(terminal.output)
+    terminal.send("j" + open_key)
+    terminal.expect(loading_message, after=start, timeout=3)
+    wait_notmuch_call(log, "show", slow_thread, begin)
+    slow_start = start
+    slow_deadline = time.monotonic() + 6.2
+
+    start = len(terminal.output)
+    terminal.resize(108, 27)
+    terminal.expect(first, THREAD_SUBJECT, loading_message, after=start, timeout=3)
+    start = len(terminal.output)
+    terminal.send("\x1b")
+    terminal.expect("Message load cancelled", after=start, timeout=3)
+
+    replacement_start = len(terminal.output)
+    terminal.send("k" + open_key)
+    terminal.expect(
+        "Carta · Message", f"Subject: {DECOY_SUBJECT}", DECOY_BODY,
+        after=replacement_start, timeout=3,
+    )
+    if time.monotonic() >= slow_deadline - 1:
+        raise AssertionError("Opening another thread waited for the cancelled six-second show")
+    watch_for_late_results(terminal, slow_deadline)
+    if FIRST_BODY.encode() in terminal.output[slow_start:]:
+        raise AssertionError("A cancelled message load painted stale content")
+    expect_count(env, "id:first@example.test AND tag:unread", 1)
+
+    start = len(terminal.output)
+    terminal.send("q")
+    terminal.expect(first, after=start)
+
+    begin = len(notmuch_calls(log))
+    start = len(terminal.output)
+    terminal.send("gP")
+    terminal.expect(loading, after=start, timeout=3)
+    wait_notmuch_call(log, "search", 'folder:"two/Inbox"', begin)
+    start = len(terminal.output)
+    terminal.send("\t")
+    terminal.expect(unified, after=start, timeout=3)
+
+    start = len(terminal.output)
+    terminal.send("gG")
+    terminal.expect(first, after=start, timeout=3)
+    begin = len(notmuch_calls(log))
+    start = len(terminal.output)
+    terminal.send("gP")
+    terminal.expect(loading, after=start, timeout=3)
+    wait_notmuch_call(log, "search", 'folder:"two/Inbox"', begin)
+    start = len(terminal.output)
+    terminal.send("/")
+    terminal.expect("Limit (Notmuch query)", after=start, timeout=3)
+    begin = len(notmuch_calls(log))
+    start = len(terminal.output)
+    terminal.send("id:decoy@example.test\r")
+    wait_notmuch_call(log, "search", '(folder:"one/Inbox") AND (id:decoy@example.test)', begin)
+    terminal.expect("Carta · one · Inbox · 1 threads", after=start, timeout=3)
+
     start = len(terminal.output)
     terminal.send("q")
     terminal.expect(LEAVE_SCREEN, after=start)
@@ -1145,6 +1324,14 @@ def main():
         "--exercise-refresh", action="store_true",
         help="also check timed read-only refresh updates the index without running notmuch new",
     )
+    parser.add_argument(
+        "--exercise-reader-ui", action="store_true",
+        help="also check generated thread columns, physical mouse input, and reader layout cycling",
+    )
+    parser.add_argument(
+        "--exercise-responsive-load", action="store_true",
+        help="also check replacing and cancelling a deliberately slow fixture mailbox query",
+    )
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
     with tempfile.TemporaryDirectory(prefix="carta-smoke-") as directory:
@@ -1256,6 +1443,25 @@ def main():
                 binary, work, profile, launch_env,
                 lambda terminal: exercise_refresh(terminal, args.open_key, work, env, log),
                 writable=False,
+            )
+    if args.exercise_reader_ui:
+        with tempfile.TemporaryDirectory(prefix="carta-smoke-reader-ui-") as directory:
+            work = Path(directory)
+            profile, env = create_fixture(work, reader=True)
+            smoke(binary, work, profile, env, exercise_reader_ui, writable=False)
+    if args.exercise_responsive_load:
+        with tempfile.TemporaryDirectory(prefix="carta-smoke-responsive-") as directory:
+            work = Path(directory)
+            profile, env = create_fixture(work)
+            thread_id, = notmuch_json(env, "threads", "id:first@example.test")
+            slow_thread = f"thread:{thread_id}"
+            launch_env, log = watch_notmuch(
+                work, env, delay_query='folder:"two/Inbox"', delay_show=slow_thread,
+            )
+            smoke(
+                binary, work, profile, launch_env,
+                lambda terminal: exercise_responsive_load(terminal, env, log, args.open_key, slow_thread),
+                writable=True,
             )
     print("Carta PTY smoke test passed")
 

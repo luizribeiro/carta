@@ -42,6 +42,82 @@ pub enum Content {
 }
 
 #[derive(Clone, Copy, Debug)]
+pub enum ReadingLayout {
+    Adaptive {
+        side_at: u16,
+        side_percent: u16,
+        bottom_percent: u16,
+    },
+    Right(u16),
+    Bottom(u16),
+    Full,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum ThreadField {
+    State,
+    Age,
+    Authors,
+    Count,
+    Subject,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ThreadColumn {
+    pub field: ThreadField,
+    pub label: &'static str,
+    pub width: Option<u16>,
+    pub visible_at: u16,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum MessageField {
+    Subject,
+    From,
+    To,
+    Cc,
+    Date,
+    Position,
+    Attachments,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct MessageColumn {
+    pub field: MessageField,
+    pub label: &'static str,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum MousePane {
+    Primary,
+    Detail,
+    Sidebar,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum ClickTarget {
+    Thread,
+    Selection,
+    Sidebar,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum WheelTarget {
+    Primary,
+    Message,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct PointerRule {
+    pub modes: &'static [Mode],
+    pub pane: MousePane,
+    pub click: Option<ClickTarget>,
+    pub then: &'static [Action],
+    pub alternative: Option<Alternative>,
+    pub wheel: Option<WheelTarget>,
+}
+
+#[derive(Clone, Copy, Debug)]
 pub struct Screen {
     pub mode: Mode,
     pub title: &'static str,
@@ -177,6 +253,7 @@ pub enum Action {
     CycleView(isize),
     Screen(Mode),
     Sidebar,
+    CycleReadingLayout,
     Prompt(PromptId),
     TagThread,
     TargetTagged,
@@ -193,6 +270,7 @@ pub enum Action {
     ShowLinks,
     OpenLink,
     Reindex,
+    CancelLoad,
     SyncIndex {
         context: &'static str,
     },
@@ -241,6 +319,7 @@ pub struct View {
 pub enum Condition {
     WritableFolder(Folder),
     HasDraft,
+    LoadingMailbox,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -267,4 +346,8 @@ pub struct Program<'a> {
     pub screens: &'a [Screen],
     pub prompts: &'a [Prompt],
     pub bindings: &'a [Binding],
+    pub layouts: &'a [ReadingLayout],
+    pub thread_columns: &'a [ThreadColumn],
+    pub message_columns: &'a [MessageColumn],
+    pub pointers: &'a [PointerRule],
 }

@@ -3,21 +3,29 @@ use crate::{
     backend::{Attachment, Backend, Message, Row},
     compose::{DraftSession, EditorJob, OutgoingAttachment},
     config::{Config, folder_query},
-    folders, generated, mail_moves, operations,
-    terminal::{self, Frame, Input, Update},
+    folders, generated,
+    loader::{LoadResult, Loader},
+    mail_moves, operations,
+    terminal::{
+        self, Frame, Input, Pointer, PointerAction, PointerPane, SplitPane, SplitPlacement, Update,
+    },
 };
 use anyhow::{Context, Result, ensure};
 use carta_codegen::{
-    Action, Condition, Content, DraftSource, Folder, Key, Mode, PromptId, PromptInitial,
-    SenderRule, TextInput,
+    Action, ClickTarget, Condition, Content, DraftSource, Folder, Key, MessageField, Mode,
+    MousePane, PromptId, PromptInitial, ReadingLayout, SenderRule, TextInput, ThreadField,
+    WheelTarget,
 };
 use iocraft::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use std::{
+    cell::{Ref, RefCell},
     collections::{BTreeSet, VecDeque},
     fs,
     path::PathBuf,
+    sync::Arc,
 };
 
+#[derive(Clone, PartialEq, Eq)]
 struct Mailbox {
     id: String,
     title: String,
@@ -26,6 +34,30 @@ struct Mailbox {
     folder: Option<Folder>,
     physical: Option<String>,
     discovered: bool,
+}
+
+struct WrappedMessage {
+    width: u16,
+    lines: Vec<String>,
+}
+
+struct PendingMailbox {
+    ticket: u64,
+    view: Mailbox,
+    limit: String,
+    switch: bool,
+}
+
+struct ThreadRequest {
+    view: Mailbox,
+    query: String,
+    thread: String,
+    prefer_tag: &'static str,
+}
+
+pub struct LoadedThread {
+    messages: Vec<Message>,
+    selected: usize,
 }
 
 enum External {
@@ -45,8 +77,12 @@ enum External {
 type Continuation = fn(&mut App) -> Result<()>;
 
 pub struct App {
-    config: Config,
+    config: Arc<Config>,
     backend: Backend,
+    loader: Loader<String, Vec<Row>>,
+    thread_loader: Loader<ThreadRequest, LoadedThread>,
+    pending: Option<PendingMailbox>,
+    pending_thread: Option<(u64, Mode)>,
     mailboxes: Vec<Mailbox>,
     mailbox: usize,
     mode: Mode,
@@ -62,6 +98,10 @@ pub struct App {
     message: usize,
     scroll: usize,
     raw_pager: Option<String>,
+    wrapped_message: RefCell<Option<WrappedMessage>>,
+    thread_scroll: Option<usize>,
+    reading_layout: usize,
+    revision: u64,
     chooser: usize,
     chooser_filter: String,
     filing_sources: Vec<operations::MaildirSource>,
@@ -83,7 +123,17 @@ pub struct App {
 
 impl App {
     pub fn new(config: Config, read_only: bool, query: Option<String>) -> Result<Self> {
+        let config = Arc::new(config);
         let backend = Backend::new(config.notmuch_config.clone());
+        let search = backend.clone();
+        let loader = Loader::start("carta-mailbox-loader", move |query: String, cancel| {
+            search.with_cancel(cancel).search(&query)
+        });
+        let reader = backend.clone();
+        let reader_config = config.clone();
+        let thread_loader = Loader::start("carta-thread-loader", move |request, cancel| {
+            read_thread(&reader.with_cancel(cancel), &reader_config, request)
+        });
         let mut mailboxes = mailboxes(&config);
         let mailbox = if let Some(query) = query {
             mailboxes.push(Mailbox {
@@ -105,6 +155,10 @@ impl App {
         let mut app = Self {
             config,
             backend,
+            loader,
+            thread_loader,
+            pending: None,
+            pending_thread: None,
             mailboxes,
             mailbox,
             mode: generated::INITIAL_MODE,
@@ -120,6 +174,10 @@ impl App {
             message: 0,
             scroll: 0,
             raw_pager: None,
+            wrapped_message: RefCell::new(None),
+            thread_scroll: None,
+            reading_layout: 0,
+            revision: 0,
             chooser: 0,
             chooser_filter: String::new(),
             filing_sources: Vec::new(),
@@ -151,7 +209,20 @@ impl App {
                 Ok(())
             }
             Input::Key(event) => self.handle_key(event),
-            Input::Tick if self.prompt.is_none() && self.prefix.is_empty() => {
+            Input::Pointer(event)
+                if self.prompt.is_some()
+                    || (matches!(event.action, PointerAction::Click(_))
+                        && event.revision != self.revision) =>
+            {
+                return Update::Keep;
+            }
+            Input::Pointer(event) => self.handle_pointer(event),
+            Input::Tick
+                if self.prompt.is_none()
+                    && self.prefix.is_empty()
+                    && self.pending.is_none()
+                    && self.pending_thread.is_none() =>
+            {
                 generated::tick(self, self.mode)
             }
             Input::Tick => Ok(()),
@@ -159,13 +230,63 @@ impl App {
         if let Err(error) = result {
             self.status = format!("{error:#}");
         }
+        self.terminal_update()
+    }
+
+    fn terminal_update(&mut self) -> Update {
         if self.quitting {
             Update::Exit
         } else if self.external.is_some() {
             Update::Suspend
         } else {
+            self.revision = self.revision.wrapping_add(1);
             Update::Continue(self.frame())
         }
+    }
+
+    pub fn mailbox_results(&self) -> smol::channel::Receiver<LoadResult<Vec<Row>>> {
+        self.loader.results()
+    }
+
+    pub fn mailbox_loaded(&mut self, result: LoadResult<Vec<Row>>) -> Update {
+        if self.pending.as_ref().map(|request| request.ticket) != Some(result.ticket) {
+            return Update::Keep;
+        }
+        let request = self.pending.take().expect("active mailbox request");
+        if let Err(error) = result
+            .result
+            .and_then(|rows| self.install_mailbox(request, rows))
+        {
+            self.status = format!("{error:#}");
+        }
+        self.terminal_update()
+    }
+
+    pub fn thread_results(&self) -> smol::channel::Receiver<LoadResult<LoadedThread>> {
+        self.thread_loader.results()
+    }
+
+    pub fn thread_loaded(&mut self, result: LoadResult<LoadedThread>) -> Update {
+        let Some((ticket, mode)) = self.pending_thread else {
+            return Update::Keep;
+        };
+        if ticket != result.ticket {
+            return Update::Keep;
+        }
+        self.pending_thread = None;
+        let install = result.result.and_then(|thread| {
+            self.messages = thread.messages;
+            self.message = thread.selected;
+            self.raw_pager = None;
+            self.wrapped_message.get_mut().take();
+            self.scroll = 0;
+            if self.mode != mode {
+                self.enter(mode)?;
+            }
+            Ok(())
+        });
+        self.resume(install);
+        self.terminal_update()
     }
 
     fn handle_key(&mut self, event: KeyEvent) -> Result<()> {
@@ -201,8 +322,73 @@ impl App {
         Ok(())
     }
 
+    fn handle_pointer(&mut self, pointer: Pointer) -> Result<()> {
+        let pane = match pointer.pane {
+            PointerPane::Primary => MousePane::Primary,
+            PointerPane::Detail => MousePane::Detail,
+            PointerPane::Sidebar => MousePane::Sidebar,
+        };
+        let Some(binding) = generated::pointer_binding(self.mode, pane) else {
+            return Ok(());
+        };
+        match pointer.action {
+            PointerAction::Click(row) => match binding.click {
+                Some(ClickTarget::Thread) => {
+                    let frame = self.frame_shell();
+                    if self.has_thread_list(&frame) {
+                        let (_, height) =
+                            terminal::primary_body_size(self.width, self.height, &frame);
+                        if row < usize::from(height)
+                            && let Some(index) = self.thread_start(height).checked_add(row)
+                            && index < self.rows.len()
+                        {
+                            self.selected = index;
+                            (binding.run)(self)?;
+                        }
+                    }
+                }
+                Some(ClickTarget::Selection) => {
+                    let content = generated::screen(self.mode).1;
+                    let target = match content {
+                        Content::Mailboxes | Content::Destinations => &mut self.chooser,
+                        Content::Links => &mut self.link,
+                        Content::Attachments => &mut self.attachment,
+                        _ => return Ok(()),
+                    };
+                    *target = row;
+                    (binding.run)(self)?;
+                }
+                Some(ClickTarget::Sidebar) if row < self.mailboxes.len() => self.switch(row)?,
+                _ => {}
+            },
+            PointerAction::Scroll(delta) => {
+                let amount = delta.saturating_mul(3);
+                match binding.wheel {
+                    Some(WheelTarget::Primary) => {
+                        let frame = self.frame_shell();
+                        if self.has_thread_list(&frame) {
+                            let (_, height) =
+                                terminal::primary_body_size(self.width, self.height, &frame);
+                            let max = self.rows.len().saturating_sub(usize::from(height));
+                            self.thread_scroll = Some(
+                                self.thread_start(height)
+                                    .saturating_add_signed(amount)
+                                    .min(max),
+                            );
+                        } else {
+                            self.move_cursor(amount);
+                        }
+                    }
+                    Some(WheelTarget::Message) => self.scroll_message(amount),
+                    None => {}
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn after(&mut self, next: Continuation) -> Result<()> {
-        if self.external.is_some() {
+        if self.external.is_some() || self.pending_thread.is_some() {
             self.continuations.push_back(next);
             Ok(())
         } else {
@@ -215,23 +401,62 @@ impl App {
     }
 
     pub(crate) fn act(&mut self, action: Action) -> Result<()> {
+        if self.pending_thread.is_some()
+            && !matches!(
+                action,
+                Action::CancelLoad | Action::Sidebar | Action::CycleReadingLayout
+            )
+        {
+            self.cancel_thread();
+        }
+        if self.pending.as_ref().is_some_and(|request| request.switch)
+            && !matches!(
+                action,
+                Action::CancelLoad
+                    | Action::View(_)
+                    | Action::AccountFolder(_, _)
+                    | Action::CycleView(_)
+                    | Action::OpenMailbox
+                    | Action::Sidebar
+                    | Action::CycleReadingLayout
+            )
+        {
+            self.loader.cancel();
+            self.pending = None;
+        }
         match action {
             Action::Move(amount) => self.move_cursor(amount),
             Action::Page(amount) => {
-                self.move_cursor(amount * terminal::body_height(self.height, false) as isize)
+                let frame = self.frame_shell();
+                let (_, height) = if generated::screen(self.mode).1 == Content::Message {
+                    self.message_size(&frame)
+                } else {
+                    terminal::primary_body_size(self.width, self.height, &frame)
+                };
+                self.move_cursor(amount * height as isize);
             }
             Action::First => self.move_cursor(isize::MIN),
             Action::Last => self.move_cursor(isize::MAX),
             Action::OpenThread { prefer_tag, target } => self.open_thread(prefer_tag, target)?,
             Action::OpenMailbox => self.open_mailbox()?,
             Action::Message(by) => {
-                self.raw_pager = None;
-                self.message = self
+                let selected = self
                     .message
                     .saturating_add_signed(by)
                     .min(self.messages.len().saturating_sub(1));
+                let message = self.messages.get(selected).context("no message selected")?;
+                if let Some(copy) = read_copy(
+                    &self.backend,
+                    &self.config,
+                    &self.mailboxes[self.mailbox],
+                    message,
+                )? {
+                    self.messages[selected] = copy;
+                }
+                self.message = selected;
+                self.raw_pager = None;
+                self.wrapped_message.get_mut().take();
                 self.scroll = 0;
-                self.load_current_copy()?;
             }
             Action::Back => self.back()?,
             Action::SkipOnBack(mode) => {
@@ -263,8 +488,15 @@ impl App {
                 self.switch(index)?;
             }
             Action::CycleView(amount) => {
-                let index =
-                    (self.mailbox as isize + amount).rem_euclid(self.mailboxes.len() as isize);
+                let current = self
+                    .pending
+                    .as_ref()
+                    .filter(|request| request.switch)
+                    .and_then(|request| {
+                        self.mailboxes.iter().position(|view| *view == request.view)
+                    })
+                    .unwrap_or(self.mailbox);
+                let index = (current as isize + amount).rem_euclid(self.mailboxes.len() as isize);
                 self.switch(index as usize)?;
             }
             Action::Screen(mode) => self.enter(mode)?,
@@ -274,6 +506,17 @@ impl App {
                 self.chooser = if select_current { self.mailbox } else { 0 };
             }
             Action::Sidebar => self.sidebar = !self.sidebar,
+            Action::CycleReadingLayout => {
+                self.reading_layout = (self.reading_layout + 1) % generated::READING_LAYOUTS.len();
+                self.scroll = 0;
+                self.status = match generated::READING_LAYOUTS[self.reading_layout] {
+                    ReadingLayout::Adaptive { .. } => "Adaptive reading pane",
+                    ReadingLayout::Right(_) => "Reading pane on the right",
+                    ReadingLayout::Bottom(_) => "Reading pane below the index",
+                    ReadingLayout::Full => "Full-screen reader",
+                }
+                .into();
+            }
             Action::Prompt(id) => {
                 let (_, initial) = generated::prompt(id);
                 let input = match initial {
@@ -357,11 +600,22 @@ impl App {
                             .into_owned(),
                     )
                 };
+                self.wrapped_message.get_mut().take();
                 self.scroll = 0;
             }
             Action::Reindex => {
                 self.writable()?;
                 self.backend.reindex()?;
+            }
+            Action::CancelLoad => {
+                if self.pending_thread.is_some() {
+                    self.cancel_thread();
+                    self.status = "Message load cancelled".into();
+                } else {
+                    self.loader.cancel();
+                    self.pending = None;
+                    self.status = "Mailbox load cancelled".into();
+                }
             }
             Action::Refresh => self.refresh()?,
             Action::SyncIndex { context } => {
@@ -426,38 +680,75 @@ impl App {
     }
 
     fn query(&self) -> String {
-        if self.limit.is_empty() {
-            return self.mailboxes[self.mailbox].query.clone();
-        }
-        format!(
-            "({}) AND ({})",
-            self.mailboxes[self.mailbox].query, self.limit
-        )
+        mailbox_query(&self.mailboxes[self.mailbox], &self.limit)
     }
 
-    fn refresh(&mut self) -> Result<()> {
-        let selected = self.rows.get(self.selected).map(|row| row.id.clone());
-        self.rows = self.backend.search(&self.query())?;
-        self.selected = selected
-            .and_then(|id| self.rows.iter().position(|row| row.id == id))
-            .unwrap_or_else(|| self.selected.min(self.rows.len().saturating_sub(1)));
-        self.tagged
-            .retain(|id| self.rows.iter().any(|row| &row.id == id));
+    fn request_mailbox(&mut self, index: usize, limit: String, switch: bool) -> Result<()> {
+        let view = self.mailboxes[index].clone();
+        let ticket = self.loader.request(mailbox_query(&view, &limit))?;
+        self.pending = Some(PendingMailbox {
+            ticket,
+            view,
+            limit,
+            switch,
+        });
         Ok(())
     }
 
+    fn refresh(&mut self) -> Result<()> {
+        let limit = self
+            .pending
+            .as_ref()
+            .filter(|request| !request.switch)
+            .map_or(&self.limit, |request| &request.limit)
+            .clone();
+        self.request_mailbox(self.mailbox, limit, false)
+    }
+
     fn switch(&mut self, index: usize) -> Result<()> {
-        let rows = self.backend.search(&self.mailboxes[index].query)?;
-        self.mailbox = index;
+        self.cancel_thread();
+        self.request_mailbox(index, String::new(), true)
+    }
+
+    fn cancel_thread(&mut self) {
+        if self.pending_thread.take().is_some() {
+            self.thread_loader.cancel();
+            self.continuations.clear();
+        }
+    }
+
+    fn install_mailbox(&mut self, request: PendingMailbox, rows: Vec<Row>) -> Result<()> {
+        if request.switch {
+            let index = self
+                .mailboxes
+                .iter()
+                .position(|view| *view == request.view)
+                .context("requested mailbox is no longer available")?;
+            self.mailbox = index;
+            self.rows = rows;
+            self.selected = 0;
+            self.thread_scroll = None;
+            self.limit = request.limit;
+            self.tagged.clear();
+            self.target_tagged = false;
+            self.prefix.clear();
+            self.previous.clear();
+            self.mode = generated::INITIAL_MODE;
+            self.scroll = 0;
+            return generated::enter_screen(self, self.mode);
+        }
+
+        let selected = self.rows.get(self.selected).map(|row| row.id.clone());
         self.rows = rows;
-        self.selected = 0;
-        self.limit.clear();
-        self.tagged.clear();
-        self.target_tagged = false;
-        self.previous.clear();
-        self.mode = generated::INITIAL_MODE;
-        self.scroll = 0;
-        generated::enter_screen(self, self.mode)
+        self.limit = request.limit;
+        self.selected = selected
+            .and_then(|id| self.rows.iter().position(|row| row.id == id))
+            .unwrap_or_else(|| self.selected.min(self.rows.len().saturating_sub(1)));
+        if !self.tagged.is_empty() {
+            let remaining = self.rows.iter().map(|row| &row.id).collect::<BTreeSet<_>>();
+            self.tagged.retain(|id| remaining.contains(id));
+        }
+        Ok(())
     }
 
     fn selected_thread(&self) -> Result<&str> {
@@ -475,18 +766,7 @@ impl App {
     }
 
     fn scoped_messages(&self) -> Result<Vec<Message>> {
-        let thread = self.selected_thread()?;
-        let ids: BTreeSet<_> = self
-            .backend
-            .message_ids(&format!("({}) AND {thread}", self.query()))?
-            .into_iter()
-            .collect();
-        Ok(self
-            .backend
-            .thread(thread)?
-            .into_iter()
-            .filter(|message| ids.contains(&message.id))
-            .collect())
+        scoped_messages(&self.backend, &self.query(), self.selected_thread()?)
     }
 
     fn target_message(&self) -> Result<Message> {
@@ -498,58 +778,22 @@ impl App {
             .into_iter()
             .last()
             .context("no messages match this view")?;
-        self.load_copy(message)
-    }
-
-    fn load_current_copy(&mut self) -> Result<()> {
-        let copy = self.load_copy(self.current_message()?.clone())?;
-        self.messages[self.message] = copy;
-        Ok(())
-    }
-
-    fn load_copy(&self, message: Message) -> Result<Message> {
-        if message.files.len() <= 1 {
-            return Ok(message);
-        }
-        let duplicate = self.message_file(&message)?.map(|(index, _)| index);
-        self.backend.message(&message.id, duplicate)
+        Ok(read_copy(
+            &self.backend,
+            &self.config,
+            &self.mailboxes[self.mailbox],
+            &message,
+        )?
+        .unwrap_or(message))
     }
 
     fn message_file(&self, message: &Message) -> Result<Option<(usize, PathBuf)>> {
-        let Some(root) = &self.config.mail_root else {
-            return Ok(None);
-        };
-        let files = self.backend.message_files(&message.id)?;
-        let mailbox = &self.mailboxes[self.mailbox];
-        let account = self.account_for(Some(message));
-        let exact = mailbox.physical.as_deref().or_else(|| {
-            mailbox.folder.and_then(|folder| {
-                account.and_then(|index| self.config.accounts[index].folder(folder))
-            })
-        });
-        if let Some(expected) = exact.and_then(|folder| fs::canonicalize(root.join(folder)).ok()) {
-            if let Some(found) = files.iter().enumerate().find(|(_, file)| {
-                mail_moves::physical_folder(file).is_some_and(|folder| folder == expected)
-            }) {
-                return Ok(Some((found.0, found.1.clone())));
-            }
-        }
-        ensure!(
-            mailbox.physical.is_none(),
-            "message no longer has a file in the selected physical mailbox"
-        );
-        let Some(index) = account else {
-            ensure!(
-                files.len() <= 1,
-                "choose a physical mailbox for this message"
-            );
-            return Ok(files.into_iter().enumerate().next());
-        };
-        let account = &self.config.accounts[index];
-        Ok(files
-            .into_iter()
-            .enumerate()
-            .find(|(_, file)| account_owns(root, account, file)))
+        message_file(
+            &self.backend,
+            &self.config,
+            &self.mailboxes[self.mailbox],
+            message,
+        )
     }
 
     fn raw_message(&self, message: &Message) -> Result<Vec<u8>> {
@@ -579,6 +823,7 @@ impl App {
                 !self.read_only && self.mailboxes[self.mailbox].folder == Some(folder)
             }
             Condition::HasDraft => self.draft.is_some(),
+            Condition::LoadingMailbox => self.pending.is_some() || self.pending_thread.is_some(),
         }
     }
 
@@ -646,17 +891,15 @@ impl App {
         Ok(draft)
     }
 
-    fn open_thread(&mut self, prefer_tag: &str, target: Mode) -> Result<()> {
-        let messages = self.scoped_messages()?;
-        ensure!(!messages.is_empty(), "no messages match this view");
-        self.message = messages
-            .iter()
-            .position(|message| message.tags.iter().any(|tag| tag == prefer_tag))
-            .unwrap_or(messages.len() - 1);
-        self.messages = messages;
-        self.load_current_copy()?;
-        self.raw_pager = None;
-        self.enter(target)
+    fn open_thread(&mut self, prefer_tag: &'static str, target: Mode) -> Result<()> {
+        let ticket = self.thread_loader.request(ThreadRequest {
+            view: self.mailboxes[self.mailbox].clone(),
+            query: self.query(),
+            thread: self.selected_thread()?.to_owned(),
+            prefer_tag,
+        })?;
+        self.pending_thread = Some((ticket, target));
+        Ok(())
     }
 
     fn enter(&mut self, mode: Mode) -> Result<()> {
@@ -697,6 +940,13 @@ impl App {
 
     fn move_cursor(&mut self, by: isize) {
         let content = generated::screen(self.mode).1;
+        if content == Content::Message {
+            self.scroll_message(by);
+            return;
+        }
+        if content == Content::Threads {
+            self.thread_scroll = None;
+        }
         let chooser_length = if matches!(content, Content::Mailboxes | Content::Destinations) {
             self.chooser_mailboxes(content == Content::Destinations)
                 .count()
@@ -905,11 +1155,7 @@ impl App {
     pub(crate) fn apply_text(&mut self, action: TextInput, value: String) -> Result<()> {
         match action {
             TextInput::SetLimit => {
-                let old = std::mem::replace(&mut self.limit, value.trim().into());
-                if let Err(error) = self.refresh() {
-                    self.limit = old;
-                    return Err(error);
-                }
+                self.request_mailbox(self.mailbox, value.trim().into(), false)?;
             }
             TextInput::FilterMailboxes => {
                 self.chooser_filter = value.trim().to_lowercase();
@@ -947,27 +1193,7 @@ impl App {
     }
 
     fn unique_owner(&self, message: &Message) -> Option<usize> {
-        let root = self.config.mail_root.as_ref()?;
-        let mut matches = self
-            .config
-            .accounts
-            .iter()
-            .enumerate()
-            .filter(|(_, account)| {
-                message
-                    .files
-                    .iter()
-                    .any(|file| account_owns(root, account, file))
-            });
-        let first = matches.next()?.0;
-        matches.next().is_none().then_some(first)
-    }
-
-    fn account_for(&self, message: Option<&Message>) -> Option<usize> {
-        self.mailboxes[self.mailbox]
-            .account
-            .or_else(|| message.and_then(|message| self.unique_owner(message)))
-            .or_else(|| (self.config.accounts.len() == 1).then_some(0))
+        unique_owner(&self.config, message)
     }
 
     fn sender(&self, rules: &[SenderRule], message: Option<&Message>) -> Result<usize> {
@@ -1074,7 +1300,7 @@ impl App {
     }
 
     pub fn run_external(&mut self) {
-        let mut result = match self.external.take() {
+        let result = match self.external.take() {
             Some(External::Hook { label, command }) => {
                 eprintln!("Carta · {label}");
                 run_hook(label, &command, self.config.notmuch_config.as_deref())
@@ -1096,7 +1322,11 @@ impl App {
             }
             None => Ok(()),
         };
-        while result.is_ok() && self.external.is_none() {
+        self.resume(result);
+    }
+
+    fn resume(&mut self, mut result: Result<()>) {
+        while result.is_ok() && self.external.is_none() && self.pending_thread.is_none() {
             let Some(next) = self.continuations.pop_front() else {
                 break;
             };
@@ -1110,63 +1340,217 @@ impl App {
         }
     }
 
-    fn text_lines(&self) -> Vec<String> {
-        let view = generated::screen(self.mode).1;
-        let content = if view == Content::Message && self.raw_pager.is_some() {
-            self.raw_pager.clone().unwrap_or_default()
-        } else {
-            match view {
-                Content::Message => self
-                    .current_message()
-                    .map(|message| {
-                        format!(
-                            "From: {}\nSubject: {}{}\nMessage {}/{}\n\n{}",
-                            one_line(&message.from),
-                            one_line(&message.subject),
-                            self.tag_badges(&message.tags),
-                            self.message + 1,
-                            self.messages.len(),
-                            message.body
-                        )
-                    })
-                    .unwrap_or_default(),
-                Content::Draft => self
-                    .draft
-                    .as_ref()
-                    .map(|draft| {
-                        let mut text = draft.text.clone();
-                        for (index, name) in draft.attachment_names().enumerate() {
-                            if !text.ends_with('\n') {
-                                text.push('\n');
-                            }
-                            text.push_str(&format!("Attachment {}: {}", index + 1, one_line(name)));
-                        }
-                        text
-                    })
-                    .unwrap_or_default(),
-                Content::Shortcuts => {
-                    let mode = self
-                        .previous
-                        .last()
-                        .copied()
-                        .unwrap_or(generated::INITIAL_MODE);
-                    generated::help(mode)
-                        .iter()
-                        .map(|(key, label)| format!("{key:>12}  {label}"))
-                        .collect::<Vec<_>>()
-                        .join("\n")
+    fn message_metadata(&self) -> Vec<String> {
+        let Ok(message) = self.current_message() else {
+            return Vec::new();
+        };
+        generated::MESSAGE_COLUMNS
+            .iter()
+            .filter_map(|column| {
+                let value = match column.field {
+                    MessageField::Subject => format!(
+                        "{}{}",
+                        one_line(&message.subject),
+                        self.tag_badges(&message.tags)
+                    ),
+                    MessageField::From => one_line(&message.from),
+                    MessageField::To => one_line(&message.to),
+                    MessageField::Cc => one_line(&message.cc),
+                    MessageField::Date => one_line(&message.date),
+                    MessageField::Position => {
+                        format!("Message {}/{}", self.message + 1, self.messages.len())
+                    }
+                    MessageField::Attachments if message.attachment_count != 0 => {
+                        message.attachment_count.to_string()
+                    }
+                    MessageField::Attachments => return None,
+                };
+                if value.is_empty() {
+                    None
+                } else if column.label.is_empty() {
+                    Some(value)
+                } else {
+                    Some(format!("{}: {value}", column.label))
                 }
-                _ => String::new(),
+            })
+            .collect()
+    }
+
+    fn wrapped_body(&self, width: u16) -> Ref<'_, [String]> {
+        if self
+            .wrapped_message
+            .borrow()
+            .as_ref()
+            .is_none_or(|body| body.width != width)
+        {
+            let text = self.raw_pager.as_deref().or_else(|| {
+                self.current_message()
+                    .ok()
+                    .map(|message| message.body.as_str())
+            });
+            let lines = text
+                .into_iter()
+                .flat_map(|text| text.split('\n'))
+                .flat_map(|line| terminal::wrap_line(line, usize::from(width)))
+                .collect();
+            *self.wrapped_message.borrow_mut() = Some(WrappedMessage { width, lines });
+        }
+        Ref::map(self.wrapped_message.borrow(), |entry| {
+            entry.as_ref().expect("wrapped body").lines.as_slice()
+        })
+    }
+
+    fn visible_message(&self, width: u16, height: u16) -> Vec<String> {
+        let lines = self.wrapped_body(width);
+        let start = self
+            .scroll
+            .min(lines.len().saturating_sub(usize::from(height)));
+        lines
+            .iter()
+            .skip(start)
+            .take(usize::from(height))
+            .cloned()
+            .collect()
+    }
+
+    fn scroll_message(&mut self, amount: isize) {
+        let frame = self.frame_shell();
+        let (width, height) = self.message_size(&frame);
+        let max = self
+            .wrapped_body(width)
+            .len()
+            .saturating_sub(usize::from(height));
+        self.scroll = self.scroll.saturating_add_signed(amount).min(max);
+    }
+
+    fn message_size(&self, frame: &Frame) -> (u16, u16) {
+        if let Some(split) = &frame.split {
+            terminal::split_body_size(
+                self.width,
+                self.height,
+                self.sidebar,
+                self.prompt.is_some(),
+                frame.column_header.is_some(),
+                split,
+            )
+        } else {
+            terminal::primary_body_size(self.width, self.height, frame)
+        }
+    }
+
+    fn text_lines(&self) -> Vec<String> {
+        let text = match generated::screen(self.mode).1 {
+            Content::Draft => self
+                .draft
+                .as_ref()
+                .map(|draft| {
+                    let mut text = draft.text.clone();
+                    for (index, name) in draft.attachment_names().enumerate() {
+                        if !text.ends_with('\n') {
+                            text.push('\n');
+                        }
+                        text.push_str(&format!("Attachment {}: {}", index + 1, one_line(name)));
+                    }
+                    text
+                })
+                .unwrap_or_default(),
+            Content::Shortcuts => {
+                let mode = self
+                    .previous
+                    .last()
+                    .copied()
+                    .unwrap_or(generated::INITIAL_MODE);
+                generated::help(mode)
+                    .iter()
+                    .map(|(key, label)| format!("{key:>12}  {label}"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
             }
+            _ => String::new(),
         };
         let width = terminal::content_width(self.width, self.sidebar);
-        content
-            .split('\n')
+        text.split('\n')
             .flat_map(|line| terminal::wrap_line(line, width))
             .collect()
     }
 
-    pub fn frame(&self) -> Frame {
+    fn thread_start(&self, height: u16) -> usize {
+        let height = usize::from(height);
+        self.thread_scroll
+            .unwrap_or_else(|| self.selected.saturating_add(1).saturating_sub(height))
+            .min(self.rows.len().saturating_sub(height))
+    }
+
+    fn has_thread_list(&self, frame: &Frame) -> bool {
+        generated::screen(self.mode).1 == Content::Threads || frame.split.is_some()
+    }
+
+    fn thread_heading(&self, width: u16) -> String {
+        thread_columns(width, |column| column.label.to_owned())
+    }
+
+    fn thread_line(&self, row: &Row, width: u16, now: i64) -> String {
+        thread_columns(width, |column| match column.field {
+            ThreadField::State => {
+                let selected = if self.tagged.contains(&row.id) {
+                    '+'
+                } else {
+                    ' '
+                };
+                let unread = if row.tags.iter().any(|tag| tag == "unread") {
+                    '*'
+                } else {
+                    ' '
+                };
+                format!("{selected}{unread}")
+            }
+            ThreadField::Age => relative_age(row.timestamp, now),
+            ThreadField::Authors => one_line(&row.authors),
+            ThreadField::Count if row.matched != row.total => {
+                format!("{}/{}", row.matched, row.total)
+            }
+            ThreadField::Count => row.total.max(1).to_string(),
+            ThreadField::Subject => {
+                format!("{}{}", one_line(&row.subject), self.tag_badges(&row.tags))
+            }
+        })
+    }
+
+    fn split_message(&self, heading: &str, metadata: Vec<String>) -> Option<SplitPane> {
+        if self.raw_pager.is_some() {
+            return None;
+        }
+        let (placement, percent) = match generated::READING_LAYOUTS[self.reading_layout] {
+            ReadingLayout::Adaptive {
+                side_at,
+                side_percent,
+                ..
+            } if self.width >= side_at => (SplitPlacement::Right, side_percent),
+            ReadingLayout::Adaptive { bottom_percent, .. }
+            | ReadingLayout::Bottom(bottom_percent) => (SplitPlacement::Bottom, bottom_percent),
+            ReadingLayout::Right(percent) => (SplitPlacement::Right, percent),
+            ReadingLayout::Full => return None,
+        };
+        let split = SplitPane {
+            placement,
+            percent,
+            title: heading.into(),
+            metadata,
+            lines: Vec::new(),
+            scroll: 0,
+        };
+        let (width, height) = terminal::split_body_size(
+            self.width,
+            self.height,
+            self.sidebar,
+            self.prompt.is_some(),
+            true,
+            &split,
+        );
+        (width != 0 && height != 0).then_some(split)
+    }
+
+    fn frame_shell(&self) -> Frame {
         let mailbox = &self.mailboxes[self.mailbox];
         let (heading, content) = generated::screen(self.mode);
         let title = match content {
@@ -1182,51 +1566,108 @@ impl App {
             ),
             _ => heading.into(),
         };
-        let (lines, selected) = match content {
-            Content::Threads => (
-                self.rows
-                    .iter()
-                    .map(|row| {
-                        let unread = if row.tags.iter().any(|tag| tag == "unread") {
-                            "*"
-                        } else {
-                            " "
-                        };
-                        let tagged = if self.tagged.contains(&row.id) {
-                            "+"
-                        } else {
-                            " "
-                        };
-                        format!(
-                            "{tagged}{unread} {}  {}{}",
-                            one_line(&row.authors),
-                            one_line(&row.subject),
-                            self.tag_badges(&row.tags)
-                        )
-                    })
-                    .collect(),
-                Some(self.selected),
-            ),
-            Content::Destinations | Content::Mailboxes => (
-                self.chooser_mailboxes(content == Content::Destinations)
-                    .map(|(_, view)| view.title.clone())
-                    .collect(),
-                Some(self.chooser),
-            ),
-            Content::Links => (self.links.clone(), Some(self.link)),
-            Content::Attachments => (
-                self.attachments
-                    .iter()
-                    .map(|part| format!("{} · {}", part.name, part.kind))
-                    .collect(),
-                Some(self.attachment),
-            ),
-            _ => (self.text_lines(), None),
+        let metadata = if content == Content::Message && self.raw_pager.is_none() {
+            self.message_metadata()
+        } else {
+            Vec::new()
         };
-        let prompt = self.prompt.as_ref().map(|(prompt, text)| {
-            let (label, _) = generated::prompt(*prompt);
-            format!("{label}: {text}")
-        });
+        let split = (content == Content::Message)
+            .then(|| self.split_message(heading, metadata.clone()))
+            .flatten();
+        let mut frame = Frame {
+            title: if split.is_some() {
+                format!(
+                    "{} · {}",
+                    generated::screen(generated::INITIAL_MODE).0,
+                    mailbox.title
+                )
+            } else {
+                title
+            },
+            metadata: if split.is_some() {
+                Vec::new()
+            } else {
+                metadata
+            },
+            split,
+            column_header: (content == Content::Threads).then(String::new),
+            sidebar: if self.sidebar {
+                self.mailboxes
+                    .iter()
+                    .enumerate()
+                    .map(|(index, view)| {
+                        let marker = if index == self.mailbox { "›" } else { " " };
+                        format!("{marker} {}", view.title)
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            },
+            prompt: self.prompt.as_ref().map(|(prompt, text)| {
+                let (label, _) = generated::prompt(*prompt);
+                format!("{label}: {text}")
+            }),
+            revision: self.revision,
+            ..Frame::default()
+        };
+        if self.has_thread_list(&frame) {
+            frame.column_header = Some(String::new());
+            let (width, _) = terminal::primary_body_size(self.width, self.height, &frame);
+            frame.column_header = Some(self.thread_heading(width));
+        }
+        frame
+    }
+
+    pub fn frame(&self) -> Frame {
+        let mut frame = self.frame_shell();
+        let content = generated::screen(self.mode).1;
+        if content == Content::Message {
+            let (width, height) = self.message_size(&frame);
+            let visible = self.visible_message(width, height);
+            if let Some(split) = &mut frame.split {
+                split.lines = visible;
+            } else {
+                frame.lines = visible;
+            }
+        }
+
+        if self.has_thread_list(&frame) {
+            let (width, height) = terminal::primary_body_size(self.width, self.height, &frame);
+            let start = self.thread_start(height);
+            let now = chrono::Utc::now().timestamp();
+            frame.lines = self
+                .rows
+                .iter()
+                .skip(start)
+                .take(usize::from(height))
+                .map(|row| self.thread_line(row, width, now))
+                .collect();
+            frame.selected = self
+                .selected
+                .checked_sub(start)
+                .filter(|&index| index < frame.lines.len());
+        } else if content != Content::Message {
+            let (lines, selected) = match content {
+                Content::Destinations | Content::Mailboxes => (
+                    self.chooser_mailboxes(content == Content::Destinations)
+                        .map(|(_, view)| view.title.clone())
+                        .collect(),
+                    Some(self.chooser),
+                ),
+                Content::Links => (self.links.clone(), Some(self.link)),
+                Content::Attachments => (
+                    self.attachments
+                        .iter()
+                        .map(|part| format!("{} · {}", part.name, part.kind))
+                        .collect(),
+                    Some(self.attachment),
+                ),
+                _ => (self.text_lines(), None),
+            };
+            frame.lines = lines;
+            frame.selected = selected;
+            frame.scroll = self.scroll;
+        }
         let help = generated::help(self.mode)
             .iter()
             .filter(|(key, _)| key.len() <= 2)
@@ -1236,6 +1677,10 @@ impl App {
             .join("  ");
         let status = if !self.prefix.is_empty() {
             format!("Key sequence: {:?}", self.prefix)
+        } else if self.pending_thread.is_some() {
+            "Loading message… · Esc cancels".into()
+        } else if let Some(request) = &self.pending {
+            format!("Loading {}… · Esc cancels", request.view.title)
         } else if !self.status.is_empty() {
             self.status.clone()
         } else if self.read_only {
@@ -1243,27 +1688,165 @@ impl App {
         } else {
             String::new()
         };
-        Frame {
-            title,
-            lines,
-            selected,
-            status,
-            help,
-            prompt,
-            scroll: self.scroll,
-            sidebar: if self.sidebar {
-                self.mailboxes
-                    .iter()
-                    .enumerate()
-                    .map(|(index, view)| {
-                        let mark = if index == self.mailbox { "› " } else { "  " };
-                        format!("{mark}{}", view.title)
-                    })
-                    .collect()
-            } else {
-                Vec::new()
-            },
+        frame.help = help;
+        frame.status = status;
+        frame
+    }
+}
+
+fn scoped_messages(backend: &Backend, query: &str, thread: &str) -> Result<Vec<Message>> {
+    let ids: BTreeSet<_> = backend
+        .message_ids(&format!("({query}) AND {thread}"))?
+        .into_iter()
+        .collect();
+    Ok(backend
+        .thread(thread)?
+        .into_iter()
+        .filter(|message| ids.contains(&message.id))
+        .collect())
+}
+
+fn read_thread(backend: &Backend, config: &Config, request: ThreadRequest) -> Result<LoadedThread> {
+    let mut messages = scoped_messages(backend, &request.query, &request.thread)?;
+    ensure!(!messages.is_empty(), "no messages match this view");
+    let selected = messages
+        .iter()
+        .position(|message| message.tags.iter().any(|tag| tag == request.prefer_tag))
+        .unwrap_or(messages.len() - 1);
+    if let Some(copy) = read_copy(backend, config, &request.view, &messages[selected])? {
+        messages[selected] = copy;
+    }
+    Ok(LoadedThread { messages, selected })
+}
+
+fn read_copy(
+    backend: &Backend,
+    config: &Config,
+    view: &Mailbox,
+    message: &Message,
+) -> Result<Option<Message>> {
+    if message.files.len() > 1 {
+        return match message_file(backend, config, view, message)? {
+            Some((index, path)) => {
+                let copy = backend.message(&message.id, Some(index))?;
+                ensure!(
+                    copy.files.get(index) == Some(&path),
+                    "selected message copy changed while loading"
+                );
+                Ok(Some(copy))
+            }
+            None => backend.message(&message.id, None).map(Some),
+        };
+    }
+    if let Some(physical) = &view.physical {
+        let root = config.mail_root.as_ref().context("configure mail_root")?;
+        let expected = fs::canonicalize(root.join(physical)).context("resolve selected mailbox")?;
+        ensure!(
+            message
+                .files
+                .iter()
+                .any(|file| mail_moves::physical_folder(file).as_ref() == Some(&expected)),
+            "message no longer has a file in the selected physical mailbox"
+        );
+    }
+    Ok(None)
+}
+
+fn unique_owner(config: &Config, message: &Message) -> Option<usize> {
+    let root = config.mail_root.as_ref()?;
+    let mut matches = config.accounts.iter().enumerate().filter(|(_, account)| {
+        message
+            .files
+            .iter()
+            .any(|file| account_owns(root, account, file))
+    });
+    let first = matches.next()?.0;
+    matches.next().is_none().then_some(first)
+}
+
+fn account_for(config: &Config, view: &Mailbox, message: Option<&Message>) -> Option<usize> {
+    view.account
+        .or_else(|| message.and_then(|message| unique_owner(config, message)))
+        .or_else(|| (config.accounts.len() == 1).then_some(0))
+}
+
+fn message_file(
+    backend: &Backend,
+    config: &Config,
+    mailbox: &Mailbox,
+    message: &Message,
+) -> Result<Option<(usize, PathBuf)>> {
+    let Some(root) = &config.mail_root else {
+        return Ok(None);
+    };
+    let files = backend.message_files(&message.id)?;
+    let account = account_for(config, mailbox, Some(message));
+    let exact = mailbox.physical.as_deref().or_else(|| {
+        mailbox
+            .folder
+            .and_then(|folder| account.and_then(|index| config.accounts[index].folder(folder)))
+    });
+    if let Some(expected) = exact.and_then(|folder| fs::canonicalize(root.join(folder)).ok()) {
+        if let Some(found) = files.iter().enumerate().find(|(_, file)| {
+            mail_moves::physical_folder(file).is_some_and(|folder| folder == expected)
+        }) {
+            return Ok(Some((found.0, found.1.clone())));
         }
+    }
+    ensure!(
+        mailbox.physical.is_none(),
+        "message no longer has a file in the selected physical mailbox"
+    );
+    let Some(index) = account else {
+        ensure!(
+            files.len() <= 1,
+            "choose a physical mailbox for this message"
+        );
+        return Ok(files.into_iter().enumerate().next());
+    };
+    let account = &config.accounts[index];
+    Ok(files
+        .into_iter()
+        .enumerate()
+        .find(|(_, file)| account_owns(root, account, file)))
+}
+
+fn thread_columns(
+    width: u16,
+    mut render: impl FnMut(&carta_codegen::ThreadColumn) -> String,
+) -> String {
+    generated::THREAD_COLUMNS
+        .iter()
+        .filter(|column| width >= column.visible_at)
+        .map(|column| {
+            let value = render(column);
+            match column.width {
+                Some(width) => terminal::fit_cell(&value, width),
+                None => value,
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn relative_age(timestamp: i64, now: i64) -> String {
+    if timestamp <= 0 {
+        return "—".into();
+    }
+    let age = now.saturating_sub(timestamp);
+    for (seconds, suffix) in [(31_536_000, "y"), (86_400, "d"), (3_600, "h"), (60, "m")] {
+        if age >= seconds {
+            return format!("{}{suffix}", age / seconds);
+        }
+    }
+    "now".into()
+}
+
+fn mailbox_query(view: &Mailbox, limit: &str) -> String {
+    if limit.is_empty() {
+        view.query.clone()
+    } else {
+        format!("({}) AND ({limit})", view.query)
     }
 }
 

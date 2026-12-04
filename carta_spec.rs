@@ -3,6 +3,10 @@ use carta_codegen::{
     Mode, Program, Prompt, PromptAccept, PromptId, PromptInitial, Screen, SenderRule, TagBadge,
     TextInput, View,
 };
+use carta_codegen::{
+    ClickTarget, MessageColumn, MessageField, MousePane, PointerRule, ReadingLayout, ThreadColumn,
+    ThreadField, WheelTarget,
+};
 
 const MAIL: &[Mode] = &[Mode::Index, Mode::Pager];
 const INDEX: &[Mode] = &[Mode::Index];
@@ -25,7 +29,117 @@ pub const PROGRAM: Program<'static> = Program {
     screens: SCREENS,
     prompts: PROMPTS,
     bindings: BINDINGS,
+    layouts: READING_LAYOUTS,
+    thread_columns: THREAD_COLUMNS,
+    message_columns: MESSAGE_COLUMNS,
+    pointers: POINTERS,
 };
+
+const READING_LAYOUTS: &[ReadingLayout] = &[
+    ReadingLayout::Adaptive {
+        side_at: 160,
+        side_percent: 59,
+        bottom_percent: 58,
+    },
+    ReadingLayout::Right(58),
+    ReadingLayout::Bottom(58),
+    ReadingLayout::Full,
+];
+
+const THREAD_COLUMNS: &[ThreadColumn] = &[
+    column(ThreadField::State, "", Some(2), 0),
+    column(ThreadField::Age, "Age", Some(5), 20),
+    column(ThreadField::Authors, "Correspondents", Some(22), 47),
+    column(ThreadField::Count, "Msgs", Some(5), 64),
+    column(ThreadField::Subject, "Subject", None, 0),
+];
+
+const fn column(
+    field: ThreadField,
+    label: &'static str,
+    width: Option<u16>,
+    visible_at: u16,
+) -> ThreadColumn {
+    ThreadColumn {
+        field,
+        label,
+        width,
+        visible_at,
+    }
+}
+
+const MESSAGE_COLUMNS: &[MessageColumn] = &[
+    metadata(MessageField::Subject, "Subject"),
+    metadata(MessageField::From, "From"),
+    metadata(MessageField::Date, "Date"),
+    metadata(MessageField::To, "To"),
+    metadata(MessageField::Cc, "Cc"),
+    metadata(MessageField::Position, ""),
+    metadata(MessageField::Attachments, "Attachments"),
+];
+
+const fn metadata(field: MessageField, label: &'static str) -> MessageColumn {
+    MessageColumn { field, label }
+}
+
+const READ_THREAD: &[A] = &[
+    A::OpenThread {
+        prefer_tag: "unread",
+        target: Mode::Pager,
+    },
+    A::MarkRead,
+];
+
+const POINTERS: &[PointerRule] = &[
+    PointerRule {
+        modes: MAIL,
+        pane: MousePane::Primary,
+        click: Some(ClickTarget::Thread),
+        then: READ_THREAD,
+        alternative: Some(OPEN_STORED_DRAFT),
+        wheel: Some(WheelTarget::Primary),
+    },
+    PointerRule {
+        modes: PAGER,
+        pane: MousePane::Detail,
+        click: None,
+        then: &[],
+        alternative: None,
+        wheel: Some(WheelTarget::Message),
+    },
+    PointerRule {
+        modes: VIEWS_SCREEN,
+        pane: MousePane::Primary,
+        click: Some(ClickTarget::Selection),
+        then: &[A::OpenMailbox],
+        alternative: None,
+        wheel: Some(WheelTarget::Primary),
+    },
+    PointerRule {
+        modes: &[Mode::FileTo, Mode::Links, Mode::Attachments],
+        pane: MousePane::Primary,
+        click: Some(ClickTarget::Selection),
+        then: &[],
+        alternative: None,
+        wheel: Some(WheelTarget::Primary),
+    },
+    PointerRule {
+        modes: &[Mode::Compose, Mode::Help],
+        pane: MousePane::Primary,
+        click: None,
+        then: &[],
+        alternative: None,
+        wheel: Some(WheelTarget::Primary),
+    },
+    PointerRule {
+        modes: MAIL,
+        pane: MousePane::Sidebar,
+        click: Some(ClickTarget::Sidebar),
+        then: &[],
+        alternative: None,
+        wheel: None,
+    },
+];
 
 const MOVE_ROUTES: &[(&str, Folder)] =
     &[("to-archive", Folder::Archive), ("to-trash", Folder::Trash)];
@@ -262,24 +376,15 @@ const fn compose_message() -> Binding {
     }
 }
 
+const OPEN_STORED_DRAFT: Alternative = Alternative {
+    when: Condition::WritableFolder(Folder::Drafts),
+    actions: COMPOSE_STORED,
+};
+
 const fn open_message(keys: &'static [Key]) -> Binding {
     Binding {
-        alternative: Some(Alternative {
-            when: Condition::WritableFolder(Folder::Drafts),
-            actions: COMPOSE_STORED,
-        }),
-        ..binding(
-            INDEX,
-            keys,
-            &[
-                A::OpenThread {
-                    prefer_tag: "unread",
-                    target: Mode::Pager,
-                },
-                A::MarkRead,
-            ],
-            "Open message",
-        )
+        alternative: Some(OPEN_STORED_DRAFT),
+        ..binding(INDEX, keys, READ_THREAD, "Open message")
     }
 }
 
@@ -313,7 +418,13 @@ pub const BINDINGS: &[Binding] = &[
         &[A::Back],
         "Back",
     ),
-    binding(ALL, &[Key::Escape], &[A::Back], "Back"),
+    Binding {
+        alternative: Some(Alternative {
+            when: Condition::LoadingMailbox,
+            actions: &[A::CancelLoad],
+        }),
+        ..binding(ALL, &[Key::Escape], &[A::Back], "Back or cancel loading")
+    },
     binding(
         &[
             Mode::Index,
@@ -340,6 +451,12 @@ pub const BINDINGS: &[Binding] = &[
     binding(MAIL, &[C('g'), C('d')], &[A::View("drafts")], "Drafts"),
     binding(MAIL, &[C('g'), C('s')], &[A::View("starred")], "Starred"),
     binding(MAIL, &[C('g'), C('#')], &[A::View("trash")], "Trash"),
+    binding(
+        MAIL,
+        &[C('P')],
+        &[A::CycleReadingLayout],
+        "Change reading panes",
+    ),
     binding(MAIL, &[C('b')], &[A::Sidebar], "Sidebar"),
     binding(MAIL, &[C('B')], &[A::Sidebar], "Sidebar"),
     binding(MAIL, &[C('-')], &[A::Sidebar], "Sidebar"),

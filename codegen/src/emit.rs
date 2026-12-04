@@ -1,8 +1,9 @@
 use crate::TagBadge;
 use crate::{
-    Action, Binding, Condition, DraftSource, Key, Mode, Program, PromptAccept, PromptId, Screen,
-    View,
+    Action, Alternative, Binding, Condition, DraftSource, Key, Mode, Program, PromptAccept,
+    PromptId, Screen, View,
 };
+use crate::{MessageColumn, PointerRule, ReadingLayout, ThreadColumn};
 use anyhow::{Result, ensure};
 use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
@@ -17,7 +18,31 @@ pub fn generate(program: &Program<'_>) -> Result<String> {
         screens,
         prompts,
         bindings,
+        layouts,
+        thread_columns,
+        message_columns,
+        pointers,
     } = program;
+    ensure!(!layouts.is_empty(), "declare at least one reading layout");
+    ensure!(
+        !thread_columns.is_empty(),
+        "declare at least one thread column"
+    );
+    for layout in layouts {
+        let valid = |percent| (1..100).contains(&percent);
+        ensure!(
+            match layout {
+                ReadingLayout::Adaptive {
+                    side_at,
+                    side_percent,
+                    bottom_percent,
+                } => *side_at != 0 && valid(*side_percent) && valid(*bottom_percent),
+                ReadingLayout::Right(percent) | ReadingLayout::Bottom(percent) => valid(*percent),
+                ReadingLayout::Full => true,
+            },
+            "invalid reading pane dimensions"
+        );
+    }
     let mut ids = BTreeSet::new();
     for view in views {
         ensure!(ids.insert(view.id), "duplicate mailbox view {}", view.id);
@@ -117,12 +142,7 @@ pub fn generate(program: &Program<'_>) -> Result<String> {
 
     let routes = routes.iter().map(|(&(mode, keys), binding)| {
         let pattern = binding_pattern(mode, keys);
-        let mut flow = compile_actions(binding.actions);
-        if let Some(alternative) = binding.alternative {
-            let condition = condition_tokens(alternative.when);
-            let branch = compile_actions(alternative.actions);
-            flow = quote!(if app.matches(#condition) { #branch } else { #flow });
-        }
+        let flow = compile_binding(binding.actions, binding.alternative);
         let repeat = binding.repeat;
         quote!(#pattern => Lookup::Bound {
             run: |app| #flow,
@@ -217,9 +237,82 @@ pub fn generate(program: &Program<'_>) -> Result<String> {
         };
         quote!(#id => #handler)
     });
+    let mut pointer_slots = BTreeSet::new();
+    for rule in pointers {
+        ensure!(!rule.modes.is_empty(), "pointer route has no screen");
+        ensure!(
+            rule.click.is_some() || (rule.then.is_empty() && rule.alternative.is_none()),
+            "pointer route actions need a click"
+        );
+        validate_actions(rule.then, &ids)?;
+        if let Some(branch) = rule.alternative {
+            validate_actions(branch.actions, &ids)?;
+        }
+        for &mode in rule.modes {
+            ensure!(
+                pointer_slots.insert((mode, rule.pane)),
+                "duplicate pointer route for {mode:?}"
+            );
+        }
+    }
+    let pointer_routes = pointers.iter().flat_map(|rule| {
+        let PointerRule { pane, click, then, alternative, wheel, .. } = rule;
+        let pane = unit(quote!(MousePane), pane);
+        let click = match click {
+            Some(click) => {
+                let click = unit(quote!(ClickTarget), click);
+                quote!(Some(#click))
+            }
+            None => quote!(None),
+        };
+        let wheel = match wheel {
+            Some(wheel) => {
+                let wheel = unit(quote!(WheelTarget), wheel);
+                quote!(Some(#wheel))
+            }
+            None => quote!(None),
+        };
+        let flow = if then.is_empty() && alternative.is_none() { quote!(|_app| Ok(())) } else {
+            let flow = compile_binding(then, *alternative);
+            quote!(|app| #flow)
+        };
+        rule.modes.iter().map(move |mode| {
+            let mode = unit(quote!(Mode), mode);
+            quote!((#mode, #pane) => Some(PointerBinding { click: #click, wheel: #wheel, run: #flow }))
+        })
+    });
+    let layouts = layouts.iter().map(|layout| match layout {
+        ReadingLayout::Adaptive { side_at, side_percent, bottom_percent } =>
+            quote!(ReadingLayout::Adaptive { side_at: #side_at, side_percent: #side_percent, bottom_percent: #bottom_percent }),
+        ReadingLayout::Right(percent) => quote!(ReadingLayout::Right(#percent)),
+        ReadingLayout::Bottom(percent) => quote!(ReadingLayout::Bottom(#percent)),
+        ReadingLayout::Full => quote!(ReadingLayout::Full),
+    });
+    let thread_columns = thread_columns.iter().map(|ThreadColumn { field, label, width, visible_at }| {
+        let field = unit(quote!(ThreadField), field);
+        let width = match width {
+            Some(width) => quote!(Some(#width)),
+            None => quote!(None),
+        };
+        quote!(ThreadColumn { field: #field, label: #label, width: #width, visible_at: #visible_at })
+    });
+    let message_columns = message_columns
+        .iter()
+        .map(|MessageColumn { field, label }| {
+            let field = unit(quote!(MessageField), field);
+            quote!(MessageColumn { field: #field, label: #label })
+        });
+
     let actions: Vec<_> = bindings
         .iter()
         .flat_map(binding_actions)
+        .chain(pointers.iter().flat_map(|rule| {
+            rule.then.iter().chain(
+                rule.alternative
+                    .into_iter()
+                    .flat_map(|branch| branch.actions),
+            )
+        }))
         .chain(prompts.iter().flat_map(|prompt| prompt.then))
         .chain(screens.iter().flat_map(|screen| screen.on_enter))
         .chain(screens.iter().flat_map(|screen| screen.on_tick))
@@ -294,6 +387,20 @@ pub fn generate(program: &Program<'_>) -> Result<String> {
 
         pub fn submit_prompt(app: &mut crate::app::App, id: PromptId, value: String) -> anyhow::Result<()> {
             match id { #(#prompt_routes,)* }
+        }
+
+        pub static READING_LAYOUTS: &[ReadingLayout] = &[#(#layouts),*];
+        pub static THREAD_COLUMNS: &[ThreadColumn] = &[#(#thread_columns),*];
+        pub static MESSAGE_COLUMNS: &[MessageColumn] = &[#(#message_columns),*];
+
+        pub struct PointerBinding {
+            pub click: Option<ClickTarget>,
+            pub wheel: Option<WheelTarget>,
+            pub run: fn(&mut crate::app::App) -> anyhow::Result<()>,
+        }
+
+        pub fn pointer_binding(mode: Mode, pane: MousePane) -> Option<PointerBinding> {
+            match (mode, pane) { #(#pointer_routes,)* _ => None }
         }
 
         pub enum Lookup {
@@ -398,6 +505,16 @@ fn compile_actions(actions: &[Action]) -> TokenStream {
     })
 }
 
+fn compile_binding(actions: &[Action], alternative: Option<Alternative>) -> TokenStream {
+    let flow = compile_actions(actions);
+    if let Some(alternative) = alternative {
+        let condition = condition_tokens(alternative.when);
+        let branch = compile_actions(alternative.actions);
+        return quote!(if app.matches(#condition) { #branch } else { #flow });
+    }
+    flow
+}
+
 fn condition_tokens(condition: Condition) -> TokenStream {
     match condition {
         Condition::WritableFolder(folder) => {
@@ -405,6 +522,7 @@ fn condition_tokens(condition: Condition) -> TokenStream {
             quote!(Condition::WritableFolder(#folder))
         }
         Condition::HasDraft => quote!(Condition::HasDraft),
+        Condition::LoadingMailbox => quote!(Condition::LoadingMailbox),
     }
 }
 
@@ -530,6 +648,15 @@ mod tests {
             screens,
             prompts,
             bindings,
+            layouts: &[ReadingLayout::Full],
+            thread_columns: &[crate::ThreadColumn {
+                field: crate::ThreadField::Subject,
+                label: "Subject",
+                width: None,
+                visible_at: 0,
+            }],
+            message_columns: &[],
+            pointers: &[],
         }
     }
     const FIRST: Binding = Binding {

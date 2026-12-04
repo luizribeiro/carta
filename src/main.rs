@@ -4,22 +4,19 @@ mod compose;
 mod config;
 mod draft;
 mod folders;
-#[cfg(test)]
 mod loader;
 mod mail_moves;
 mod operations;
+mod session;
 mod terminal;
 
 use anyhow::{Context, Result, ensure};
-use app::App;
 use config::Config;
 use std::{
     io::IsTerminal,
     path::PathBuf,
-    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
-use terminal::ExitReason;
 
 mod generated {
     use carta_codegen::*;
@@ -82,24 +79,5 @@ fn main() -> Result<()> {
         std::io::stdin().is_terminal() && std::io::stdout().is_terminal(),
         "Carta requires a terminal"
     );
-    let mut app = App::new(config, read_only, initial_query)?;
-    loop {
-        let first_frame = app.frame();
-        let shared = Arc::new(Mutex::new(app));
-        let callback_app = Arc::clone(&shared);
-        let result = terminal::run(first_frame, interval, move |input| {
-            callback_app.lock().unwrap().update(input)
-        })?;
-        app = Arc::try_unwrap(shared)
-            .map_err(|_| anyhow::anyhow!("terminal still holds application state"))?
-            .into_inner()?;
-        match result {
-            ExitReason::Exit => return Ok(()),
-            ExitReason::Suspend => {
-                while app.has_external() {
-                    app.run_external();
-                }
-            }
-        }
-    }
+    session::run(config, read_only, initial_query, interval)
 }
