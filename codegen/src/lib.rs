@@ -281,11 +281,10 @@ pub enum Action {
     },
     ShowLinks,
     OpenLink,
-    Reindex,
-    CancelLoad,
-    SyncIndex {
-        context: &'static str,
+    Reindex {
+        completed: Option<&'static str>,
     },
+    CancelLoad,
     Refresh,
     ApplyMoves {
         routes: &'static [(&'static str, Folder)],

@@ -578,7 +578,7 @@ pub const BINDINGS: &[Binding] = &[
     binding(
         INDEX,
         &[C('$')],
-        &[A::Reindex, A::Refresh],
+        &[A::Reindex { completed: None }],
         "Refresh mailbox",
     ),
     compose_message(),
@@ -667,10 +667,9 @@ pub const BINDINGS: &[Binding] = &[
             A::Postpone(Folder::Drafts),
             A::ClearDraft,
             A::Back,
-            A::SyncIndex {
-                context: "draft saved",
+            A::Reindex {
+                completed: Some("Draft saved"),
             },
-            A::Status("Draft saved"),
         ],
         "Save draft",
     ),

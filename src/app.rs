@@ -45,6 +45,7 @@ struct PendingMailbox {
     limit: String,
     switch: bool,
     output: MailboxOutput,
+    loaded_notice: Option<&'static str>,
 }
 
 enum MailboxOutput {
@@ -166,6 +167,7 @@ pub enum WriteResult {
 enum Maintenance {
     Sync,
     ApplyMoves(&'static [(&'static str, Folder)]),
+    Reindex { completed: Option<&'static str> },
 }
 
 impl Maintenance {
@@ -173,6 +175,7 @@ impl Maintenance {
         match self {
             Self::Sync => "Mail sync is running",
             Self::ApplyMoves(_) => "Pending moves are running",
+            Self::Reindex { .. } => "Mail indexing is running",
         }
     }
 
@@ -182,6 +185,7 @@ impl Maintenance {
             (Self::Sync, true) => "Indexing synchronized mail…",
             (Self::ApplyMoves(_), false) => "Applying pending moves…",
             (Self::ApplyMoves(_), true) => "Indexing moved mail…",
+            (Self::Reindex { .. }, _) => "Reindexing mail…",
         }
     }
 
@@ -189,6 +193,7 @@ impl Maintenance {
         match self {
             Self::Sync => "Mail synchronized",
             Self::ApplyMoves(_) => "Pending moves applied",
+            Self::Reindex { completed } => completed.unwrap_or("Mailbox refreshed"),
         }
     }
 }
@@ -546,16 +551,28 @@ impl App {
             .and_then(|rows| self.receive_mailbox_rows(&mut request, rows, result.complete))
         {
             Ok(redraw) => {
-                if !result.complete {
+                let notice = if result.complete {
+                    request.loaded_notice
+                } else {
                     self.pending = Some(request);
+                    None
+                };
+                if let Some(notice) = notice {
+                    self.write_notice = Some(notice.into());
                 }
-                if !redraw {
+                if !redraw && notice.is_none() {
                     return Update::Keep;
                 }
             }
             Err(error) => {
                 self.loader.cancel();
-                self.status = format!("{error:#}");
+                if request.loaded_notice.is_some() {
+                    self.write_notice = Some(format!(
+                        "Index updated, but the mailbox could not be refreshed: {error:#}"
+                    ));
+                } else {
+                    self.status = format!("{error:#}");
+                }
             }
         }
         if already_showing {
@@ -919,6 +936,9 @@ impl App {
                 (Maintenance::ApplyMoves(_), Action::ApplyMoves { .. }) => {
                     anyhow::bail!("Pending moves already running")
                 }
+                (Maintenance::Reindex { .. }, Action::Reindex { .. }) => {
+                    anyhow::bail!("Mail indexing already running")
+                }
                 _ => {}
             }
             if matches!(action, Action::Quit) {
@@ -1173,9 +1193,8 @@ impl App {
                 self.wrapped_message.get_mut().take();
                 self.scroll = 0;
             }
-            Action::Reindex => {
-                self.writable()?;
-                self.backend.reindex()?;
+            Action::Reindex { completed } => {
+                self.start_maintenance(Maintenance::Reindex { completed }, None)?;
             }
             Action::CancelLoad => {
                 if self.pending_read.is_some() {
@@ -1193,20 +1212,14 @@ impl App {
                 }
             }
             Action::Refresh => self.refresh()?,
-            Action::SyncIndex { context } => {
-                self.writable()?;
-                self.backend
-                    .reindex()
-                    .with_context(|| format!("{context}, but reindexing failed"))?;
-                self.refresh()
-                    .with_context(|| format!("{context}, but refreshing the mailbox failed"))?;
-            }
             Action::ApplyMoves { routes, idle_view } => {
-                self.start_maintenance(Maintenance::ApplyMoves(routes), idle_view)?;
+                self.start_maintenance(Maintenance::ApplyMoves(routes), Some(idle_view))?;
             }
             Action::ChooseDestination => self.choose_destination()?,
             Action::FileMessages { skip_on_back } => self.start_filing(skip_on_back)?,
-            Action::Sync { idle_view } => self.start_maintenance(Maintenance::Sync, idle_view)?,
+            Action::Sync { idle_view } => {
+                self.start_maintenance(Maintenance::Sync, Some(idle_view))?
+            }
             Action::PrepareDraft { source, sender } => self.prepare_draft(source, sender)?,
             Action::Edit => self.edit()?,
             Action::Postpone(folder) => self.postpone(folder)?,
@@ -1272,7 +1285,11 @@ impl App {
             .try_for_each(|id| self.queue_read_mark(id))
     }
 
-    fn start_maintenance(&mut self, task: Maintenance, idle_view: &'static str) -> Result<()> {
+    fn start_maintenance(
+        &mut self,
+        task: Maintenance,
+        idle_view: Option<&'static str>,
+    ) -> Result<()> {
         self.writable()?;
         ensure!(
             !matches!(task, Maintenance::Sync) || !self.config.sync_command.is_empty(),
@@ -1280,10 +1297,15 @@ impl App {
         );
         self.writes
             .try_send(MailWrite::Maintain(task))
-            .context("mail writer stopped")?;
+            .with_context(|| match task {
+                Maintenance::Reindex {
+                    completed: Some(completed),
+                } => format!("{completed}, but the mail writer stopped before reindexing"),
+                _ => "mail writer stopped".into(),
+            })?;
         self.active_maintenance = Some(ActiveMaintenance {
             task,
-            return_to: Some(idle_view),
+            return_to: idle_view,
             reindexing: false,
         });
         Ok(())
@@ -1306,11 +1328,15 @@ impl App {
         };
         let success = maintenance.task.success();
         let result = result
-            .and(
-                refresh
-                    .with_context(|| format!("{success} but the mailbox could not be refreshed")),
-            )
+            .and(refresh.context("Index updated, but the mailbox could not be refreshed"))
             .and(reads.with_context(|| format!("{success} but read state could not be queued")));
+        if result.is_ok()
+            && matches!(maintenance.task, Maintenance::Reindex { completed: None })
+            && let Some(request) = &mut self.pending
+        {
+            request.loaded_notice = Some(success);
+            return;
+        }
         self.write_notice = Some(match result {
             Ok(()) => success.into(),
             Err(error) => format!("{error:#}"),
@@ -1394,6 +1420,7 @@ impl App {
             limit,
             switch,
             output,
+            loaded_notice: None,
         });
         Ok(())
     }
@@ -2683,8 +2710,7 @@ fn changes_mail(action: Action) -> bool {
         Action::ToggleTag(..)
             | Action::StageMove { .. }
             | Action::ToggleUnread
-            | Action::Reindex
-            | Action::SyncIndex { .. }
+            | Action::Reindex { .. }
             | Action::ApplyMoves { .. }
             | Action::ChooseDestination
             | Action::FileMessages { .. }
@@ -2721,6 +2747,12 @@ fn run_maintenance(
 ) -> Result<()> {
     let notmuch = config.notmuch_config.as_deref();
     match task {
+        Maintenance::Reindex { completed } => backend.reindex().with_context(|| {
+            completed.map_or_else(
+                || "Could not reindex mail".into(),
+                |completed| format!("{completed}, but reindexing failed"),
+            )
+        }),
         Maintenance::Sync => {
             operations::run_mail_hook(&config.sync_command, notmuch).context("Mail sync failed")?;
             let _ = finished.try_send(WriteResult::MaintenanceReindexing);

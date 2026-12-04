@@ -477,6 +477,10 @@ fn validate_actions(actions: &[Action], views: &BTreeSet<&str>) -> Result<()> {
                 index + 1 == actions.len(),
                 "file messages must be the last action in a route"
             ),
+            Action::Reindex { .. } => ensure!(
+                index + 1 == actions.len(),
+                "reindex must be the last action in a route"
+            ),
             Action::PrepareDraft { sender, .. } => {
                 ensure!(!sender.is_empty(), "draft has no sender rules")
             }
@@ -594,7 +598,10 @@ fn action_tokens(action: &Action) -> TokenStream {
         }
         Action::Status(message) => quote!(Action::Status(#message)),
         Action::Sync { idle_view } => quote!(Action::Sync { idle_view: #idle_view }),
-        Action::SyncIndex { context } => quote!(Action::SyncIndex { context: #context }),
+        Action::Reindex { completed } => {
+            let completed = completed.map_or(quote!(None), |message| quote!(Some(#message)));
+            quote!(Action::Reindex { completed: #completed })
+        }
         Action::FileMessages { skip_on_back } => {
             let skip_on_back = skip_on_back.map_or(quote!(None), |mode| {
                 let mode = unit(quote!(Mode), mode);
@@ -913,6 +920,10 @@ mod tests {
                 ][..],
                 "file messages",
             ),
+            (
+                &[Action::Reindex { completed: None }, Action::Refresh][..],
+                "reindex",
+            ),
         ] {
             let binding = Binding { actions, ..FIRST };
             let error = generate(&fixture(&screens(), &prompts(), &[binding])).unwrap_err();
@@ -921,6 +932,30 @@ mod tests {
                 format!("{name} must be the last action in a route")
             );
         }
+    }
+
+    #[test]
+    fn generates_the_optional_reindex_completion_message() {
+        let binding = Binding {
+            actions: &[
+                Action::Back,
+                Action::Reindex {
+                    completed: Some("Draft saved"),
+                },
+            ],
+            ..FIRST
+        };
+        let source = generate(&fixture(&screens(), &prompts(), &[binding])).unwrap();
+        assert!(source.contains("app.act(Action::Back)?"));
+        assert!(source.contains("app.after(|app|"));
+        assert!(source.contains("completed: Some(\"Draft saved\")"));
+
+        let binding = Binding {
+            actions: &[Action::Reindex { completed: None }],
+            ..binding
+        };
+        let source = generate(&fixture(&screens(), &prompts(), &[binding])).unwrap();
+        assert!(source.contains("app.act(Action::Reindex { completed: None })"));
     }
 
     #[test]
