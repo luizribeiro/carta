@@ -4,6 +4,7 @@ use std::future::Future;
 use std::io::{self, BufReader, Read, Seek};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Output, Stdio};
+use std::sync::Arc;
 
 use crate::loader::Cancellation;
 use anyhow::{Context, Result, bail, ensure};
@@ -42,7 +43,7 @@ pub struct Message {
     pub date: String,
     pub timestamp: i64,
     pub attachment_count: usize,
-    pub body: String,
+    pub body: Arc<String>,
     pub tags: Vec<String>,
     pub files: Vec<PathBuf>,
 }
@@ -644,7 +645,7 @@ impl From<ShowMessage> for Message {
             date: message.headers.date,
             timestamp: message.timestamp,
             attachment_count,
-            body: render_parts(message.body).text,
+            body: Arc::new(render_parts(message.body).text),
             tags: message.tags,
             files: message.filename,
         }
@@ -1039,7 +1040,7 @@ mod tests {
                 date: String::new(),
                 timestamp: 0,
                 attachment_count: 2,
-                body: "Plain reply\n".into(),
+                body: Arc::new("Plain reply\n".into()),
                 tags: vec!["inbox".into()],
                 files: vec!["/mail/cur/one".into(), "/mail/archive/cur/one".into()],
             }]
@@ -1265,7 +1266,7 @@ mod tests {
         let messages = backend.thread(&rows[0].id)?;
         assert_eq!(messages.len(), 1);
         let sample = &messages[0];
-        assert_eq!(sample.body, "HTML & fallback\nCafé");
+        assert_eq!(sample.body.as_str(), "HTML & fallback\nCafé");
         assert_eq!(sample.to, "Tester <alias@example.invalid>");
         assert_eq!(sample.cc, "Reader <reader@example.invalid>");
         assert!(!sample.date.is_empty());
@@ -1344,7 +1345,7 @@ mod tests {
             .context("duplicate file missing")?;
         let original = backend.message(&sample.id, Some(1 - index))?;
         assert_eq!(original.subject, "Synthetic delivery");
-        assert_eq!(original.body, "HTML & fallback\nCafé");
+        assert_eq!(original.body.as_str(), "HTML & fallback\nCafé");
         let copy = backend.message(&sample.id, Some(index))?;
         assert_eq!(copy.files.get(index), Some(&duplicate));
         assert_eq!(copy.subject, "Delivery with attachments");
@@ -1451,7 +1452,7 @@ mod tests {
         let mut full = backend.thread(&rows[0].id)?;
         assert!(full.iter().all(|message| !message.body.is_empty()));
         for message in &mut full {
-            message.body.clear();
+            message.body = Arc::default();
             message.attachment_count = 0;
         }
         assert_eq!(light, full);
