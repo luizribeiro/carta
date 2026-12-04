@@ -1,6 +1,7 @@
 use crate::{
     app::{App, ReaderResult, WriteResult},
     backend::Row,
+    compose::OutgoingAttachment,
     config::Config,
     loader::LoadResult,
     terminal::{self, ExitReason, Frame, Input, Update},
@@ -13,6 +14,8 @@ enum Event {
     Input(Input),
     Mailbox(LoadResult<Vec<Row>>),
     Reader(LoadResult<ReaderResult>),
+    OutgoingAttachment(LoadResult<OutgoingAttachment>),
+    OutgoingAttachmentWorkerStopped,
     Write(WriteResult),
     Closed,
 }
@@ -80,6 +83,7 @@ pub fn run(
 fn drive(mut app: App, inputs: Receiver<Input>, updates: Sender<Update>) -> App {
     let mailboxes = app.mailbox_results();
     let readers = app.reader_results();
+    let mut attachments = Some(app.outgoing_attachment_results());
     let writes = app.write_results();
     let _ = updates.try_send(Update::Continue(app.frame()));
     smol::block_on(async {
@@ -87,12 +91,29 @@ fn drive(mut app: App, inputs: Receiver<Input>, updates: Sender<Update>) -> App 
             let input = async { inputs.recv().await.map_or(Event::Closed, Event::Input) };
             let mailbox = async { mailboxes.recv().await.map_or(Event::Closed, Event::Mailbox) };
             let thread = async { readers.recv().await.map_or(Event::Closed, Event::Reader) };
+            let attachment = async {
+                match &attachments {
+                    Some(results) => results.recv().await.map_or(
+                        Event::OutgoingAttachmentWorkerStopped,
+                        Event::OutgoingAttachment,
+                    ),
+                    None => std::future::pending().await,
+                }
+            };
             let write = async { writes.recv().await.map_or(Event::Closed, Event::Write) };
-            let background = smol::future::race(smol::future::race(mailbox, thread), write);
+            let background = smol::future::race(
+                smol::future::race(mailbox, thread),
+                smol::future::race(write, attachment),
+            );
             let update = match smol::future::race(input, background).await {
                 Event::Input(input) => app.update(input),
                 Event::Mailbox(result) => app.mailbox_loaded(result),
                 Event::Reader(result) => app.reader_loaded(result),
+                Event::OutgoingAttachment(result) => app.outgoing_attachment_loaded(result),
+                Event::OutgoingAttachmentWorkerStopped => {
+                    attachments = None;
+                    app.outgoing_attachment_worker_stopped()
+                }
                 Event::Write(result) => app.write_finished(result),
                 Event::Closed => break,
             };

@@ -2072,21 +2072,30 @@ def verify_outbound_part(message):
         raise AssertionError("MIME attachment filename or binary content changed")
 
 
-def exercise_outbound_attachment(terminal, open_key, work):
+def exercise_outbound_attachment(terminal, open_key, attach_key, work):
     inbox = "Carta · Inbox · 2 threads"
     terminal.expect(ENTER_SCREEN, inbox)
     start = len(terminal.output)
     terminal.send("c")
     expect_editor_return(terminal, start)
 
+    directory = work / "outbound-directory"
+    directory.mkdir()
+    start = len(terminal.output)
+    terminal.send(attach_key)
+    terminal.expect("Attach file", after=start)
+    start = len(terminal.output)
+    terminal.send(f"{directory.name}\r")
+    terminal.expect("attachment must be a regular file", after=start)
+
     upload = work / OUTBOUND_ATTACHMENT_NAME
     upload.write_bytes(ATTACHMENT_BYTES)
     start = len(terminal.output)
-    terminal.send("a")
+    terminal.send(attach_key)
     terminal.expect("Attach file", after=start)
     start = len(terminal.output)
     terminal.send(f"{OUTBOUND_ATTACHMENT_NAME}\r")
-    terminal.expect(OUTBOUND_ATTACHMENT_NAME, after=start)
+    terminal.expect(f"Attachment 1: {OUTBOUND_ATTACHMENT_NAME}", after=start)
 
     start = len(terminal.output)
     terminal.send("p")
@@ -2312,6 +2321,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path, help="path to the cargo-built Carta binary")
     parser.add_argument("--open-key", default="o", help="generated key binding for Open")
+    parser.add_argument("--attach-key", default="a", help="generated key binding for AttachFile")
     parser.add_argument(
         "--exercise-writes", action="store_true",
         help="also check read, archive staging, and unread actions on a fresh fixture",
@@ -2338,7 +2348,7 @@ def main():
     )
     parser.add_argument(
         "--exercise-outbound-attachment", action="store_true",
-        help="also check binary attachments survive postponing, resuming, and submitting a draft",
+        help="also check path errors and binary attachments across postponing, resuming, and sending",
     )
     parser.add_argument(
         "--exercise-sync", action="store_true",
@@ -2486,7 +2496,9 @@ def main():
             profile, env = create_fixture(work, compose=True, outbound=True)
             smoke(
                 binary, work, profile, env,
-                lambda terminal: exercise_outbound_attachment(terminal, args.open_key, work),
+                lambda terminal: exercise_outbound_attachment(
+                    terminal, args.open_key, args.attach_key, work,
+                ),
                 writable=True,
             )
             verify_sent(work, outbound=True)

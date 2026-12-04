@@ -93,12 +93,6 @@ impl DraftSession {
         operations::write_maildir(folder, bytes, "DS")
     }
 
-    pub fn attach_path(&mut self, path: &Path) -> Result<()> {
-        self.ensure_editable()?;
-        let attachment = read_outgoing_attachment(path, &Cancellation::new())?;
-        self.add_attachment(attachment)
-    }
-
     pub fn add_attachment(&mut self, attachment: OutgoingAttachment) -> Result<()> {
         self.ensure_editable()?;
         attachment.validate()?;

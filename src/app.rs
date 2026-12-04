@@ -1,7 +1,7 @@
 use crate::generated::Lookup;
 use crate::{
     backend::{Attachment, Backend, Message, Row},
-    compose::{DraftSession, EditorJob},
+    compose::{DraftSession, EditorJob, OutgoingAttachment, read_outgoing_attachment},
     config::{Config, folder_query},
     folders, generated,
     loader::{Cancellation, LoadResult, Loader},
@@ -499,6 +499,7 @@ pub struct App {
     config: Arc<Config>,
     loader: Loader<String, Vec<Row>>,
     reader: Loader<ReadRequest, ReaderResult>,
+    outgoing_files: Loader<PathBuf, OutgoingAttachment>,
     writes: Sender<MailWrite>,
     write_results: Receiver<WriteResult>,
     active_maintenance: Option<ActiveMaintenance>,
@@ -512,6 +513,7 @@ pub struct App {
     pending_write: Option<Action>,
     pending: Option<PendingMailbox>,
     pending_read: Option<PendingRead>,
+    pending_attachment: Option<u64>,
     mailboxes: Vec<Mailbox>,
     mailbox: usize,
     mode: Mode,
@@ -674,6 +676,9 @@ impl App {
                 ReadRequest::DiscoverFolders => Ok(ReaderResult::Folders(discover())),
             }
         });
+        let outgoing_files = Loader::start("carta-outgoing-attachment", |path: PathBuf, cancel| {
+            read_outgoing_attachment(&path, &cancel)
+        });
         let (writes, jobs) = channel::unbounded();
         let (finished, write_results) = channel::unbounded();
         let writer = backend.clone();
@@ -760,6 +765,7 @@ impl App {
             config,
             loader,
             reader,
+            outgoing_files,
             writes,
             write_results,
             active_maintenance: None,
@@ -773,6 +779,7 @@ impl App {
             pending_write: None,
             pending: None,
             pending_read: None,
+            pending_attachment: None,
             mailboxes,
             mailbox,
             mode: generated::INITIAL_MODE,
@@ -839,6 +846,7 @@ impl App {
                     && self.prefix.is_empty()
                     && self.pending.is_none()
                     && self.pending_read.is_none()
+                    && self.pending_attachment.is_none()
                     && self.active_maintenance.is_none()
                     && self.active_filing.is_none()
                     && self.active_draft_write.is_none()
@@ -914,6 +922,36 @@ impl App {
 
     pub fn reader_results(&self) -> smol::channel::Receiver<LoadResult<ReaderResult>> {
         self.reader.results()
+    }
+
+    pub fn outgoing_attachment_results(&self) -> Receiver<LoadResult<OutgoingAttachment>> {
+        self.outgoing_files.results()
+    }
+
+    pub fn outgoing_attachment_loaded(&mut self, result: LoadResult<OutgoingAttachment>) -> Update {
+        if self.pending_attachment != Some(result.ticket) {
+            return Update::Keep;
+        }
+        self.pending_attachment = None;
+        let installed = result.result.and_then(|file| {
+            self.draft
+                .as_mut()
+                .context("no draft")?
+                .add_attachment(file)
+        });
+        if installed.is_ok() {
+            self.status.clear();
+        }
+        self.resume(installed);
+        self.terminal_update()
+    }
+
+    pub fn outgoing_attachment_worker_stopped(&mut self) -> Update {
+        if self.pending_attachment.take().is_none() {
+            return Update::Keep;
+        }
+        self.resume(Err(anyhow::anyhow!("Outgoing attachment worker stopped")));
+        self.terminal_update()
     }
 
     pub fn reader_loaded(&mut self, result: LoadResult<ReaderResult>) -> Update {
@@ -1377,7 +1415,11 @@ impl App {
     }
 
     pub(crate) fn after(&mut self, next: Continuation) -> Result<()> {
-        if self.external.is_some() || self.pending_read.is_some() || self.pending_write.is_some() {
+        if self.external.is_some()
+            || self.pending_read.is_some()
+            || self.pending_write.is_some()
+            || self.pending_attachment.is_some()
+        {
             self.continuations.push_back(next);
             Ok(())
         } else {
@@ -1484,7 +1526,7 @@ impl App {
                 self.cancel_pending_write();
             }
         }
-        if self.pending_read.is_some() && !scrolls_body {
+        if (self.pending_read.is_some() || self.pending_attachment.is_some()) && !scrolls_body {
             let attachment_pending = matches!(
                 self.pending_target(),
                 Some(ReadTarget::Preview(_) | ReadTarget::OpenAttachment)
@@ -1543,6 +1585,9 @@ impl App {
                     if self.mode == Mode::Index =>
                 {
                     self.cancel_read();
+                }
+                _ if self.pending_attachment.is_some() => {
+                    anyhow::bail!("Wait for the attachment to load or press Esc");
                 }
                 _ => anyhow::bail!("Wait for the selected message to load or press Esc"),
             }
@@ -1709,7 +1754,10 @@ impl App {
                 self.start_maintenance(Maintenance::Reindex, None)?;
             }
             Action::CancelLoad => {
-                if self.pending_read.is_some() {
+                if self.pending_attachment.is_some() {
+                    self.cancel_attachment();
+                    self.status = "Outgoing attachment load cancelled".into();
+                } else if self.pending_read.is_some() {
                     self.status = match self.pending_target() {
                         Some(ReadTarget::List(kind)) => kind.cancelled(),
                         Some(ReadTarget::Preview(_)) => "Calendar preview cancelled",
@@ -2011,12 +2059,20 @@ impl App {
     }
 
     fn cancel_read(&mut self) -> bool {
+        self.cancel_attachment();
         if let Some(pending) = self.pending_read.take() {
             self.reader.cancel();
             self.continuations.clear();
             self.close_uncommitted_reader(&pending.target)
         } else {
             false
+        }
+    }
+
+    fn cancel_attachment(&mut self) {
+        if self.pending_attachment.take().is_some() {
+            self.outgoing_files.cancel();
+            self.continuations.clear();
         }
     }
 
@@ -2165,6 +2221,7 @@ impl App {
 
     fn request_read(&mut self, request: ReadRequest, target: ReadTarget) -> Result<()> {
         let ticket = self.reader.request(request)?;
+        self.cancel_attachment();
         if self.pending_read.is_some() {
             self.continuations.clear();
         }
@@ -2213,6 +2270,7 @@ impl App {
                 self.pending.is_some()
                     || self.pending_read.is_some()
                     || self.pending_write.is_some()
+                    || self.pending_attachment.is_some()
             }
             Condition::SplitReader => {
                 self.mode == Mode::Pager && self.frame_shell().split.is_some()
@@ -2256,6 +2314,7 @@ impl App {
             query: self.query(),
             thread: id.clone(),
         }))?;
+        self.cancel_attachment();
         self.continuations.clear();
         self.thread_scroll = None;
         self.status.clear();
@@ -2306,6 +2365,7 @@ impl App {
         }
         let id = message.id.clone();
         let ticket = self.request_body(id.clone(), message.files.clone())?;
+        self.cancel_attachment();
         self.continuations.clear();
         if let Some(PendingRead {
             ticket: active,
@@ -2659,8 +2719,9 @@ impl App {
             }
             TextInput::AttachFile => {
                 self.writable()?;
-                let draft = self.draft.as_mut().context("no draft")?;
-                draft.attach_path(std::path::Path::new(&value))?;
+                self.draft.as_ref().context("no draft")?.ensure_editable()?;
+                self.cancel_read();
+                self.pending_attachment = Some(self.outgoing_files.request(PathBuf::from(value))?);
             }
             TextInput::RemoveAttachment => {
                 self.writable()?;
@@ -2754,6 +2815,7 @@ impl App {
             && self.external.is_none()
             && self.pending_read.is_none()
             && self.pending_write.is_none()
+            && self.pending_attachment.is_none()
         {
             let Some(next) = self.continuations.pop_front() else {
                 break;
@@ -3168,6 +3230,12 @@ impl App {
             } else {
                 self.status.clone()
             }
+        } else if self.pending_attachment.is_some() {
+            if self.status.is_empty() {
+                "Loading outgoing attachment… · Esc cancels".into()
+            } else {
+                self.status.clone()
+            }
         } else if let Some(request) = &self.pending {
             if matches!(request.output, MailboxOutput::Showing) {
                 "Loading more threads… · Esc cancels".into()
@@ -3397,10 +3465,21 @@ fn write_draft(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{sync::mpsc, time::Duration};
 
-    #[test]
-    fn postponing_hands_the_draft_to_the_writer_before_touching_maildir() -> Result<()> {
-        let root = tempfile::tempdir()?;
+    const DRAFT_TEXT: &str = "To: \nSubject: Pending draft\n\nDraft body\n";
+
+    fn completed<T>(results: Receiver<LoadResult<T>>, timeout: Duration) -> Result<LoadResult<T>> {
+        smol::block_on(smol::future::race(
+            async { results.recv().await.context("receive worker result") },
+            async {
+                smol::Timer::after(timeout).await;
+                anyhow::bail!("worker timed out")
+            },
+        ))
+    }
+
+    fn compose_fixture(root: &std::path::Path) -> Result<App> {
         let mut config: Config = toml::from_str(
             r#"
             [[accounts]]
@@ -3410,16 +3489,22 @@ mod tests {
             drafts = "Drafts"
         "#,
         )?;
-        config.mail_root = Some(root.path().to_owned());
-        config.notmuch_config = Some(root.path().join("unused-notmuch-config"));
+        config.mail_root = Some(root.to_owned());
+        config.notmuch_config = Some(root.join("unused-notmuch-config"));
         let mut app = App::new(config, false, None)?;
         app.loader.cancel();
         app.pending = None;
+        app.draft = Some(DraftSession::new(0, DRAFT_TEXT.into()));
+        app.enter(Mode::Compose)?;
+        Ok(app)
+    }
+
+    #[test]
+    fn postponing_hands_the_draft_to_the_writer_before_touching_maildir() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut app = compose_fixture(root.path())?;
         let (writes, jobs) = channel::unbounded();
         app.writes = writes;
-        let contents = "To: \nSubject: Pending draft\n\nDraft body\n";
-        app.draft = Some(DraftSession::new(0, contents.into()));
-        app.enter(Mode::Compose)?;
 
         app.act(Action::Postpone {
             folder: Folder::Drafts,
@@ -3428,7 +3513,7 @@ mod tests {
         let MailWrite::WriteDraft { mut draft, task } = jobs.try_recv()? else {
             anyhow::bail!("expected a queued draft write");
         };
-        assert_eq!(draft.text, contents);
+        assert_eq!(draft.text, DRAFT_TEXT);
         assert!(!root.path().join("Drafts").exists());
         let Update::Continue(frame) = app.update(Input::Resize(120, 30)) else {
             anyhow::bail!("resize stopped the terminal during save");
@@ -3447,6 +3532,81 @@ mod tests {
         assert_eq!(app.mode, Mode::Index);
         assert_eq!(app.frame().status, "Draft saved");
         assert_eq!(fs::read_dir(root.path().join("Drafts/cur"))?.count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn compose_waits_for_the_selected_attachment_and_rejects_cancelled_results() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut app = compose_fixture(root.path())?;
+        let path = root.path().join("report.pdf");
+        fs::write(&path, b"example report")?;
+        let (started, observed) = mpsc::channel();
+        let (release, proceed) = mpsc::channel();
+        let timeout = Duration::from_secs(3);
+        app.outgoing_files =
+            Loader::start("gated-attachment-read", move |path: PathBuf, cancel| {
+                started.send(cancel.clone())?;
+                proceed.recv_timeout(timeout)?;
+                read_outgoing_attachment(&path, &cancel)
+            });
+        let input = path.to_string_lossy().into_owned();
+        app.apply_text(TextInput::AttachFile, input.clone())?;
+        let cancelled_ticket = app.pending_attachment.unwrap();
+        let first_read = observed.recv_timeout(timeout)?;
+        let Update::Continue(frame) = app.update(Input::Resize(120, 30)) else {
+            anyhow::bail!("resize stopped the terminal during attachment load");
+        };
+        assert_eq!(frame.status, "Loading outgoing attachment… · Esc cancels");
+        assert!(app.act(Action::Prompt(PromptId::ConfirmSend)).is_err());
+        assert!(app.act(Action::Prompt(PromptId::ConfirmDiscard)).is_err());
+        assert!(
+            app.act(Action::Postpone {
+                folder: Folder::Drafts,
+                success: "Draft saved"
+            })
+            .is_err()
+        );
+        assert!(
+            app.draft
+                .as_ref()
+                .unwrap()
+                .attachment_names()
+                .next()
+                .is_none()
+        );
+
+        app.update(Input::Key(KeyEvent::new(KeyEventKind::Press, KeyCode::Esc)));
+        assert!(first_read.is_cancelled());
+        assert_eq!(app.mode, Mode::Compose);
+        assert_eq!(app.frame().status, "Outgoing attachment load cancelled");
+        app.reader = Loader::start("available-mail-reader", |_, _| {
+            Ok(ReaderResult::Folders(vec![]))
+        });
+        let mail_ticket = app.reader.request(ReadRequest::DiscoverFolders)?;
+        let mail = completed(app.reader_results(), timeout)?;
+        assert_eq!(mail.ticket, mail_ticket);
+        assert!(matches!(mail.result?, ReaderResult::Folders(_)));
+        app.apply_text(TextInput::AttachFile, input)?;
+        let stale = read_outgoing_attachment(&path, &Cancellation::new())?;
+        assert!(matches!(
+            app.outgoing_attachment_loaded(LoadResult {
+                ticket: cancelled_ticket,
+                complete: true,
+                result: Ok(stale),
+            }),
+            Update::Keep
+        ));
+
+        release.send(())?;
+        let retry = observed.recv_timeout(timeout)?;
+        assert!(!retry.is_cancelled());
+        release.send(())?;
+        let result = completed(app.outgoing_attachment_results(), timeout)?;
+        app.outgoing_attachment_loaded(result);
+        let draft = app.draft.as_ref().unwrap();
+        assert_eq!(draft.text, DRAFT_TEXT);
+        assert_eq!(draft.attachment_names().collect::<Vec<_>>(), ["report.pdf"]);
         Ok(())
     }
 }
