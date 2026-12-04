@@ -1,0 +1,64 @@
+# Carta
+
+Carta is an iocraft mail client for a Notmuch index and local Maildir. It can use
+an existing sync command, sendmail-compatible transport, and attachment/browser
+helpers.
+
+## Development
+
+```sh
+nix develop
+cargo build --locked
+cargo test --locked --workspace --features carta-codegen/emit
+python3 tests/terminal_smoke.py target/debug/carta --exercise-writes --exercise-compose --exercise-archive
+```
+
+The terminal test uses disposable Maildirs. The Rust backend tests use the
+Notmuch executable from the development shell.
+
+Edit [carta_spec.rs](carta_spec.rs) to change a binding, mailbox view, or command
+sequence. Cargo runs [the generator](codegen/src/emit.rs) and owns the generated
+module in `OUT_DIR`. The same declaration drives dispatch and context help.
+Local accounts and commands are runtime settings.
+
+## Read-only trial
+
+On a machine with the two Maildirs and the existing Notmuch configuration,
+run this from a clone.
+
+```sh
+nix develop -c cargo run --locked -- --config examples/neomutt-reader.toml
+```
+
+The reader profile uses `~/mail`, includes the account folders from the NeoMutt
+setup, and enables read-only mode. Confirm that `notmuch count '*'` finds mail on
+the machine before starting. `--check-config` checks the profile without opening
+the database.
+
+## Configure a different mailbox
+
+Copy [the example profile](examples/config.toml) to a local file and fill in the
+absolute Notmuch config and Maildir root, the folders relative to that root,
+and the transport for each account. Command arrays are executable names and
+individual arguments. Keep credentials in the tools' own configuration.
+Confirm that the sync and move commands are appropriate for that Maildir.
+
+```sh
+nix develop
+cargo run --locked -- --config /path/to/carta.toml --read-only
+```
+
+Press `?` in any screen for commands. In the index, `j` and `k` select a thread,
+`o` opens it, `/` limits the current view with a Notmuch query, and `gf` opens the
+mailbox picker. In the pager, `n` and `p` move within the thread, the backtick
+toggles raw source, and `q` returns to the index. `--query` opens a one-off
+Notmuch query. Carta reads `$XDG_CONFIG_HOME/carta/config.toml` by default, with
+`~/.config/carta/config.toml` as the fallback.
+
+With writes enabled, `e`, `#`, and `!` stage archive, trash, and spam review.
+`A` applies explicit moves first and then runs the configured automatic move
+command. `Ctrl-R` runs the configured sync command. Use `l` from a physical
+mailbox to file one copy when multiple account inboxes contain the same message.
+`c` opens the external editor for a new message. Reply and forward use the
+physical account when it can be identified from the selected message. Open a
+physical account mailbox to choose the sender when a message has multiple copies.

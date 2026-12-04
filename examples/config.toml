@@ -1,0 +1,32 @@
+notmuch_config = "/absolute/path/to/notmuch-config"
+mail_root = "/absolute/path/to/mail"
+editor = "nvim"
+
+# Set these to the commands you use on this machine. They run with the profile's
+# NOTMUCH_CONFIG. Carta reindexes after a successful command.
+move_command = ["afew", "--move-mails"]
+sync_command = ["mailsync"]
+browser_command = ["/absolute/path/to/.neomutt/scripts/open_in_browser.py"]
+
+[[accounts]]
+name = "Gmail"
+address = "primary@example.invalid"
+inbox = "gmail/INBOX"
+archive = "gmail/Archive"
+trash = "gmail/Trash"
+drafts = "gmail/Drafts"
+starred = "gmail/Starred"
+sent = "gmail/Sent"
+send_command = ["/absolute/path/to/.neomutt/scripts/markdown-sendmail", "msmtp", "--account=gmail", "--read-recipients"]
+copy_sent = false
+
+[[accounts]]
+name = "Second account"
+address = "secondary@example.invalid"
+inbox = "second/INBOX"
+archive = "second/Archive"
+trash = "second/Trash"
+drafts = "second/Drafts"
+sent = "second/Sent"
+send_command = ["/absolute/path/to/.neomutt/scripts/markdown-sendmail", "msmtp", "--account=second", "--read-recipients"]
+copy_sent = true

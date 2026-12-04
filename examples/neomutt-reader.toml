@@ -1,0 +1,21 @@
+# Read mail through the machine's existing Notmuch configuration.
+read_only = true
+mail_root = "~/mail"
+
+[[accounts]]
+name = "Gmail"
+inbox = "gmail/INBOX"
+archive = "gmail/Archive"
+trash = "gmail/Trash"
+drafts = "gmail/Drafts"
+starred = "gmail/Starred"
+sent = "gmail/Sent"
+
+[[accounts]]
+name = "Promised LAN"
+inbox = "promisedlan/INBOX"
+archive = "promisedlan/Archive"
+trash = "promisedlan/Trash"
+drafts = "promisedlan/Drafts"
+starred = "promisedlan/INBOX"
+sent = "promisedlan/Sent"
