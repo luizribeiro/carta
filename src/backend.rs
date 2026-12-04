@@ -28,6 +28,8 @@ pub struct Row {
     pub authors: String,
     pub tags: Vec<String>,
     pub timestamp: i64,
+    pub total: usize,
+    pub matched: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -35,6 +37,11 @@ pub struct Message {
     pub id: String,
     pub subject: String,
     pub from: String,
+    pub to: String,
+    pub cc: String,
+    pub date: String,
+    pub timestamp: i64,
+    pub attachment_count: usize,
     pub body: String,
     pub tags: Vec<String>,
     pub files: Vec<PathBuf>,
@@ -54,6 +61,10 @@ struct SearchSummary {
     authors: String,
     tags: Vec<String>,
     timestamp: i64,
+    #[serde(default)]
+    total: usize,
+    #[serde(default)]
+    matched: usize,
 }
 
 #[derive(Deserialize)]
@@ -62,6 +73,8 @@ struct ShowMessage {
     headers: Headers,
     tags: Vec<String>,
     filename: Vec<PathBuf>,
+    #[serde(default)]
+    timestamp: i64,
     #[serde(default)]
     body: Vec<MimePart>,
     #[serde(default)]
@@ -75,6 +88,12 @@ struct Headers {
     subject: String,
     #[serde(rename = "From")]
     from: String,
+    #[serde(rename = "To")]
+    to: String,
+    #[serde(rename = "Cc")]
+    cc: String,
+    #[serde(rename = "Date")]
+    date: String,
 }
 
 #[derive(Deserialize)]
@@ -143,6 +162,8 @@ impl Backend {
                 authors: row.authors,
                 tags: row.tags,
                 timestamp: row.timestamp,
+                total: row.total,
+                matched: row.matched,
             })
             .collect())
     }
@@ -215,9 +236,9 @@ impl Backend {
     pub fn attachments(&self, id: &str, duplicate: Option<usize>) -> Result<Vec<Attachment>> {
         let message = self.show_message(id, duplicate, &[])?;
         let mut attachments = Vec::new();
-        for part in message.body {
-            collect_attachments(part, &mut attachments);
-        }
+        visit_attachments(&message.body, &mut |part| {
+            attachments.push(part.to_attachment())
+        });
         Ok(attachments)
     }
 
@@ -437,10 +458,17 @@ fn quote_html_reply(headers: &str, body: &str, html_text: &str) -> String {
 
 impl From<ShowMessage> for Message {
     fn from(message: ShowMessage) -> Self {
+        let mut attachment_count = 0;
+        visit_attachments(&message.body, &mut |_| attachment_count += 1);
         Self {
             id: message.id,
             subject: message.headers.subject,
             from: message.headers.from,
+            to: message.headers.to,
+            cc: message.headers.cc,
+            date: message.headers.date,
+            timestamp: message.timestamp,
+            attachment_count,
             body: render_parts(message.body).text,
             tags: message.tags,
             files: message.filename,
@@ -463,12 +491,27 @@ fn render_parts(parts: Vec<MimePart>) -> BodyText {
     body
 }
 
-fn collect_attachments(part: MimePart, output: &mut Vec<Attachment>) {
-    let kind = part.kind.to_ascii_lowercase();
-    if part.is_attachment() || matches!(kind.as_str(), "text/calendar" | "message/rfc822") {
-        let name = part
+fn visit_attachments(parts: &[MimePart], visit: &mut impl FnMut(&MimePart)) {
+    for part in parts {
+        if part.is_attachment()
+            || part.kind.eq_ignore_ascii_case("text/calendar")
+            || part.kind.eq_ignore_ascii_case("message/rfc822")
+        {
+            visit(part);
+        } else if let Some(MimeContent::Parts(parts)) = &part.content {
+            visit_attachments(parts, visit);
+        }
+    }
+}
+
+impl MimePart {
+    fn to_attachment(&self) -> Attachment {
+        let kind = self.kind.to_ascii_lowercase();
+        let name = self
             .filename
+            .as_ref()
             .filter(|name| !name.trim().is_empty())
+            .cloned()
             .unwrap_or_else(|| {
                 let extension = match kind.as_str() {
                     "text/calendar" => ".ics",
@@ -477,21 +520,15 @@ fn collect_attachments(part: MimePart, output: &mut Vec<Attachment>) {
                     "message/rfc822" => ".eml",
                     _ => "",
                 };
-                format!("part-{}{extension}", part.number)
+                format!("part-{}{extension}", self.number)
             });
-        output.push(Attachment {
-            part: part.number,
+        Attachment {
+            part: self.number,
             name,
             kind,
-        });
-    } else if let Some(MimeContent::Parts(parts)) = part.content {
-        for child in parts {
-            collect_attachments(child, output);
         }
     }
-}
 
-impl MimePart {
     fn is_attachment(&self) -> bool {
         self.filename.is_some()
             || self
@@ -773,36 +810,6 @@ mod tests {
     use super::*;
 
     #[test]
-    #[cfg(unix)]
-    fn cancels_a_running_command_with_output() -> Result<()> {
-        let directory = tempfile::tempdir()?;
-        let started = directory.path().join("started");
-        let cancel = AtomicBool::new(false);
-        let result = std::thread::scope(|scope| {
-            let worker = scope.spawn(|| {
-                let mut command = Command::new("sh");
-                command
-                    .args([
-                        "-c",
-                        "echo output; echo diagnostics >&2; echo ready > \"$1\"; exec sleep 30",
-                        "test",
-                    ])
-                    .arg(&started);
-                cancellable_output(&mut command, &cancel)
-            });
-            let deadline = std::time::Instant::now() + Duration::from_secs(3);
-            while !started.exists() && std::time::Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            cancel.store(true, Ordering::Relaxed);
-            worker.join().expect("command worker")
-        });
-        assert!(started.exists());
-        assert_eq!(result.unwrap_err().to_string(), "cancelled");
-        Ok(())
-    }
-
-    #[test]
     fn trims_surplus_url_brackets_without_changing_balanced_punctuation() {
         let url = "https://[2001:db8::1]/topic_(example)?format=[compact]&value={a,b}";
         assert_eq!(trim_url_closers(url), url);
@@ -853,11 +860,46 @@ mod tests {
                 id: "reply@example.invalid".into(),
                 subject: "Re: Project".into(),
                 from: "Writer <writer@example.invalid>".into(),
+                to: String::new(),
+                cc: String::new(),
+                date: String::new(),
+                timestamp: 0,
+                attachment_count: 2,
                 body: "Plain reply\n".into(),
                 tags: vec!["inbox".into()],
                 files: vec!["/mail/cur/one".into(), "/mail/archive/cur/one".into()],
             }]
         );
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn cancels_a_running_command_with_output() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let started = directory.path().join("started");
+        let cancel = AtomicBool::new(false);
+        let result = std::thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                let mut command = Command::new("sh");
+                command
+                    .args([
+                        "-c",
+                        "echo output; echo diagnostics >&2; echo ready > \"$1\"; exec sleep 30",
+                        "test",
+                    ])
+                    .arg(&started);
+                cancellable_output(&mut command, &cancel)
+            });
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            while !started.exists() && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            cancel.store(true, Ordering::Relaxed);
+            worker.join().expect("command worker")
+        });
+        assert!(started.exists());
+        assert_eq!(result.unwrap_err().to_string(), "cancelled");
         Ok(())
     }
 
@@ -927,12 +969,30 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].subject, "Synthetic delivery");
         assert!(rows[0].id.starts_with("thread:"));
+        assert_eq!((rows[0].total, rows[0].matched), (1, 1));
+        assert_eq!(
+            backend
+                .with_cancel(Arc::new(AtomicBool::new(false)))
+                .search("tag:inbox")?,
+            rows
+        );
+        assert!(
+            backend
+                .with_cancel(Arc::new(AtomicBool::new(true)))
+                .search("tag:inbox")
+                .is_err()
+        );
         assert!(backend.search("subject:unmatched")?.is_empty());
 
         let messages = backend.thread(&rows[0].id)?;
         assert_eq!(messages.len(), 1);
         let sample = &messages[0];
         assert_eq!(sample.body, "HTML & fallback\nCafé");
+        assert_eq!(sample.to, "Tester <alias@example.invalid>");
+        assert_eq!(sample.cc, "Reader <reader@example.invalid>");
+        assert!(!sample.date.is_empty());
+        assert_eq!(sample.timestamp, 1_796_374_800);
+        assert_eq!(sample.attachment_count, 0);
         assert_eq!(sample.files, [file]);
         assert_eq!(
             backend.message_ids(&rows[0].id)?,
@@ -1008,8 +1068,10 @@ mod tests {
         assert_eq!(original.subject, "Synthetic delivery");
         assert_eq!(original.body, "HTML & fallback\nCafé");
         let copy = backend.message(&sample.id, Some(index))?;
+        assert_eq!(copy.files.get(index), Some(&duplicate));
         assert_eq!(copy.subject, "Delivery with attachments");
         assert!(copy.body.starts_with("Plain "));
+        assert_eq!(copy.attachment_count, 3);
         let original_reply =
             String::from_utf8(backend.reply_duplicate(&sample.id, false, Some(1 - index))?)?;
         assert!(original_reply.contains("> HTML & fallback\n> Café\n"));
