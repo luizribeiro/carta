@@ -1,0 +1,15 @@
+[package]
+name = "carta-codegen"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.94"
+
+[features]
+emit = ["dep:anyhow", "dep:proc-macro2", "dep:quote", "dep:syn", "dep:prettyplease"]
+
+[dependencies]
+anyhow = { version = "1", optional = true }
+proc-macro2 = { version = "1", optional = true }
+quote = { version = "1", optional = true }
+syn = { version = "2", features = ["full"], optional = true }
+prettyplease = { version = "0.2", optional = true }
