@@ -26,6 +26,7 @@ python3 -B tests/index_refresh_smoke.py target/debug/carta
 python3 -B tests/triage_smoke.py target/debug/carta
 python3 -B tests/postpone_smoke.py target/debug/carta
 python3 -B tests/compose_prepare_smoke.py target/debug/carta
+python3 -B tests/draft_preview_smoke.py target/debug/carta
 ```
 
 The terminal tests use disposable Maildirs. The Rust backend tests use the
