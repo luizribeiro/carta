@@ -71,17 +71,37 @@ enum ReadRequest {
         source: ListSource,
         kind: MessageList,
     },
-    Preview {
-        view: Mailbox,
-        message: String,
-        part: usize,
-        format: AttachmentFormat,
+    Attachment {
+        source: AttachmentSource,
+        output: AttachmentOutput,
     },
     FilingSources {
         view: Mailbox,
         selection: MailSelection,
     },
     DiscoverFolders,
+}
+
+struct AttachmentSource {
+    view: Mailbox,
+    message: String,
+    part: usize,
+}
+
+impl AttachmentSource {
+    fn read(&self, backend: &Backend, config: &Config) -> Result<Vec<u8>> {
+        let copy = message_file(backend, config, &self.view, &self.message)?;
+        backend.attachment(
+            &self.message,
+            copy.as_ref().map(|(index, path)| (*index, path.as_path())),
+            self.part,
+        )
+    }
+}
+
+enum AttachmentOutput {
+    Preview(AttachmentFormat),
+    Viewer(String),
 }
 
 enum MessageInput {
@@ -146,6 +166,7 @@ enum ReadTarget {
     Message { position: usize, id: String },
     List(MessageList),
     Preview(Mode),
+    OpenAttachment,
     FilingSources,
     Folders,
 }
@@ -190,6 +211,10 @@ pub enum ReaderResult {
     Attachments(Vec<Attachment>),
     Links(Vec<String>),
     Preview(String),
+    OpenAttachment {
+        directory: tempfile::TempDir,
+        path: PathBuf,
+    },
     FilingSources {
         sources: Vec<operations::MaildirSource>,
         folders: Vec<String>,
@@ -492,23 +517,23 @@ impl App {
                         height,
                     })
                 }
-                ReadRequest::Preview {
-                    view,
-                    message,
-                    part,
-                    format,
-                } => {
-                    let text = read_attachment_preview(
-                        &backend,
-                        &reader_config,
-                        &view,
-                        &message,
-                        part,
-                        format,
-                    )
-                    .context("Could not preview calendar invitation")?;
-                    Ok(ReaderResult::Preview(text))
-                }
+                ReadRequest::Attachment { source, output } => match output {
+                    AttachmentOutput::Preview(AttachmentFormat::Calendar) => source
+                        .read(&backend, &reader_config)
+                        .and_then(|bytes| crate::calendar::preview(&bytes))
+                        .map(ReaderResult::Preview)
+                        .context("Could not preview calendar invitation"),
+                    AttachmentOutput::Viewer(filename) => {
+                        let bytes = source
+                            .read(&backend, &reader_config)
+                            .context("Could not open attachment")?;
+                        ensure!(!cancel.is_cancelled(), "cancelled");
+                        let directory = tempfile::tempdir()?;
+                        let path = directory.path().join(filename);
+                        save_private(&path, &bytes)?;
+                        Ok(ReaderResult::OpenAttachment { directory, path })
+                    }
+                },
                 ReadRequest::List { view, source, kind } => {
                     let id = match source {
                         ListSource::Message(id) => id,
@@ -829,6 +854,15 @@ impl App {
                 self.enter(mode)?;
                 Ok(true)
             }
+            ReaderResult::OpenAttachment { directory, path } => {
+                ensure!(
+                    matches!(pending.target, ReadTarget::OpenAttachment),
+                    "received unexpected attachment file"
+                );
+                self.preview_dirs.push(directory);
+                self.external = Some(External::OpenPath(path));
+                Ok(true)
+            }
             ReaderResult::Attachments(parts) => {
                 ensure!(
                     matches!(pending.target, ReadTarget::List(MessageList::Attachments)),
@@ -934,6 +968,7 @@ impl App {
                 self.select_message(*position);
             }
             ReadTarget::Preview(_)
+            | ReadTarget::OpenAttachment
             | ReadTarget::List(_)
             | ReadTarget::FilingSources
             | ReadTarget::Folders => {
@@ -1274,14 +1309,18 @@ impl App {
             }
         }
         if self.pending_read.is_some() && !scrolls_body {
-            let attachment_pending = matches!(self.pending_target(), Some(ReadTarget::Preview(_)));
+            let attachment_pending = matches!(
+                self.pending_target(),
+                Some(ReadTarget::Preview(_) | ReadTarget::OpenAttachment)
+            );
             match action {
                 Action::CancelLoad
                 | Action::OpenThread { .. }
                 | Action::Message(_)
                 | Action::Sidebar
                 | Action::CycleReadingLayout => {}
-                Action::PreviewAttachment { .. } if attachment_pending => {}
+                Action::PreviewAttachment { .. } | Action::OpenAttachment if attachment_pending => {
+                }
                 Action::Attachments | Action::ShowLinks
                     if matches!(self.pending_target(), Some(ReadTarget::List(_))) => {}
                 Action::ChooseDestination
@@ -1298,7 +1337,6 @@ impl App {
                 | Action::Page(_)
                 | Action::First
                 | Action::Last
-                | Action::OpenAttachment
                 | Action::Prompt(PromptId::SaveAttachment)
                     if attachment_pending =>
                 {
@@ -1457,15 +1495,17 @@ impl App {
             Action::ToggleUnread => self.queue_triage(TagOperation::Unread)?,
             Action::Attachments => self.load_message_list(MessageList::Attachments)?,
             Action::OpenAttachment => {
-                let (filename, bytes) = self.attachment_bytes()?;
-                let directory = tempfile::tempdir()?;
-                let path = directory.path().join(filename);
-                save_private(&path, &bytes)?;
-                self.preview_dirs.push(directory);
-                self.external = Some(External::OpenPath(path));
+                let (source, attachment) = self.selected_attachment()?;
+                let output = AttachmentOutput::Viewer(safe_basename(&attachment.name));
+                self.request_attachment(source, output, ReadTarget::OpenAttachment)?;
             }
             Action::PreviewAttachment { format, target } => {
-                self.preview_attachment(format, target)?
+                let (source, _) = self.selected_attachment()?;
+                self.request_attachment(
+                    source,
+                    AttachmentOutput::Preview(format),
+                    ReadTarget::Preview(target),
+                )?;
             }
             Action::ShowLinks => self.load_message_list(MessageList::Links)?,
             Action::OpenLink => {
@@ -1492,6 +1532,7 @@ impl App {
                     self.status = match self.pending_target() {
                         Some(ReadTarget::List(kind)) => kind.cancelled(),
                         Some(ReadTarget::Preview(_)) => "Calendar preview cancelled",
+                        Some(ReadTarget::OpenAttachment) => "Attachment open cancelled",
                         Some(ReadTarget::FilingSources) => "Filing preparation cancelled",
                         Some(ReadTarget::Folders) => "Mailbox discovery cancelled",
                         _ => "Message load cancelled",
@@ -1932,37 +1973,34 @@ impl App {
         }
     }
 
-    fn attachment_bytes(&self) -> Result<(String, Vec<u8>)> {
-        let message = self.current_message()?;
+    fn selected_attachment(&self) -> Result<(AttachmentSource, &Attachment)> {
         let attached = self
             .attachments
             .get(self.attachment)
             .context("no attachment selected")?;
         Ok((
-            safe_basename(&attached.name),
-            read_attachment(
-                &self.backend,
-                &self.config,
-                &self.mailboxes[self.mailbox],
-                &message.id,
-                attached.part,
-            )?,
+            AttachmentSource {
+                view: self.mailboxes[self.mailbox].clone(),
+                message: self.current_message()?.id.clone(),
+                part: attached.part,
+            },
+            attached,
         ))
     }
 
-    fn preview_attachment(&mut self, format: AttachmentFormat, target: Mode) -> Result<()> {
-        let attached = self
-            .attachments
-            .get(self.attachment)
-            .context("no attachment selected")?;
-        let ticket = self.reader.request(ReadRequest::Preview {
-            view: self.mailboxes[self.mailbox].clone(),
-            message: self.current_message()?.id.clone(),
-            part: attached.part,
-            format,
-        })?;
-        self.continuations.clear();
-        self.pending_read = Some(PendingRead::new(ticket, ReadTarget::Preview(target)));
+    fn request_attachment(
+        &mut self,
+        source: AttachmentSource,
+        output: AttachmentOutput,
+        target: ReadTarget,
+    ) -> Result<()> {
+        let ticket = self
+            .reader
+            .request(ReadRequest::Attachment { source, output })?;
+        if self.pending_read.is_some() {
+            self.continuations.clear();
+        }
+        self.pending_read = Some(PendingRead::new(ticket, target));
         Ok(())
     }
 
@@ -2446,7 +2484,10 @@ impl App {
             kind @ (TextInput::SaveRaw | TextInput::SaveAttachment) => {
                 let raw = match kind {
                     TextInput::SaveRaw => self.raw_message(&self.target_message()?)?,
-                    _ => self.attachment_bytes()?.1,
+                    _ => self
+                        .selected_attachment()?
+                        .0
+                        .read(&self.backend, &self.config)?,
                 };
                 let path = PathBuf::from(value);
                 save_private(&path, &raw)?;
@@ -2974,6 +3015,7 @@ impl App {
                 match self.pending_target() {
                     Some(ReadTarget::List(kind)) => kind.loading(),
                     Some(ReadTarget::Preview(_)) => "Loading calendar invitation… · Esc cancels",
+                    Some(ReadTarget::OpenAttachment) => "Opening attachment… · Esc cancels",
                     Some(ReadTarget::FilingSources) => "Preparing messages to move… · Esc cancels",
                     Some(ReadTarget::Folders) => "Searching for mailboxes… · Esc cancels",
                     _ => "Loading message… · Esc cancels",
@@ -3346,35 +3388,6 @@ fn run_filing(
                 }
             }
         }
-    }
-}
-
-fn read_attachment(
-    backend: &Backend,
-    config: &Config,
-    view: &Mailbox,
-    id: &str,
-    part: usize,
-) -> Result<Vec<u8>> {
-    let copy = message_file(backend, config, view, id)?;
-    backend.attachment(
-        id,
-        copy.as_ref().map(|(index, path)| (*index, path.as_path())),
-        part,
-    )
-}
-
-fn read_attachment_preview(
-    backend: &Backend,
-    config: &Config,
-    view: &Mailbox,
-    id: &str,
-    part: usize,
-    format: AttachmentFormat,
-) -> Result<String> {
-    let bytes = read_attachment(backend, config, view, id, part)?;
-    match format {
-        AttachmentFormat::Calendar => crate::calendar::preview(&bytes),
     }
 }
 

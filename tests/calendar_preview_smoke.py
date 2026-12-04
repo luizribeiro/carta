@@ -12,7 +12,7 @@ import sys
 import tempfile
 import time
 
-from terminal_smoke import ENTER_SCREEN, LEAVE_SCREEN, create_fixture, smoke
+from terminal_smoke import ENTER_SCREEN, LEAVE_SCREEN, create_fixture, smoke, watch_for_late_results
 
 
 INDEX = "Carta · Inbox · 3 threads"
@@ -205,18 +205,21 @@ def exercise_preview(terminal, open_key, work):
     quit_attachments(terminal)
 
 
+def wait_for_extraction(work):
+    deadline = time.monotonic() + 3
+    while not (work / "calendar-part-waiting").exists():
+        if time.monotonic() >= deadline:
+            raise AssertionError("Notmuch did not pause during attachment extraction")
+        time.sleep(0.02)
+
+
 def exercise_cancel(terminal, open_key, work):
     open_attachments(terminal, open_key)
     started = len(terminal.output)
     terminal.send("\r")
     try:
         terminal.expect("Loading calendar invitation…", after=started, timeout=3)
-        waiting = work / "calendar-part-waiting"
-        deadline = time.monotonic() + 3
-        while not waiting.exists():
-            if time.monotonic() >= deadline:
-                raise AssertionError("The fake Notmuch did not pause at raw-part extraction")
-            time.sleep(0.02)
+        wait_for_extraction(work)
         start = len(terminal.output)
         terminal.resize(112, 27)
         terminal.expect(ATTACHMENTS, TIMED_NAME, "Loading calendar invitation…", after=start, timeout=3)
@@ -240,13 +243,48 @@ def exercise_cancel(terminal, open_key, work):
     quit_attachments(terminal)
 
 
+def exercise_viewer_cancellation(terminal, open_key, work):
+    open_attachments(terminal, open_key)
+    viewer_output = work / "viewer-output"
+    started = len(terminal.output)
+    terminal.send("O")
+    try:
+        terminal.expect("Opening attachment…", "Esc cancels", after=started, timeout=3)
+        wait_for_extraction(work)
+        start = len(terminal.output)
+        terminal.resize(115, 28)
+        terminal.expect(ATTACHMENTS, TIMED_NAME, "Opening attachment…", after=start, timeout=3)
+        start = len(terminal.output)
+        terminal.send("\x1b")
+        terminal.expect("Attachment open cancelled", after=start, timeout=3)
+    finally:
+        (work / "release-calendar-part").touch()
+
+    watch_for_late_results(terminal, time.monotonic() + 0.5)
+    if LEAVE_SCREEN in terminal.output[started:] or viewer_output.exists():
+        raise AssertionError("The cancelled attachment extraction launched the viewer")
+
+    start = len(terminal.output)
+    terminal.send("O")
+    terminal.expect(LEAVE_SCREEN, after=start)
+    handoff = terminal.output.index(LEAVE_SCREEN, start) + len(LEAVE_SCREEN)
+    terminal.expect(ENTER_SCREEN, ATTACHMENTS, after=handoff)
+    if viewer_output.read_bytes() != TIMED:
+        raise AssertionError("The viewer received different bytes from the original MIME payload")
+    quit_attachments(terminal)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path, help="path to the cargo-built Carta binary")
     parser.add_argument("--open-key", default="o", help="generated key binding for Open")
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
-    for gated, scenario in ((False, exercise_preview), (True, exercise_cancel)):
+    for gated, scenario in (
+        (False, exercise_preview),
+        (True, exercise_cancel),
+        (True, exercise_viewer_cancellation),
+    ):
         with tempfile.TemporaryDirectory(prefix="carta-smoke-calendar-") as directory:
             work = Path(directory)
             profile, env = create_calendar_fixture(work, gated=gated)
