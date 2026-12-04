@@ -1,5 +1,6 @@
 use anyhow::{Context, Result, ensure};
 use carta_codegen::Folder;
+use lettre::{Address, message::Mailbox};
 use serde::Deserialize;
 use std::{
     collections::HashSet,
@@ -27,6 +28,7 @@ pub struct Account {
     pub name: String,
     #[serde(default)]
     pub address: String,
+    pub display_name: Option<String>,
     pub inbox: String,
     pub archive: Option<String>,
     pub trash: Option<String>,
@@ -40,6 +42,26 @@ pub struct Account {
 }
 
 impl Account {
+    pub fn sender(&self) -> Result<Mailbox> {
+        let email = sender_address(&self.address)?;
+        Ok(Mailbox::new(self.sender_name()?.map(str::to_owned), email))
+    }
+
+    fn sender_name(&self) -> Result<Option<&str>> {
+        let Some(name) = self.display_name.as_deref() else {
+            return Ok(None);
+        };
+        ensure!(
+            !name.trim().is_empty()
+                && !name
+                    .chars()
+                    .any(|ch| ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}')),
+            "invalid display_name for {}",
+            self.name
+        );
+        Ok(Some(name.trim()))
+    }
+
     pub fn folder(&self, role: Folder) -> Option<&str> {
         match role {
             Folder::Inbox => Some(&self.inbox),
@@ -100,6 +122,7 @@ impl Config {
                     && !account.address.contains(['\r', '\n', '<', '>']),
                 "invalid account address"
             );
+            account.sender_name()?;
             ensure!(
                 config.read_only || !account.send_command.is_empty(),
                 "missing send_command for {}",
@@ -133,6 +156,15 @@ impl Config {
     }
 }
 
+pub(crate) fn sender_address(address: &str) -> Result<Address> {
+    let address = address.trim_matches([' ', '\t']);
+    ensure!(
+        !address.chars().any(char::is_control),
+        "invalid account email address"
+    );
+    address.parse().context("invalid account email address")
+}
+
 fn expand_executable(command: &mut [String]) -> Result<()> {
     if let Some(executable) = command.first_mut()
         && executable.starts_with("~/")
@@ -161,6 +193,40 @@ pub fn folder_query(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn loads_a_named_sender_and_rejects_invalid_display_names() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let profile = directory.path().join("carta.toml");
+        let base = r#"
+read_only = true
+[[accounts]]
+name = "Work"
+address = "reader@example.invalid"
+inbox = "Inbox"
+"#;
+        for (name, expected) in [
+            ("  Élodie, Support  ", Some("Élodie, Support")),
+            (" ", None),
+            ("Reader\nBcc: user@example.invalid", None),
+            ("Reader\u{2028}Support", None),
+        ] {
+            let value = toml::Value::String(name.into());
+            fs::write(&profile, format!("{base}display_name = {value}\n"))?;
+            let result = Config::load(Some(&profile), false);
+            if let Some(expected) = expected {
+                let sender = result?.accounts[0].sender()?;
+                assert_eq!(sender.name.as_deref(), Some(expected));
+                assert_eq!(sender.email.to_string(), "reader@example.invalid");
+            } else {
+                let Err(error) = result else {
+                    panic!("accepted {name:?}")
+                };
+                assert!(error.to_string().contains("invalid display_name for Work"));
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn expands_only_the_executable_in_each_configured_command() -> Result<()> {

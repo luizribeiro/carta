@@ -205,11 +205,8 @@ impl DraftSession {
             .send_command
             .split_first()
             .context("configure a send command")?;
-        let bytes = if self.attachments.is_empty() {
-            draft::prepare(&self.text, &account.address)?
-        } else {
-            draft::prepare_with_attachments(&self.text, &account.address, &self.attachments)?
-        };
+        let bytes =
+            draft::prepare_with_attachments(&self.text, &account.sender()?, &self.attachments)?;
         let directory = state_directory()?;
         let requested_path = self
             .source
@@ -662,6 +659,7 @@ mod tests {
         Account {
             name: "Work".into(),
             address: "sender@example.com".into(),
+            display_name: None,
             inbox: "Inbox".into(),
             archive: None,
             trash: None,

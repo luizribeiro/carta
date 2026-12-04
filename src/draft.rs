@@ -52,7 +52,7 @@ impl OutgoingAttachment {
 pub fn new_message(address: &str) -> String {
     static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
-    let address = account_address(address).ok();
+    let address = crate::config::sender_address(address).ok();
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -66,16 +66,12 @@ pub fn new_message(address: &str) -> String {
     )
 }
 
-pub fn prepare(text: &str, address: &str) -> Result<Vec<u8>> {
-    prepare_with_attachments(text, address, &[])
-}
-
 pub fn prepare_with_attachments(
     text: &str,
-    address: &str,
+    sender: &Mailbox,
     attachments: &[OutgoingAttachment],
 ) -> Result<Vec<u8>> {
-    let account = account_address(address)?;
+    let account = &sender.email;
     let text = text.replace("\r\n", "\n");
     let (raw_headers, body) = text
         .split_once("\n\n")
@@ -107,7 +103,11 @@ pub fn prepare_with_attachments(
                 if value.is_empty() {
                     continue;
                 }
-                let mut from = value.parse::<Mailbox>().context("invalid From header")?;
+                let mut from = if value == sender.to_string() {
+                    sender.clone()
+                } else {
+                    value.parse::<Mailbox>().context("invalid From header")?
+                };
                 ensure!(
                     from.email.user() == account.user()
                         && from.email.domain().eq_ignore_ascii_case(account.domain()),
@@ -181,7 +181,7 @@ pub fn prepare_with_attachments(
 
     if headers.get_raw("From").is_none() {
         headers.set(FromHeader::from(
-            std::iter::once(Mailbox::new(None, account.clone())).collect::<Mailboxes>(),
+            std::iter::once(sender.clone()).collect::<Mailboxes>(),
         ));
     }
     if headers.get_raw("Date").is_none() {
@@ -197,7 +197,7 @@ pub fn prepare_with_attachments(
             format!(
                 "<carta.import.{:016x}@{}>",
                 hash.finish(),
-                message_id_domain(&account)
+                message_id_domain(account)
             ),
         )?;
     }
@@ -520,15 +520,6 @@ fn attachment_message(
     Ok(message)
 }
 
-fn account_address(address: &str) -> Result<Address> {
-    let address = address.trim_matches([' ', '\t']);
-    ensure!(
-        !address.chars().any(char::is_control),
-        "invalid account email address"
-    );
-    address.parse().context("invalid account email address")
-}
-
 fn message_id_domain(address: &Address) -> &str {
     let domain = address.domain();
     if domain
@@ -624,6 +615,14 @@ mod tests {
 
     const ADDRESS: &str = "alex@example.com";
 
+    fn sender() -> Mailbox {
+        ADDRESS.parse().unwrap()
+    }
+
+    fn prepare(text: &str) -> Result<Vec<u8>> {
+        prepare_with_attachments(text, &sender(), &[])
+    }
+
     fn attachment() -> OutgoingAttachment {
         OutgoingAttachment {
             name: "receipt.pdf".into(),
@@ -646,12 +645,12 @@ mod tests {
         let editable = imported.text;
         assert_eq!(imported.attachments.len(), 1);
         assert_eq!(editable, text);
-        assert!(prepare_with_attachments(&editable, ADDRESS, &imported.attachments).is_err());
+        assert!(prepare_with_attachments(&editable, &sender(), &imported.attachments).is_err());
 
         let completed = editable.replace("To: \n", "To: taylor@example.org\n");
         let sent = String::from_utf8(prepare_with_attachments(
             &completed,
-            ADDRESS,
+            &sender(),
             &imported.attachments,
         )?)?;
         assert!(!sent.contains(ATTACHMENT_DRAFT_HEADER));
@@ -692,13 +691,13 @@ mod tests {
         assert!(import_stored(damaged.to_vec()).is_err());
         let encryption = "To: recipient@example.org\nMutt-PGP: E\n\nPrivate draft";
         assert!(import_stored(encryption.as_bytes().to_vec()).is_err());
-        assert!(prepare(encryption, ADDRESS).is_err());
+        assert!(prepare(encryption).is_err());
     }
 
     #[test]
     fn adds_missing_thread_headers_without_sending_neomutt_state() -> Result<()> {
         let raw = "To: recipient@example.org\nX-Mutt-References: <parent@example.org>\nMutt-Fcc: +Sent\n\nFollow-up.";
-        let wire = String::from_utf8(prepare(raw, ADDRESS)?)?;
+        let wire = String::from_utf8(prepare(raw)?)?;
         assert!(wire.contains("In-Reply-To: <parent@example.org>"));
         assert!(wire.contains("References: <parent@example.org>"));
         assert!(!wire.contains("Mutt-"));
@@ -711,7 +710,7 @@ mod tests {
             .replace("To: ", "To: \"Dawson, Taylor\" <taylor@example.org>")
             .replace("Subject: ", "Subject: Suivi — café");
         let draft = format!("{draft}Merci pour le café!\n");
-        let message = String::from_utf8(prepare(&draft, ADDRESS)?)?;
+        let message = String::from_utf8(prepare(&draft)?)?;
         let id = draft
             .lines()
             .find(|line| line.starts_with("Message-ID:"))
@@ -732,9 +731,12 @@ mod tests {
 
     #[test]
     fn accepts_friendly_from_and_bcc_only() -> Result<()> {
-        let message = prepare(
+        let mut sender = sender();
+        sender.name = Some("Default Sender".into());
+        let message = prepare_with_attachments(
             "From: Alex Smith <alex@EXAMPLE.COM>\nTo: \nBcc: taylor@example.org\n\nNote.",
-            ADDRESS,
+            &sender,
+            &[],
         )?;
         let message = String::from_utf8(message)?;
         assert!(
@@ -743,6 +745,28 @@ mod tests {
         );
         assert!(message.contains("Bcc: taylor@example.org\r\n"));
         assert!(!message.contains("\r\nTo:"));
+        Ok(())
+    }
+
+    #[test]
+    fn named_sender_round_trips_and_is_the_default_for_a_missing_from() -> Result<()> {
+        let mut sender = sender();
+        sender.name = Some(r#"Élise, "Ops" \  Desk"#.into());
+        let without_from = "To: taylor@example.org\nSubject: Follow-up\n\nNote.\n";
+        let draft = format!("From: {sender}\n{without_from}");
+        for text in [&draft, without_from] {
+            let encoded = prepare_with_attachments(text, &sender, &[])?;
+            let message = mailparse::parse_mail(&encoded)?;
+            let from = message
+                .headers
+                .get_first_header("From")
+                .context("missing From")?;
+            let actual = mailparse::addrparse_header(from)?
+                .extract_single_info()
+                .unwrap();
+            assert_eq!(actual.display_name, sender.name);
+            assert_eq!(actual.addr, ADDRESS);
+        }
         Ok(())
     }
 
@@ -756,10 +780,7 @@ mod tests {
             "To: taylor@example.org,",
             "Cc: ",
         ] {
-            assert!(
-                prepare(&format!("{headers}\n\nNote"), ADDRESS).is_err(),
-                "{headers}"
-            );
+            assert!(prepare(&format!("{headers}\n\nNote")).is_err(), "{headers}");
         }
     }
 
@@ -772,7 +793,7 @@ mod tests {
         let imported = import_stored(draft.as_bytes().to_vec())?;
         assert_eq!(imported.text, draft);
         assert!(imported.attachments.is_empty());
-        let message = String::from_utf8(prepare(&draft, ADDRESS)?)?;
+        let message = String::from_utf8(prepare(&draft)?)?;
         let (headers, actual_body) = message.split_once("\r\n\r\n").unwrap();
         assert!(headers.contains("Message-ID: <original@example.com>"));
         assert!(headers.contains("Date: Wed, 14 May 2025 11:00:00 -0400"));
