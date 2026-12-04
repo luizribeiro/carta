@@ -1,0 +1,707 @@
+use std::ffi::OsString;
+use std::path::PathBuf;
+use std::process::Command;
+
+use anyhow::{Context, Result, bail, ensure};
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+
+const JSON_FORMAT: [&str; 2] = ["--format=json", "--format-version=3"];
+
+pub struct Backend {
+    config: Option<PathBuf>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Row {
+    pub id: String,
+    pub subject: String,
+    pub authors: String,
+    pub tags: Vec<String>,
+    pub timestamp: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Message {
+    pub id: String,
+    pub subject: String,
+    pub from: String,
+    pub body: String,
+    pub tags: Vec<String>,
+    pub files: Vec<PathBuf>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Attachment {
+    pub part: usize,
+    pub name: String,
+    pub kind: String,
+}
+
+#[derive(Deserialize)]
+struct SearchSummary {
+    thread: String,
+    subject: String,
+    authors: String,
+    tags: Vec<String>,
+    timestamp: i64,
+}
+
+#[derive(Deserialize)]
+struct ShowMessage {
+    id: String,
+    headers: Headers,
+    tags: Vec<String>,
+    filename: Vec<PathBuf>,
+    #[serde(default)]
+    body: Vec<MimePart>,
+    #[serde(default)]
+    duplicate: usize,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Headers {
+    #[serde(rename = "Subject")]
+    subject: String,
+    #[serde(rename = "From")]
+    from: String,
+}
+
+#[derive(Deserialize)]
+struct ThreadNode(Option<ShowMessage>, Vec<ThreadNode>);
+
+#[derive(Deserialize)]
+struct MimePart {
+    #[serde(rename = "id")]
+    number: usize,
+    #[serde(rename = "content-type")]
+    kind: String,
+    #[serde(rename = "content-disposition")]
+    disposition: Option<String>,
+    filename: Option<String>,
+    content: Option<MimeContent>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum MimeContent {
+    Text(String),
+    Parts(Vec<MimePart>),
+    Other(serde::de::IgnoredAny),
+}
+
+#[derive(Default, PartialEq, Eq, PartialOrd, Ord)]
+enum BodyKind {
+    #[default]
+    Empty,
+    Html,
+    Plain,
+}
+
+#[derive(Default)]
+struct BodyText {
+    kind: BodyKind,
+    text: String,
+}
+
+impl Backend {
+    pub fn new(config: Option<PathBuf>) -> Self {
+        Self { config }
+    }
+
+    pub fn search(&self, query: &str) -> Result<Vec<Row>> {
+        let results: Vec<SearchSummary> = self.json(
+            "search",
+            &["--output=summary", "--sort=newest-first"],
+            query,
+        )?;
+        Ok(results
+            .into_iter()
+            .map(|row| Row {
+                id: format!("thread:{}", row.thread),
+                subject: row.subject,
+                authors: row.authors,
+                tags: row.tags,
+                timestamp: row.timestamp,
+            })
+            .collect())
+    }
+
+    pub fn thread(&self, query: &str) -> Result<Vec<Message>> {
+        let threads: Vec<Vec<ThreadNode>> =
+            self.json("show", &["--entire-thread=true", "--include-html"], query)?;
+        let mut messages = Vec::new();
+        for thread in threads {
+            collect_messages(thread, &mut messages);
+        }
+        Ok(messages)
+    }
+
+    pub fn message_ids(&self, query: &str) -> Result<Vec<String>> {
+        self.json("search", &["--output=messages"], query)
+    }
+
+    pub fn message_files(&self, id: &str) -> Result<Vec<PathBuf>> {
+        self.json(
+            "search",
+            &["--output=files", "--exclude=false"],
+            &message_query(id)?,
+        )
+    }
+
+    pub fn tag(&self, id: &str, toggle: &str, remove: &[&str]) -> Result<()> {
+        let query = message_query(id)?;
+        let tags: Vec<String> =
+            self.json("search", &["--output=tags", "--exclude=false"], &query)?;
+        let direction = if tags.iter().any(|tag| tag == toggle) {
+            '-'
+        } else {
+            '+'
+        };
+        let toggle_arg = tag_argument(direction, toggle)?;
+        let mut changes = remove
+            .iter()
+            .map(|tag| tag_argument('-', tag))
+            .collect::<Result<Vec<_>>>()?;
+        changes.push(toggle_arg);
+        self.change_tags(&query, &changes)
+    }
+
+    pub fn clear_tags(&self, id: &str, tags: &[&str]) -> Result<()> {
+        let changes = tags
+            .iter()
+            .map(|tag| tag_argument('-', tag))
+            .collect::<Result<Vec<_>>>()?;
+        self.change_tags(&message_query(id)?, &changes)
+    }
+
+    pub fn mark_read(&self, id: &str) -> Result<()> {
+        self.run("tag", ["-unread", "--", &message_query(id)?])?;
+        Ok(())
+    }
+
+    pub fn raw(&self, id: &str) -> Result<Vec<u8>> {
+        self.run("show", ["--format=raw", "--", &message_query(id)?])
+    }
+
+    pub fn attachments(&self, id: &str, duplicate: Option<usize>) -> Result<Vec<Attachment>> {
+        let message = self.show_message(id, duplicate, &[])?;
+        let mut attachments = Vec::new();
+        for part in message.body {
+            collect_attachments(part, &mut attachments);
+        }
+        Ok(attachments)
+    }
+
+    pub fn message(&self, id: &str, duplicate: Option<usize>) -> Result<Message> {
+        Ok(self
+            .show_message(id, duplicate, &["--include-html"])?
+            .into())
+    }
+
+    fn show_message(
+        &self,
+        id: &str,
+        duplicate: Option<usize>,
+        extra_options: &[&str],
+    ) -> Result<ShowMessage> {
+        let option = duplicate_option(duplicate)?;
+        let mut options = vec!["--part=0", "--entire-thread=false"];
+        options.extend_from_slice(extra_options);
+        options.extend(option.as_deref());
+        let message: ShowMessage = self.json("show", &options, &message_query(id)?)?;
+        if let Some(index) = duplicate {
+            ensure!(
+                message.duplicate == index + 1,
+                "requested message copy is unavailable"
+            );
+        }
+        Ok(message)
+    }
+
+    pub fn attachment(&self, id: &str, duplicate: Option<usize>, part: usize) -> Result<Vec<u8>> {
+        ensure!(
+            self.attachments(id, duplicate)?
+                .iter()
+                .any(|attachment| attachment.part == part),
+            "message attachment {part} was not found"
+        );
+        let option = duplicate_option(duplicate)?;
+        let part = format!("--part={part}");
+        let query = message_query(id)?;
+        let mut args = vec!["--format=raw", part.as_str()];
+        args.extend(option.as_deref());
+        args.extend(["--", &query]);
+        self.run("show", args)
+    }
+
+    #[cfg(test)]
+    pub fn reply(&self, id: &str, all: bool) -> Result<Vec<u8>> {
+        self.reply_duplicate(id, all, None)
+    }
+
+    pub fn reply_duplicate(
+        &self,
+        id: &str,
+        all: bool,
+        duplicate: Option<usize>,
+    ) -> Result<Vec<u8>> {
+        let recipients = if all {
+            "--reply-to=all"
+        } else {
+            "--reply-to=sender"
+        };
+        let duplicate = duplicate_option(duplicate)?;
+        let query = message_query(id)?;
+        let mut args = vec!["--format=default", recipients];
+        args.extend(duplicate.as_deref());
+        args.extend(["--", &query]);
+        let reply = self.run("reply", args)?;
+        ensure!(!reply.is_empty(), "message {id:?} was not found");
+        Ok(reply)
+    }
+
+    pub fn reindex(&self) -> Result<()> {
+        self.run("new", ["--no-hooks"])?;
+        Ok(())
+    }
+
+    fn change_tags(&self, query: &str, changes: &[String]) -> Result<()> {
+        let args = changes.iter().map(String::as_str).chain(["--", query]);
+        self.run("tag", args)?;
+        Ok(())
+    }
+
+    fn json<T: DeserializeOwned>(&self, action: &str, options: &[&str], query: &str) -> Result<T> {
+        let args = JSON_FORMAT.into_iter().chain(options.iter().copied());
+        let output = self.run(action, args.chain(["--", query]))?;
+        serde_json::from_slice(&output).with_context(|| format!("decode notmuch {action} JSON"))
+    }
+
+    fn run<'a>(&self, action: &str, args: impl IntoIterator<Item = &'a str>) -> Result<Vec<u8>> {
+        let mut command = Command::new("notmuch");
+        if let Some(config) = &self.config {
+            let mut option = OsString::from("--config=");
+            option.push(config);
+            command.arg(option);
+        }
+        let result = command
+            .arg(action)
+            .args(args)
+            .output()
+            .with_context(|| format!("run notmuch {action}"))?;
+        if !result.status.success() {
+            let error = String::from_utf8_lossy(&result.stderr);
+            let error = error.trim();
+            if error.is_empty() {
+                bail!("notmuch {action} failed ({})", result.status);
+            }
+            bail!("notmuch {action} failed ({}): {error}", result.status);
+        }
+        Ok(result.stdout)
+    }
+}
+
+fn message_query(id: &str) -> Result<String> {
+    ensure!(!id.is_empty(), "message ID is empty");
+    Ok(format!("id:\"{}\"", id.replace('"', "\"\"")))
+}
+
+fn duplicate_option(duplicate: Option<usize>) -> Result<Option<String>> {
+    duplicate
+        .map(|index| {
+            let number = index.checked_add(1).context("invalid message copy index")?;
+            Ok(format!("--duplicate={number}"))
+        })
+        .transpose()
+}
+
+fn tag_argument(direction: char, tag: &str) -> Result<String> {
+    ensure!(!tag.is_empty(), "tag is empty");
+    Ok(format!("{direction}{tag}"))
+}
+
+fn collect_messages(nodes: Vec<ThreadNode>, output: &mut Vec<Message>) {
+    for ThreadNode(message, replies) in nodes {
+        if let Some(message) = message {
+            output.push(message.into());
+        }
+        collect_messages(replies, output);
+    }
+}
+
+impl From<ShowMessage> for Message {
+    fn from(message: ShowMessage) -> Self {
+        Self {
+            id: message.id,
+            subject: message.headers.subject,
+            from: message.headers.from,
+            body: render_parts(message.body).text,
+            tags: message.tags,
+            files: message.filename,
+        }
+    }
+}
+
+fn render_parts(parts: Vec<MimePart>) -> BodyText {
+    let mut body = BodyText::default();
+    for part in parts {
+        let rendered = render_part(part);
+        if !rendered.text.is_empty() {
+            if !body.text.is_empty() && !body.text.ends_with('\n') {
+                body.text.push('\n');
+            }
+            body.text.push_str(&rendered.text);
+            body.kind = body.kind.max(rendered.kind);
+        }
+    }
+    body
+}
+
+fn collect_attachments(part: MimePart, output: &mut Vec<Attachment>) {
+    let kind = part.kind.to_ascii_lowercase();
+    if part.is_attachment() || matches!(kind.as_str(), "text/calendar" | "message/rfc822") {
+        let name = part
+            .filename
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or_else(|| {
+                let extension = match kind.as_str() {
+                    "text/calendar" => ".ics",
+                    "text/plain" => ".txt",
+                    "text/html" => ".html",
+                    "message/rfc822" => ".eml",
+                    _ => "",
+                };
+                format!("part-{}{extension}", part.number)
+            });
+        output.push(Attachment {
+            part: part.number,
+            name,
+            kind,
+        });
+    } else if let Some(MimeContent::Parts(parts)) = part.content {
+        for child in parts {
+            collect_attachments(child, output);
+        }
+    }
+}
+
+impl MimePart {
+    fn is_attachment(&self) -> bool {
+        self.filename.is_some()
+            || self
+                .disposition
+                .as_deref()
+                .is_some_and(|value| value.eq_ignore_ascii_case("attachment"))
+    }
+}
+
+fn render_part(part: MimePart) -> BodyText {
+    if part.is_attachment() {
+        return BodyText::default();
+    }
+
+    let kind = part.kind.to_ascii_lowercase();
+    match (kind.as_str(), part.content) {
+        ("text/plain", Some(MimeContent::Text(text))) if !text.trim().is_empty() => BodyText {
+            kind: BodyKind::Plain,
+            text,
+        },
+        ("text/html", Some(MimeContent::Text(html))) => BodyText {
+            kind: BodyKind::Html,
+            text: html_text(&html),
+        },
+        ("multipart/alternative", Some(MimeContent::Parts(parts))) => parts
+            .into_iter()
+            .map(render_part)
+            .filter(|body| !body.text.trim().is_empty())
+            .max_by(|left, right| left.kind.cmp(&right.kind))
+            .unwrap_or_default(),
+        ("multipart/related", Some(MimeContent::Parts(parts))) => parts
+            .into_iter()
+            .next()
+            .map(render_part)
+            .unwrap_or_default(),
+        (_, Some(MimeContent::Parts(parts))) if kind.starts_with("multipart/") => {
+            render_parts(parts)
+        }
+        _ => BodyText::default(),
+    }
+}
+
+fn html_text(html: &str) -> String {
+    let mut text = String::new();
+    let mut rest = html;
+    while let Some(index) = rest.find('<') {
+        push_html_text(&mut text, &rest[..index]);
+        rest = &rest[index + 1..];
+        if let Some(comment) = rest.strip_prefix("!--") {
+            let Some((_, after)) = comment.split_once("-->") else {
+                return text.trim().to_owned();
+            };
+            rest = after;
+            continue;
+        }
+        if !rest.starts_with(|ch: char| ch.is_ascii_alphabetic() || matches!(ch, '/' | '!' | '?')) {
+            text.push('<');
+            continue;
+        }
+        let Some(end) = html_tag_end(rest) else {
+            text.push('<');
+            push_html_text(&mut text, rest);
+            return text.trim().to_owned();
+        };
+        let tag = rest[..end].trim().to_ascii_lowercase();
+        rest = &rest[end + 1..];
+        let closing = tag.starts_with('/');
+        let name = tag
+            .trim_start_matches('/')
+            .split(|ch: char| ch.is_ascii_whitespace() || ch == '/')
+            .next()
+            .unwrap_or_default();
+        if matches!(name, "head" | "script" | "style") && !closing {
+            rest = after_hidden_element(rest, name);
+        } else if matches!(
+            name,
+            "br" | "div" | "p" | "li" | "tr" | "blockquote" | "hr" | "h1" | "h2" | "h3"
+        ) && !text.ends_with('\n')
+        {
+            if text.ends_with(' ') {
+                text.pop();
+            }
+            text.push('\n');
+        }
+    }
+    push_html_text(&mut text, rest);
+    text.trim().to_owned()
+}
+
+fn after_hidden_element<'a>(html: &'a str, name: &str) -> &'a str {
+    for (start, _) in html.match_indices("</") {
+        let tail = &html[start + 2..];
+        let Some(prefix) = tail.get(..name.len()) else {
+            continue;
+        };
+        if prefix.eq_ignore_ascii_case(name) {
+            let tail = tail[name.len()..].trim_start();
+            if let Some(after) = tail.strip_prefix('>') {
+                return after;
+            }
+        }
+    }
+    ""
+}
+
+fn html_tag_end(rest: &str) -> Option<usize> {
+    let mut quote = None;
+    for (index, ch) in rest.char_indices() {
+        match quote {
+            Some(open) if ch == open => quote = None,
+            Some(_) => {}
+            None if ch == '\'' || ch == '"' => quote = Some(ch),
+            None if ch == '>' => return Some(index),
+            None => {}
+        }
+    }
+    None
+}
+
+fn push_html_text(output: &mut String, fragment: &str) {
+    for ch in html_escape::decode_html_entities(fragment).chars() {
+        if ch.is_whitespace() {
+            if !output.is_empty() && !output.ends_with([' ', '\n']) {
+                output.push(' ');
+            }
+        } else {
+            output.push(ch);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::io;
+
+    use super::*;
+
+    #[test]
+    fn renders_replies_below_missing_messages_and_prefers_plain_text() -> Result<()> {
+        let json = r#"[[[null, [[{
+            "id": "reply@example.invalid",
+            "filename": ["/mail/cur/one", "/mail/archive/cur/one"],
+            "headers": {"Subject": "Re: Project", "From": "Writer <writer@example.invalid>"},
+            "tags": ["inbox"],
+            "body": [{"id": 1, "content-type": "multipart/mixed", "content": [
+                {"id": 2, "content-type": "multipart/alternative", "content": [
+                    {"id": 3, "content-type": "text/plain", "content": "Plain reply\n"},
+                    {"id": 4, "content-type": "text/html", "content": "<p>HTML reply</p>"}
+                ]},
+                {"id": 5, "content-type": "text/plain", "filename": "attachment.txt", "content": "Attachment"},
+                {"id": 6, "content-type": "message/rfc822", "content": [{"headers": {}, "body": []}]}
+            ]}]
+        }, []]]]]]"#;
+        let mut messages = Vec::new();
+        for thread in serde_json::from_str::<Vec<Vec<ThreadNode>>>(json)? {
+            collect_messages(thread, &mut messages);
+        }
+        assert_eq!(
+            messages,
+            vec![Message {
+                id: "reply@example.invalid".into(),
+                subject: "Re: Project".into(),
+                from: "Writer <writer@example.invalid>".into(),
+                body: "Plain reply\n".into(),
+                tags: vec!["inbox".into()],
+                files: vec!["/mail/cur/one".into(), "/mail/archive/cur/one".into()],
+            }]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn renders_html_as_readable_text() {
+        assert_eq!(
+            html_text(
+                "<head><title>Hidden</title></head><p>Six &amp; seven</p>\n<div><a title='1 > 0'>Link</a><br>Next</div><!-- hidden -->"
+            ),
+            "Six & seven\nLink\nNext"
+        );
+        assert_eq!(
+            html_text("<SCRIPT>if (3 < 9) console.log(\"hidden\")</SCRIPT><p>3 < 9</p>"),
+            "3 < 9"
+        );
+    }
+
+    #[test]
+    fn quotes_literal_message_ids() -> Result<()> {
+        assert_eq!(message_query("a\" ) OR *")?, r#"id:"a"" ) OR *""#);
+        assert!(message_query("").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn synthetic_mail_workflow() -> Result<()> {
+        match Command::new("notmuch").arg("--version").output() {
+            Ok(version) => ensure!(version.status.success(), "notmuch --version failed"),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
+        }
+
+        let directory = tempfile::tempdir()?;
+        let config = directory.path().join("notmuch config");
+        let maildir = directory.path().join("mail");
+        for name in ["cur", "new", "tmp"] {
+            fs::create_dir_all(maildir.join(name))?;
+        }
+        fs::write(
+            &config,
+            format!(
+                "[database]\npath={}\n[user]\nname=Tester\nprimary_email=test@example.invalid\n[new]\ntags=inbox;unread\n[maildir]\nsynchronize_flags=false\n",
+                maildir.display()
+            ),
+        )?;
+        let file = maildir.join("new").join("synthetic");
+        let message = concat!(
+            "From: Writer <writer@example.invalid>\n",
+            "To: Tester <test@example.invalid>\n",
+            "Cc: Reader <reader@example.invalid>\n",
+            "Message-ID: <sample@example.invalid>\n",
+            "Date: Fri, 4 Dec 2026 09:00:00 +0000\n",
+            "Subject: Synthetic delivery\n",
+            "MIME-Version: 1.0\n",
+            "Content-Type: text/html; charset=utf-8\n",
+            "\n",
+            "<p>HTML &amp; fallback</p>\n"
+        );
+        fs::write(&file, message)?;
+
+        let backend = Backend::new(Some(config));
+        backend.reindex()?;
+        let rows = backend.search("tag:inbox")?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].subject, "Synthetic delivery");
+        assert!(rows[0].id.starts_with("thread:"));
+        assert!(backend.search("subject:unmatched")?.is_empty());
+
+        let messages = backend.thread(&rows[0].id)?;
+        assert_eq!(messages.len(), 1);
+        let sample = &messages[0];
+        assert_eq!(sample.body, "HTML & fallback");
+        assert_eq!(sample.files, [file]);
+        assert_eq!(
+            backend.message_ids(&rows[0].id)?,
+            ["sample@example.invalid"]
+        );
+        assert_eq!(backend.raw(&sample.id)?, message.as_bytes());
+        assert!(backend.raw("unmatched@example.invalid").is_err());
+        assert!(backend.reply("unmatched@example.invalid", false).is_err());
+        let reply = String::from_utf8(backend.reply(&sample.id, false)?)?;
+        assert!(reply.contains("To: Writer <writer@example.invalid>"));
+        assert!(!reply.contains("reader@example.invalid"));
+        let reply_all = String::from_utf8(backend.reply(&sample.id, true)?)?;
+        assert!(reply_all.contains("reader@example.invalid"));
+
+        backend.mark_read(&sample.id)?;
+        backend.mark_read(&sample.id)?;
+        assert!(backend.search("tag:unread")?.is_empty());
+        backend.tag(&sample.id, "archived", &["inbox"])?;
+        assert!(backend.search("tag:inbox")?.is_empty());
+        assert_eq!(backend.search("tag:archived")?.len(), 1);
+        backend.tag(&sample.id, "archived", &[])?;
+        assert!(backend.search("tag:archived")?.is_empty());
+
+        let duplicate = maildir.join("cur").join("with-attachments:2,S");
+        fs::write(
+            &duplicate,
+            concat!(
+                "From: Writer <writer@example.invalid>\n",
+                "To: Tester <test@example.invalid>\n",
+                "Message-ID: <sample@example.invalid>\n",
+                "Subject: Delivery with attachments\n",
+                "MIME-Version: 1.0\n",
+                "Content-Type: multipart/mixed; boundary=outer\n\n",
+                "--outer\nContent-Type: multipart/alternative; boundary=alternatives\n\n",
+                "--alternatives\nContent-Type: text/plain\n\nPlain\n",
+                "--alternatives\nContent-Type: text/html\n\n<p>HTML</p>\n",
+                "--alternatives\nContent-Type: text/calendar\n\nBEGIN:VCALENDAR\nEND:VCALENDAR\n",
+                "--alternatives--\n",
+                "--outer\nContent-Type: application/octet-stream\n",
+                "Content-Disposition: attachment; filename=test.bin\n",
+                "Content-Transfer-Encoding: base64\n\nAQI=\n",
+                "--outer\nContent-Type: text/plain\n",
+                "Content-Disposition: attachment; filename=empty.txt\n\n",
+                "--outer--\n",
+            ),
+        )?;
+        backend.reindex()?;
+        let files = backend.message_files(&sample.id)?;
+        assert_eq!(files.len(), 2);
+        let index = files
+            .iter()
+            .position(|path| path == &duplicate)
+            .context("duplicate file missing")?;
+        let original = backend.message(&sample.id, Some(1 - index))?;
+        assert_eq!(original.subject, "Synthetic delivery");
+        assert_eq!(original.body, "HTML & fallback");
+        let copy = backend.message(&sample.id, Some(index))?;
+        assert_eq!(copy.subject, "Delivery with attachments");
+        assert_eq!(copy.body.trim(), "Plain");
+        assert_eq!(
+            backend.message(&sample.id, None)?,
+            backend.message(&sample.id, Some(0))?
+        );
+        assert!(backend.attachments(&sample.id, Some(1 - index))?.is_empty());
+        let attachments = backend.attachments(&sample.id, Some(index))?;
+        assert_eq!(attachments.len(), 3);
+        assert_eq!(attachments[0].name, "part-5.ics");
+        assert_eq!(attachments[1].name, "test.bin");
+        assert_eq!(attachments[2].name, "empty.txt");
+        assert_eq!(backend.attachment(&sample.id, Some(index), 6)?, [1, 2]);
+        assert!(backend.attachment(&sample.id, Some(index), 7)?.is_empty());
+        assert!(backend.attachment(&sample.id, Some(index), 4).is_err());
+        assert!(backend.attachments(&sample.id, Some(2)).is_err());
+        Ok(())
+    }
+}
