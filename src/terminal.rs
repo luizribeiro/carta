@@ -1,3 +1,4 @@
+use carta_codegen::Mode;
 use iocraft::prelude::*;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -18,6 +19,14 @@ pub struct Frame {
     pub column_header: Option<String>,
     pub metadata: Vec<String>,
     pub split: Option<SplitPane>,
+    pub thread_rows: Option<ThreadRows>,
+}
+
+#[derive(Clone)]
+pub struct ThreadRows {
+    pub mode: Mode,
+    pub mailbox_revision: u64,
+    pub ids: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -36,7 +45,7 @@ pub enum SplitPlacement {
     Bottom,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Pointer {
     pub revision: u64,
     pub pane: PointerPane,
@@ -50,10 +59,16 @@ pub enum PointerPane {
     Sidebar,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PointerAction {
     Scroll(isize),
     Click(usize),
+    ThreadClick {
+        row: usize,
+        id: String,
+        mode: Mode,
+        mailbox_revision: u64,
+    },
 }
 
 pub enum Input {
@@ -695,11 +710,20 @@ fn pointer_event(frame: &Frame, size: (u16, u16), event: FullscreenMouseEvent) -
     let layout = Layout::frame(size.0, size.1, frame);
     let x = usize::from(event.column);
     let y = usize::from(event.row);
-    let pane = |pane, row| {
+    let pane = |pane, row: Option<usize>| {
         let action = if let Some(amount) = wheel {
             PointerAction::Scroll(amount)
         } else {
-            PointerAction::Click(row?)
+            let row = row?;
+            match (pane, &frame.thread_rows) {
+                (PointerPane::Primary, Some(threads)) => PointerAction::ThreadClick {
+                    row: y - layout.primary.y,
+                    id: threads.ids.get(row)?.clone(),
+                    mode: threads.mode,
+                    mailbox_revision: threads.mailbox_revision,
+                },
+                _ => PointerAction::Click(row),
+            }
         };
         Some(Pointer {
             revision: frame.revision,
@@ -1117,6 +1141,49 @@ mod tests {
         assert!(rows[2].contains("From: test@example.test"));
         assert!(rows[4].contains("Body line 04"));
         assert!(!rendered.contains("Body line 03"));
+    }
+
+    #[test]
+    fn primary_thread_click_uses_the_rendered_row_id() {
+        let mut frame = split_fixture(SplitPlacement::Right);
+        frame.revision = 7;
+        frame.thread_rows = Some(ThreadRows {
+            mode: Mode::Pager,
+            mailbox_revision: 3,
+            ids: (0..6).map(|row| format!("thread-id-{row}")).collect(),
+        });
+        let size = (80, 12);
+        let body = Layout::frame(size.0, size.1, &frame).primary;
+        let hit = |kind, row| {
+            pointer_event(
+                &frame,
+                size,
+                FullscreenMouseEvent::new(kind, body.x as u16, (body.y + row) as u16),
+            )
+        };
+        let left = MouseEventKind::Down(MouseButton::Left);
+        assert_eq!(
+            hit(left, 0),
+            Some(Pointer {
+                revision: 7,
+                pane: PointerPane::Primary,
+                action: PointerAction::ThreadClick {
+                    row: 0,
+                    id: "thread-id-5".into(),
+                    mode: Mode::Pager,
+                    mailbox_revision: 3,
+                },
+            })
+        );
+        assert_eq!(hit(left, 1), None);
+        assert_eq!(
+            hit(MouseEventKind::ScrollDown, 1),
+            Some(Pointer {
+                revision: 7,
+                pane: PointerPane::Primary,
+                action: PointerAction::Scroll(1),
+            })
+        );
     }
 
     #[test]

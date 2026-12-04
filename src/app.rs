@@ -8,8 +8,8 @@ use crate::{
     mail_moves::{self, TagDelta, TagToggle},
     operations,
     terminal::{
-        self, Frame, Input, Pointer, PointerAction, PointerPane, SplitPane, SplitPlacement, Update,
-        one_line,
+        self, Frame, Input, Pointer, PointerAction, PointerPane, SplitPane, SplitPlacement,
+        ThreadRows, Update, one_line,
     },
 };
 use anyhow::{Context, Result, ensure};
@@ -536,6 +536,7 @@ pub struct App {
     thread_scroll: Option<usize>,
     reading_layout: usize,
     revision: u64,
+    mailbox_revision: u64,
     chooser: usize,
     chooser_filter: String,
     filing_sources: Vec<operations::MaildirSource>,
@@ -802,6 +803,7 @@ impl App {
             thread_scroll: None,
             reading_layout: 0,
             revision: 0,
+            mailbox_revision: 0,
             chooser: 0,
             chooser_filter: String::new(),
             filing_sources: Vec::new(),
@@ -1331,10 +1333,6 @@ impl App {
     }
 
     fn handle_pointer(&mut self, pointer: Pointer) -> Result<()> {
-        self.write_notice = None;
-        if let Some(maintenance) = &mut self.active_maintenance {
-            maintenance.return_to = None;
-        }
         let pane = match pointer.pane {
             PointerPane::Primary => MousePane::Primary,
             PointerPane::Detail => MousePane::Detail,
@@ -1343,31 +1341,52 @@ impl App {
         let Some(binding) = generated::pointer_binding(self.mode, pane) else {
             return Ok(());
         };
-        if matches!(pointer.action, PointerAction::Click(_)) {
+        let clicked_thread = match (&pointer.action, binding.click) {
+            (
+                PointerAction::ThreadClick {
+                    row,
+                    id,
+                    mode,
+                    mailbox_revision,
+                },
+                Some(ClickTarget::Thread),
+            ) if *mode == self.mode && *mailbox_revision == self.mailbox_revision => {
+                let Some(index) = self
+                    .visible_thread_index(*row)
+                    .filter(|&index| self.rows[index].id == *id)
+                else {
+                    return Ok(());
+                };
+                Some(index)
+            }
+            (PointerAction::ThreadClick { .. }, _) => return Ok(()),
+            (PointerAction::Click(row), Some(ClickTarget::Thread)) => {
+                self.visible_thread_index(*row)
+            }
+            _ => None,
+        };
+        self.write_notice = None;
+        if let Some(maintenance) = &mut self.active_maintenance {
+            maintenance.return_to = None;
+        }
+        if matches!(
+            pointer.action,
+            PointerAction::Click(_) | PointerAction::ThreadClick { .. }
+        ) {
             self.cancel_pending_write();
+        }
+        if let Some(index) = clicked_thread {
+            let committed = self.selected;
+            let in_reader = self.mode == Mode::Pager;
+            self.selected = index;
+            let opened = (binding.run)(self);
+            if in_reader {
+                self.selected = committed;
+            }
+            return opened;
         }
         match pointer.action {
             PointerAction::Click(row) => match binding.click {
-                Some(ClickTarget::Thread) => {
-                    let frame = self.frame_shell();
-                    if self.has_thread_list(&frame) {
-                        let (_, height) =
-                            terminal::primary_body_size(self.width, self.height, &frame);
-                        if row < usize::from(height)
-                            && let Some(index) = self.thread_start(height).checked_add(row)
-                            && index < self.rows.len()
-                        {
-                            let committed = self.selected;
-                            let in_reader = self.mode == Mode::Pager;
-                            self.selected = index;
-                            let opened = (binding.run)(self);
-                            if in_reader {
-                                self.selected = committed;
-                            }
-                            opened?;
-                        }
-                    }
-                }
                 Some(ClickTarget::Selection) => {
                     let content = generated::screen(self.mode).1;
                     if content == Content::Attachments {
@@ -1385,6 +1404,7 @@ impl App {
                 Some(ClickTarget::Sidebar) if row < self.mailboxes.len() => self.switch(row)?,
                 _ => {}
             },
+            PointerAction::ThreadClick { .. } => unreachable!("thread click was already resolved"),
             PointerAction::Scroll(delta) => {
                 let amount = delta.saturating_mul(3);
                 match binding.wheel {
@@ -1412,6 +1432,19 @@ impl App {
             }
         }
         Ok(())
+    }
+
+    fn visible_thread_index(&self, row: usize) -> Option<usize> {
+        let frame = self.frame_shell();
+        if !self.has_thread_list(&frame) {
+            return None;
+        }
+        let (_, height) = terminal::primary_body_size(self.width, self.height, &frame);
+        if row >= usize::from(height) {
+            return None;
+        }
+        let index = self.thread_start(height) + row;
+        (index < self.rows.len()).then_some(index)
     }
 
     pub(crate) fn after(&mut self, next: Continuation) -> Result<()> {
@@ -2123,6 +2156,7 @@ impl App {
                 .context("requested mailbox is no longer available")?;
             self.cancel_pending_write();
             self.cancel_read();
+            self.mailbox_revision = self.mailbox_revision.wrapping_add(1);
             self.mailbox = index;
             self.rows = rows;
             self.selected = 0;
@@ -2138,7 +2172,11 @@ impl App {
         }
 
         let selected = self.rows.get(self.selected).map(|row| row.id.clone());
-        if request.limit != self.limit
+        let limit_changed = request.limit != self.limit;
+        if limit_changed {
+            self.mailbox_revision = self.mailbox_revision.wrapping_add(1);
+        }
+        if limit_changed
             || selected
                 .as_ref()
                 .is_some_and(|id| !rows.iter().any(|row| &row.id == id))
@@ -3169,13 +3207,13 @@ impl App {
             let (width, height) = terminal::primary_body_size(self.width, self.height, &frame);
             let start = self.thread_start(height);
             let now = chrono::Utc::now().timestamp();
-            frame.lines = self
-                .rows
-                .iter()
-                .skip(start)
-                .take(usize::from(height))
-                .map(|row| self.thread_line(row, width, now))
-                .collect();
+            let rows = self.rows.iter().skip(start).take(usize::from(height));
+            frame.thread_rows = Some(ThreadRows {
+                mode: self.mode,
+                mailbox_revision: self.mailbox_revision,
+                ids: rows.clone().map(|row| row.id.clone()).collect(),
+            });
+            frame.lines = rows.map(|row| self.thread_line(row, width, now)).collect();
             frame.selected = self
                 .displayed_thread()
                 .checked_sub(start)
@@ -3479,7 +3517,7 @@ mod tests {
         ))
     }
 
-    fn compose_fixture(root: &std::path::Path) -> Result<App> {
+    fn app_fixture(root: &std::path::Path) -> Result<App> {
         let mut config: Config = toml::from_str(
             r#"
             [[accounts]]
@@ -3494,9 +3532,86 @@ mod tests {
         let mut app = App::new(config, false, None)?;
         app.loader.cancel();
         app.pending = None;
+        Ok(app)
+    }
+
+    fn compose_fixture(root: &std::path::Path) -> Result<App> {
+        let mut app = app_fixture(root)?;
         app.draft = Some(DraftSession::new(0, DRAFT_TEXT.into()));
         app.enter(Mode::Compose)?;
         Ok(app)
+    }
+
+    fn thread_row(id: &str) -> Row {
+        Row {
+            id: id.into(),
+            subject: format!("Fixture {id}"),
+            authors: "Fixture sender".into(),
+            tags: Vec::new(),
+            timestamp: 0,
+            total: 1,
+            matched: 1,
+        }
+    }
+
+    fn thread_click(frame: Frame, row: usize) -> Input {
+        let threads = frame.thread_rows.expect("frame has thread rows");
+        Input::Pointer(Pointer {
+            revision: frame.revision,
+            pane: PointerPane::Primary,
+            action: PointerAction::ThreadClick {
+                row,
+                id: threads.ids[row].clone(),
+                mode: threads.mode,
+                mailbox_revision: threads.mailbox_revision,
+            },
+        })
+    }
+
+    #[test]
+    fn opens_the_clicked_thread_after_a_repaint_and_appended_results() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut app = app_fixture(root.path())?;
+        app.rows = vec![thread_row("thread:first"), thread_row("thread:second")];
+        let frame = app.frame();
+        let displayed_revision = frame.revision;
+        app.rows.push(thread_row("thread:third"));
+        app.status = "Background result".into();
+        app.terminal_update();
+        assert_ne!(app.revision, displayed_revision);
+
+        app.update(thread_click(frame, 1));
+        assert!(
+            matches!(app.pending_target(), Some(ReadTarget::Thread(thread)) if thread.id == "thread:second")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn drops_clicks_when_the_thread_row_or_mailbox_scope_changes() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut app = app_fixture(root.path())?;
+        app.rows = vec![thread_row("thread:first"), thread_row("thread:second")];
+        let click = thread_click(app.frame(), 1);
+        app.rows.swap(0, 1);
+        app.update(click);
+        assert!(app.pending_read.is_none());
+
+        let click = thread_click(app.frame(), 1);
+        app.request_mailbox(app.mailbox, "from:fixture@example.invalid".into(), false)?;
+        let ticket = app.pending.as_ref().unwrap().ticket;
+        app.mailbox_loaded(LoadResult {
+            ticket,
+            result: Ok(vec![
+                thread_row("thread:second"),
+                thread_row("thread:first"),
+            ]),
+            complete: true,
+        });
+        app.update(click);
+        assert!(app.pending_read.is_none());
+        assert_eq!(app.mode, Mode::Index);
+        Ok(())
     }
 
     #[test]
