@@ -207,6 +207,7 @@ dependencies = [
  "ical",
  "iocraft",
  "lettre",
+ "libc",
  "mailparse",
  "serde",
  "serde_json",

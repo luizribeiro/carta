@@ -31,5 +31,8 @@ unicode-width = "0.1"
 url = "2.5"
 mailparse = "=0.19.0"
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [build-dependencies]
 carta-codegen = { path = "codegen", features = ["emit"] }

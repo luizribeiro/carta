@@ -1,8 +1,8 @@
-use crate::{config::Account, draft, operations};
+use crate::{config::Account, draft, loader::Cancellation, operations};
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     fs,
-    io::{self, Write},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
 };
 use tempfile::TempDir;
@@ -95,19 +95,13 @@ impl DraftSession {
 
     pub fn attach_path(&mut self, path: &Path) -> Result<()> {
         self.ensure_editable()?;
-        let name = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .context("attachment path has no UTF-8 filename")?;
-        let mut attachment = OutgoingAttachment {
-            name: name.to_owned(),
-            content_type: attachment_content_type(path).into(),
-            bytes: Vec::new(),
-        };
+        let attachment = read_outgoing_attachment(path, &Cancellation::new())?;
+        self.add_attachment(attachment)
+    }
+
+    pub fn add_attachment(&mut self, attachment: OutgoingAttachment) -> Result<()> {
+        self.ensure_editable()?;
         attachment.validate()?;
-        let metadata = fs::metadata(path).context("inspect outgoing attachment")?;
-        ensure!(metadata.is_file(), "attachment must be a regular file");
-        attachment.bytes = fs::read(path).context("read outgoing attachment")?;
         self.attachments.push(attachment);
         Ok(())
     }
@@ -291,6 +285,42 @@ impl DraftSession {
     }
 }
 
+pub fn read_outgoing_attachment(path: &Path, cancel: &Cancellation) -> Result<OutgoingAttachment> {
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .context("attachment path has no UTF-8 filename")?;
+    let mut attachment = OutgoingAttachment {
+        name: name.to_owned(),
+        content_type: attachment_content_type(path).into(),
+        bytes: Vec::new(),
+    };
+    attachment.validate()?;
+    ensure!(!cancel.is_cancelled(), "cancelled");
+    let metadata = fs::metadata(path).context("inspect outgoing attachment")?;
+    ensure!(metadata.is_file(), "attachment must be a regular file");
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let mut file = options.open(path).context("open outgoing attachment")?;
+    let metadata = file.metadata().context("inspect opened attachment")?;
+    ensure!(metadata.is_file(), "attachment must be a regular file");
+    let mut buffer = [0; 64 * 1024];
+    loop {
+        ensure!(!cancel.is_cancelled(), "cancelled");
+        match file.read(&mut buffer) {
+            Ok(0) => return Ok(attachment),
+            Ok(count) => attachment.bytes.extend_from_slice(&buffer[..count]),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error).context("read outgoing attachment"),
+        }
+    }
+}
+
 fn attachment_content_type(path: &Path) -> &'static str {
     match path
         .extension()
@@ -406,16 +436,13 @@ mod tests {
         fs::write(&path, [0, 1, 2, 255])?;
         let text = "To: \nSubject: Report\n\nSee the report.\n";
         let mut session = DraftSession::new(0, text.into());
-        session.attach_path(&path)?;
+        let cancel = Cancellation::new();
+        session.add_attachment(read_outgoing_attachment(&path, &cancel)?)?;
         assert_eq!(
             session.attachment_names().collect::<Vec<_>>(),
             ["report.pdf"]
         );
-        assert!(
-            session
-                .attach_path(&root.path().join("missing.pdf"))
-                .is_err()
-        );
+        assert!(read_outgoing_attachment(&root.path().join("missing.pdf"), &cancel).is_err());
         assert!(session.remove_attachment(10).is_err());
         assert!(
             session
@@ -443,7 +470,7 @@ mod tests {
         )
         .with_source(pinned);
         reopened.restore_attachments(imported.attachments)?;
-        reopened.attach_path(&path)?;
+        reopened.add_attachment(read_outgoing_attachment(&path, &cancel)?)?;
         reopened.remove_attachment(1)?;
         let log = root.path().join("transport-log");
         let account = account(&log, "cat > \"$1\"");
