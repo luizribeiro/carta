@@ -95,7 +95,7 @@ enum ReadRequest {
 
 enum RawInput {
     Read(RawSource),
-    Rewrap(String),
+    Rewrap(Arc<String>),
 }
 
 #[derive(Clone, Copy)]
@@ -184,7 +184,7 @@ enum MessageInput {
     },
     Rewrap {
         message: Message,
-        cleaned: Option<String>,
+        cleaned: Option<Arc<String>>,
     },
 }
 
@@ -292,7 +292,7 @@ pub enum ReaderResult {
     Headers(Vec<Message>),
     Body {
         message: Message,
-        cleaned: Option<String>,
+        cleaned: Option<Arc<String>>,
         wrapped: terminal::WrappedText,
         height: u16,
     },
@@ -311,7 +311,7 @@ pub enum ReaderResult {
     Draft(Box<DraftSession>),
     Editor(EditorJob),
     RawPager {
-        text: String,
+        text: Arc<String>,
         wrapped: terminal::WrappedText,
         height: u16,
     },
@@ -327,7 +327,7 @@ pub enum AppUpdate {
 }
 
 struct AttachmentPreview {
-    text: String,
+    text: Arc<String>,
     wrapped: RefCell<Option<terminal::WrappedText>>,
 }
 
@@ -566,7 +566,7 @@ pub struct App {
     rows_complete: bool,
     selected: usize,
     messages: Vec<Message>,
-    decoded_messages: BTreeMap<usize, Option<String>>,
+    decoded_messages: BTreeMap<usize, Option<Arc<String>>>,
     attachments: Vec<Attachment>,
     attachment: usize,
     attachment_preview: Option<AttachmentPreview>,
@@ -576,7 +576,7 @@ pub struct App {
     preview_dirs: Vec<tempfile::TempDir>,
     message: usize,
     scroll: usize,
-    raw_pager: Option<String>,
+    raw_pager: Option<Arc<String>>,
     wrapped_message: RefCell<Option<terminal::WrappedText>>,
     thread_scroll: Option<usize>,
     reading_layout: usize,
@@ -634,7 +634,7 @@ impl App {
                         MessageInput::Read { view, id, files } => {
                             let message = read_body(&backend, &reader_config, &view, &id, &files)?;
                             ensure!(!cancel.is_cancelled(), "cancelled");
-                            let cleaned = terminal::clean_body(&message.body);
+                            let cleaned = terminal::clean_body(&message.body).map(Arc::new);
                             (message, cleaned)
                         }
                         MessageInput::Rewrap { message, cleaned } => (message, cleaned),
@@ -701,9 +701,9 @@ impl App {
                         RawInput::Read(source) => {
                             let bytes = source.read(&backend, &reader_config)?;
                             ensure!(!cancel.is_cancelled(), "cancelled");
-                            String::from_utf8(bytes).unwrap_or_else(|error| {
+                            Arc::new(String::from_utf8(bytes).unwrap_or_else(|error| {
                                 String::from_utf8_lossy(error.as_bytes()).into_owned()
-                            })
+                            }))
                         }
                         RawInput::Rewrap(text) => text,
                     };
@@ -1086,7 +1086,7 @@ impl App {
                     anyhow::bail!("received an attachment preview for a message request");
                 };
                 self.attachment_preview = Some(AttachmentPreview {
-                    text,
+                    text: Arc::new(text),
                     wrapped: RefCell::new(None),
                 });
                 self.enter(mode)?;
@@ -1219,7 +1219,7 @@ impl App {
         &mut self,
         target: &mut ReadTarget,
         message: Message,
-        cleaned: Option<String>,
+        cleaned: Option<Arc<String>>,
     ) -> Result<()> {
         match target {
             ReadTarget::Thread(target) => {
@@ -3051,7 +3051,7 @@ impl App {
             self.current_message().ok().and_then(|message| {
                 let cleaned = self.decoded_messages.get(&self.message)?.as_deref();
                 Some((
-                    cleaned.unwrap_or(&message.body),
+                    cleaned.unwrap_or(&message.body).as_str(),
                     &self.wrapped_message,
                     false,
                 ))
