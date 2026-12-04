@@ -1,5 +1,6 @@
+use crate::TagBadge;
 use crate::{
-    Action, Binding, Condition, DraftSource, Key, Mode, Prompt, PromptAccept, PromptId, Screen,
+    Action, Binding, Condition, DraftSource, Key, Mode, Program, PromptAccept, PromptId, Screen,
     View,
 };
 use anyhow::{Result, ensure};
@@ -7,14 +8,16 @@ use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub fn generate(
-    initial: (&str, Mode),
-    views: &[View],
-    screens: &[Screen],
-    prompts: &[Prompt],
-    bindings: &[Binding],
-) -> Result<String> {
-    let (initial, initial_mode) = initial;
+pub fn generate(program: &Program<'_>) -> Result<String> {
+    let &Program {
+        initial_view: initial,
+        initial_mode,
+        refresh_seconds,
+        views,
+        screens,
+        prompts,
+        bindings,
+    } = program;
     let mut ids = BTreeSet::new();
     for view in views {
         ensure!(ids.insert(view.id), "duplicate mailbox view {}", view.id);
@@ -36,6 +39,7 @@ pub fn generate(
     }
     for screen in screens {
         validate_lifecycle(screen.on_enter, &ids)?;
+        validate_lifecycle(screen.on_tick, &ids)?;
         if let Some(rule) = screen.on_back {
             ensure!(
                 !rule.actions.is_empty(),
@@ -165,6 +169,14 @@ pub fn generate(
             let flow = compile_actions(screen.on_enter);
             quote!(#mode => #flow)
         });
+    let ticks = screens
+        .iter()
+        .filter(|screen| !screen.on_tick.is_empty())
+        .map(|screen| {
+            let mode = unit(quote!(Mode), screen.mode);
+            let flow = compile_actions(screen.on_tick);
+            quote!(#mode => #flow)
+        });
     let backs = screens.iter().filter_map(|screen| {
         let rule = screen.on_back?;
         let mode = unit(quote!(Mode), screen.mode);
@@ -205,29 +217,59 @@ pub fn generate(
         };
         quote!(#id => #handler)
     });
-    let move_tags: BTreeSet<_> = bindings
+    let actions: Vec<_> = bindings
         .iter()
         .flat_map(binding_actions)
         .chain(prompts.iter().flat_map(|prompt| prompt.then))
         .chain(screens.iter().flat_map(|screen| screen.on_enter))
+        .chain(screens.iter().flat_map(|screen| screen.on_tick))
         .chain(
             screens
                 .iter()
                 .filter_map(|screen| screen.on_back)
                 .flat_map(|rule| rule.actions),
         )
-        .filter_map(|action| match action {
-            Action::MoveStaged(routes) => Some(*routes),
-            _ => None,
-        })
-        .flatten()
-        .map(|&(tag, _)| tag)
         .collect();
-    let move_tags = move_tags.iter();
+    let mut move_routes = BTreeMap::new();
+    for action in &actions {
+        if let Action::MoveStaged(routes) = action {
+            for &(tag, role) in *routes {
+                let previous = move_routes.insert(tag, role);
+                ensure!(
+                    previous.is_none_or(|previous| previous == role),
+                    "conflicting destinations for {tag}"
+                );
+            }
+        }
+    }
+    for action in actions {
+        if let Action::StageMove { tag, .. } = action {
+            ensure!(
+                move_routes.contains_key(tag),
+                "no destination for staged tag {tag}"
+            );
+        }
+    }
+    let move_routes = move_routes.iter().map(|(tag, role)| {
+        let role = unit(quote!(Folder), role);
+        quote!((#tag, #role))
+    });
+    let badges = screens
+        .iter()
+        .filter(|screen| !screen.tag_badges.is_empty())
+        .map(|screen| {
+            let mode = unit(quote!(Mode), screen.mode);
+            let entries = screen
+                .tag_badges
+                .iter()
+                .map(|TagBadge { tag, label }| quote!(TagBadge { tag: #tag, label: #label }));
+            quote!(#mode => &[#(#entries),*])
+        });
 
     let file = syn::parse2(quote! {
         pub const INITIAL_VIEW: &str = #initial;
         pub const INITIAL_MODE: Mode = #mode_token;
+        pub const REFRESH_SECONDS: u64 = #refresh_seconds;
         pub const VIEWS: &[View] = &[#(#views),*];
 
         pub fn screen(mode: Mode) -> (&'static str, Content) {
@@ -236,6 +278,10 @@ pub fn generate(
 
         pub fn enter_screen(app: &mut crate::app::App, mode: Mode) -> anyhow::Result<()> {
             match mode { #(#enters,)* _ => Ok(()) }
+        }
+
+        pub fn tick(app: &mut crate::app::App, mode: Mode) -> anyhow::Result<()> {
+            match mode { #(#ticks,)* _ => Ok(()) }
         }
 
         pub fn go_back(app: &mut crate::app::App, from: Mode, to: Mode) -> anyhow::Result<()> {
@@ -267,8 +313,11 @@ pub fn generate(
             }
         }
 
-        pub fn is_move_tag(tag: &str) -> bool {
-            [#(#move_tags),*].contains(&tag)
+        pub const MOVE_ROUTES: &[(&str, Folder)] = &[#(#move_routes),*];
+
+        pub fn tag_badges(mode: Mode) -> &'static [TagBadge] {
+            #[allow(unreachable_patterns)]
+            match mode { #(#badges,)* _ => &[] }
         }
 
         pub fn help(mode: Mode) -> &'static [(&'static str, &'static str)] {
@@ -422,6 +471,9 @@ fn action_tokens(action: &Action) -> TokenStream {
             quote!(Action::Screen(#mode))
         }
         Action::ToggleTag(tag, remove) => quote!(Action::ToggleTag(#tag, &[#(#remove),*])),
+        Action::StageMove { tag, remove } => {
+            quote!(Action::StageMove { tag: #tag, remove: &[#(#remove),*] })
+        }
         other => unit(quote!(Action), other),
     }
 }
@@ -437,7 +489,7 @@ fn label(key: &Key) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Content, Folder, PromptInitial, TextInput};
+    use crate::{Content, Folder, Prompt, PromptInitial, TextInput};
 
     const VIEWS: &[View] = &[View {
         id: "index",
@@ -451,7 +503,9 @@ mod tests {
             title: "Carta inbox",
             content: Content::Threads,
             on_enter: &[],
+            on_tick: &[],
             on_back: None,
+            tag_badges: &[],
         })
     }
     fn prompts() -> [Prompt; PromptId::ALL.len()] {
@@ -462,6 +516,21 @@ mod tests {
             accept: PromptAccept::Text(TextInput::SetLimit),
             then: &[],
         })
+    }
+    fn fixture<'a>(
+        screens: &'a [Screen],
+        prompts: &'a [Prompt],
+        bindings: &'a [Binding],
+    ) -> Program<'a> {
+        Program {
+            initial_view: "index",
+            initial_mode: Mode::Index,
+            refresh_seconds: 90,
+            views: VIEWS,
+            screens,
+            prompts,
+            bindings,
+        }
     }
     const FIRST: Binding = Binding {
         modes: &[Mode::Index],
@@ -478,28 +547,14 @@ mod tests {
 
     #[test]
     fn generates_a_prefix_and_contextual_help() {
-        let source = generate(
-            ("index", Mode::Index),
-            VIEWS,
-            &screens(),
-            &prompts(),
-            &[FIRST],
-        )
-        .unwrap();
+        let source = generate(&fixture(&screens(), &prompts(), &[FIRST])).unwrap();
         assert!(source.contains("[Key::Char('g')]"));
         assert!(source.contains("Lookup::Prefix"));
         assert!(source.contains("Carta inbox"));
         assert!(source.contains(r#"("gg", "First")"#));
         assert_eq!(
             source,
-            generate(
-                ("index", Mode::Index),
-                VIEWS,
-                &screens(),
-                &prompts(),
-                &[FIRST]
-            )
-            .unwrap()
+            generate(&fixture(&screens(), &prompts(), &[FIRST])).unwrap()
         );
     }
 
@@ -512,14 +567,7 @@ mod tests {
             }),
             ..FIRST
         };
-        let source = generate(
-            ("index", Mode::Index),
-            VIEWS,
-            &screens(),
-            &prompts(),
-            &[binding],
-        )
-        .unwrap();
+        let source = generate(&fixture(&screens(), &prompts(), &[binding])).unwrap();
         assert!(source.contains("if app.matches(Condition::WritableFolder(Folder::Drafts))"));
         assert!(source.contains("app.act(Action::Screen(Mode::Compose))"));
         assert!(source.contains("app.act(Action::First)"));
@@ -535,14 +583,7 @@ mod tests {
             declined: "Not sent",
         };
         prompt.then = &[Action::Status("Delivered")];
-        let source = generate(
-            ("index", Mode::Index),
-            VIEWS,
-            &screens(),
-            &prompts,
-            &[FIRST],
-        )
-        .unwrap();
+        let source = generate(&fixture(&screens(), &prompts, &[FIRST])).unwrap();
         assert!(source.contains("Type deliver to send"));
         assert!(source.contains("if value == \"deliver\""));
         assert!(source.contains("Action::Status(\"Delivered\")"));
@@ -560,26 +601,12 @@ mod tests {
             ],
             ..FIRST
         };
-        let error = generate(
-            ("index", Mode::Index),
-            VIEWS,
-            &screens(),
-            &prompts(),
-            &[binding],
-        )
-        .unwrap_err();
+        let error = generate(&fixture(&screens(), &prompts(), &[binding])).unwrap_err();
         assert!(error.to_string().contains("prompt must be the last action"));
 
         let mut screens = screens();
         screens[0].on_enter = &[Action::Prompt(PromptId::ConfirmSend)];
-        let error = generate(
-            ("index", Mode::Index),
-            VIEWS,
-            &screens,
-            &prompts(),
-            &[FIRST],
-        )
-        .unwrap_err();
+        let error = generate(&fixture(&screens, &prompts(), &[FIRST])).unwrap_err();
         assert!(
             error
                 .to_string()
@@ -588,43 +615,61 @@ mod tests {
     }
 
     #[test]
+    fn timed_refresh_compiles_only_for_its_declared_screen() {
+        let mut screens = screens();
+        screens[0].on_tick = &[Action::Refresh];
+        let prompts = prompts();
+        let spec = fixture(&screens, &prompts, &[FIRST]);
+        let source = generate(&spec).unwrap();
+        assert!(source.contains("REFRESH_SECONDS: u64 = 90"));
+        let timed = source
+            .split("pub fn tick")
+            .nth(1)
+            .unwrap()
+            .split("pub fn go_back")
+            .next()
+            .unwrap();
+        assert!(timed.contains("Mode::Index => app.act(Action::Refresh)"));
+        assert!(!timed.contains("Mode::Pager"));
+        assert!(!timed.contains("Action::Reindex"));
+    }
+
+    #[test]
+    fn a_staged_mark_needs_a_declared_move_route() {
+        let binding = Binding {
+            actions: &[Action::StageMove {
+                tag: "staged",
+                remove: &[],
+            }],
+            ..FIRST
+        };
+        let error = generate(&fixture(&screens(), &prompts(), &[binding])).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("no destination for staged tag staged")
+        );
+    }
+
+    #[test]
     fn rejects_missing_screens_during_generation() {
-        let error = generate(
-            ("index", Mode::Index),
-            VIEWS,
-            &screens()[..1],
-            &prompts(),
-            &[FIRST],
-        )
-        .unwrap_err();
+        let error = generate(&fixture(&screens()[..1], &prompts(), &[FIRST])).unwrap_err();
         assert!(error.to_string().contains("missing screen Pager"));
     }
 
     #[test]
     fn rejects_ambiguous_or_duplicate_bindings() {
         assert!(
-            generate(
-                ("index", Mode::Index),
-                VIEWS,
-                &screens(),
-                &prompts(),
-                &[FIRST, PREFIX]
-            )
-            .unwrap_err()
-            .to_string()
-            .contains("prefix")
+            generate(&fixture(&screens(), &prompts(), &[FIRST, PREFIX]))
+                .unwrap_err()
+                .to_string()
+                .contains("prefix")
         );
         assert!(
-            generate(
-                ("index", Mode::Index),
-                VIEWS,
-                &screens(),
-                &prompts(),
-                &[FIRST, FIRST]
-            )
-            .unwrap_err()
-            .to_string()
-            .contains("duplicate")
+            generate(&fixture(&screens(), &prompts(), &[FIRST, FIRST]))
+                .unwrap_err()
+                .to_string()
+                .contains("duplicate")
         );
     }
 }

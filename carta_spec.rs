@@ -1,6 +1,7 @@
 use carta_codegen::{
     Action as A, Alternative, BackRule, Binding, Condition, Content, DraftSource, Folder, Key,
-    Mode, Prompt, PromptAccept, PromptId, PromptInitial, Screen, SenderRule, TextInput, View,
+    Mode, Program, Prompt, PromptAccept, PromptId, PromptInitial, Screen, SenderRule, TagBadge,
+    TextInput, View,
 };
 
 const MAIL: &[Mode] = &[Mode::Index, Mode::Pager];
@@ -16,14 +17,46 @@ const ALL: &[Mode] = &Mode::ALL;
 pub const INITIAL_MODE: Mode = Mode::Index;
 pub const INITIAL_VIEW: &str = "inbox";
 
+pub const PROGRAM: Program<'static> = Program {
+    initial_view: INITIAL_VIEW,
+    initial_mode: INITIAL_MODE,
+    refresh_seconds: 90,
+    views: VIEWS,
+    screens: SCREENS,
+    prompts: PROMPTS,
+    bindings: BINDINGS,
+};
+
+const MOVE_ROUTES: &[(&str, Folder)] =
+    &[("to-archive", Folder::Archive), ("to-trash", Folder::Trash)];
+const TRIAGE_BADGES: &[TagBadge] = &[
+    TagBadge {
+        tag: "to-archive",
+        label: "archive",
+    },
+    TagBadge {
+        tag: "to-trash",
+        label: "trash",
+    },
+    TagBadge {
+        tag: "spam-review",
+        label: "spam review",
+    },
+];
+
 pub const SCREENS: &[Screen] = &[
-    screen(Mode::Index, "Carta", Content::Threads),
+    Screen {
+        tag_badges: TRIAGE_BADGES,
+        on_tick: &[A::Refresh],
+        ..screen(Mode::Index, "Carta", Content::Threads)
+    },
     Screen {
         on_back: Some(BackRule {
             target: Some(Mode::Index),
             when: None,
             actions: &[A::Refresh],
         }),
+        tag_badges: TRIAGE_BADGES,
         ..screen(Mode::Pager, "Carta · Message", Content::Message)
     },
     Screen {
@@ -65,7 +98,9 @@ const fn screen(mode: Mode, title: &'static str, content: Content) -> Screen {
         title,
         content,
         on_enter: &[],
+        on_tick: &[],
         on_back: None,
+        tag_badges: &[],
     }
 }
 
@@ -332,7 +367,10 @@ pub const BINDINGS: &[Binding] = &[
         MAIL,
         &[C('e')],
         &[
-            A::ToggleTag("to-archive", &["to-trash", "spam-review"]),
+            A::StageMove {
+                tag: "to-archive",
+                remove: &["to-trash", "spam-review"],
+            },
             A::Refresh,
         ],
         "Stage archive",
@@ -341,7 +379,10 @@ pub const BINDINGS: &[Binding] = &[
         MAIL,
         &[C('#')],
         &[
-            A::ToggleTag("to-trash", &["to-archive", "spam-review", "unread"]),
+            A::StageMove {
+                tag: "to-trash",
+                remove: &["to-archive", "spam-review", "unread"],
+            },
             A::Refresh,
         ],
         "Stage trash",
@@ -359,7 +400,7 @@ pub const BINDINGS: &[Binding] = &[
         MAIL,
         &[C('A')],
         &[
-            A::MoveStaged(&[("to-archive", Folder::Archive), ("to-trash", Folder::Trash)]),
+            A::MoveStaged(MOVE_ROUTES),
             A::ApplyMoves,
             A::Reindex,
             A::View("inbox"),

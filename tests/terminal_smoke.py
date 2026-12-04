@@ -4,12 +4,14 @@
 import argparse
 import errno
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
 import pty
 import select
 import shlex
+import shutil
 import signal
 import stat
 import struct
@@ -72,7 +74,7 @@ def create_maildir(folder):
 
 def create_fixture(
     work, *, compose=False, archive=False, duplicate=False, projects=False, drafts=False,
-    outbound=False, sync=False,
+    outbound=False, sync=False, trash=False,
 ):
     mail = work / "mail"
     accounts = {"one": "one@example.test", "two": "two@example.test"}
@@ -97,7 +99,7 @@ def create_fixture(
     if compose:
         settings.append(f"move_command = {json.dumps(commands['move'])}")
     if archive:
-        move = json.dumps(create_archive_hook(work))
+        move = json.dumps(create_archive_hook(work, duplicate=duplicate))
         settings.append(f"move_command = {move}")
     if sync:
         command = json.dumps(create_sync_hook(work, notmuch_config))
@@ -118,6 +120,8 @@ def create_fixture(
             account += 'send_command = ["false"]\n'
         if archive:
             account += f'archive = "{name}/Archive"\n'
+        if trash and name == "two":
+            account += 'trash = "two/Trash"\n'
         if (drafts or outbound) and name == "one":
             account += 'drafts = "one/Drafts"\n'
         account_tables.append(account)
@@ -247,12 +251,13 @@ Path("submitted.eml").write_bytes(sys.stdin.buffer.read())
     }
 
 
-def create_archive_hook(work):
+def create_archive_hook(work, *, duplicate=False):
     hook = work / "verify-archive.py"
     hook.write_text(
         """import json
 from pathlib import Path
 import subprocess
+import sys
 
 root = Path.cwd() / "mail"
 def search(id):
@@ -265,22 +270,27 @@ def search(id):
 first = search("first")
 second = search("second")
 originals = list((root / "two" / "Inbox").glob("*/second*"))
+archived = [path for path in second if path.parent.parent == root / "two" / "Archive"]
+expected = {root / "two" / "Archive"}
+if sys.argv[1] == "duplicate":
+    expected.add(root / "one" / "Inbox")
 seen = {
     "first": [str(path.relative_to(root)) for path in first],
     "second": [str(path.relative_to(root)) for path in second],
     "originals": [str(path.relative_to(root)) for path in originals],
-    "archive_exists": len(second) == 1 and second[0].is_file(),
+    "archive_exists": len(archived) == 1 and archived[0].is_file(),
 }
 report = Path("archive-hook.json")
 with report.open("x") as record:
     json.dump(seen, record)
 assert len(first) == 1 and first[0].parent.parent == root / "one" / "Inbox"
-assert len(second) == 1 and second[0].parent.parent == root / "two" / "Archive"
+assert len(second) == len(expected)
+assert {path.parent.parent for path in second} == expected
 assert not originals and seen["archive_exists"]
 """,
         encoding="utf-8",
     )
-    return [sys.executable, str(hook)]
+    return [sys.executable, str(hook), "duplicate" if duplicate else "single"]
 
 
 def create_sync_hook(work, notmuch_config):
@@ -423,6 +433,8 @@ def exercise(terminal, open_key, work, env, writable):
         terminal.send("e")
         terminal.expect("Carta is running in read-only mode", after=start)
         expect_count(env, "tag:to-archive", 0)
+        expect_count(env, f"tag:{scoped_move_tag('one/Inbox', 'to-archive')}", 0)
+        expect_count(env, f"tag:{scoped_move_tag('two/Inbox', 'to-archive')}", 0)
     if writable:
         expect_count(env, "id:first@example.test AND tag:unread", 0)
         expect_count(env, "id:second@example.test AND tag:unread", 1)
@@ -440,12 +452,19 @@ def exercise(terminal, open_key, work, env, writable):
     terminal.expect("Message 2/2", SECOND_BODY, after=start)
     if writable:
         expect_count(env, "id:second@example.test AND tag:unread", 0)
+        start = len(terminal.output)
         terminal.send("e")
-        expect_count(env, "id:second@example.test AND tag:to-archive", 1)
-        expect_count(env, "tag:to-archive", 1)
+        terminal.expect("[archive]", after=start)
+        stage = scoped_move_tag("two/Inbox", "to-archive")
+        expect_count(env, f"id:second@example.test AND tag:{stage}", 1)
+        expect_count(env, f"tag:{stage}", 1)
+        expect_count(env, "tag:to-archive", 0)
         terminal.send("U")
         expect_count(env, "id:second@example.test AND tag:unread", 1)
+    start = len(terminal.output)
     return_to_index(terminal)
+    if writable:
+        terminal.expect("[archive]", after=start)
 
     if not writable:
         open_thread(terminal, open_key)
@@ -490,7 +509,9 @@ def exercise_archive(terminal, open_key, work, env):
     terminal.expect("Message 2/2", SECOND_BODY, after=start)
 
     terminal.send("e")
-    expect_count(env, "id:second@example.test AND tag:to-archive", 1)
+    stage = scoped_move_tag("two/Inbox", "to-archive")
+    expect_count(env, f"id:second@example.test AND tag:{stage}", 1)
+    expect_count(env, "tag:to-archive", 0)
     expect_count(env, 'id:second@example.test AND folder:"two/Inbox"', 1)
     report = work / "archive-hook.json"
     if report.exists():
@@ -508,13 +529,18 @@ def exercise_archive(terminal, open_key, work, env):
     ):
         raise AssertionError(f"Move hook observed archive before it was complete: {observed}")
     expect_count(env, 'id:second@example.test AND folder:"two/Archive"', 1)
-    expect_count(env, "id:second@example.test AND tag:to-archive", 0)
+    expect_count(env, f"id:second@example.test AND tag:{stage}", 0)
+    expect_count(env, "tag:to-archive", 0)
     expect_count(env, 'id:second@example.test AND folder:"two/Inbox"', 0)
     expect_count(env, 'id:first@example.test AND folder:"one/Inbox"', 1)
 
     start = len(terminal.output)
     terminal.send("q")
     terminal.expect(LEAVE_SCREEN, after=start)
+
+
+def scoped_move_tag(inbox, route):
+    return f"carta-move-{hashlib.sha256(inbox.encode()).hexdigest()}-{route}"
 
 
 def notmuch_json(env, output, query):
@@ -532,35 +558,63 @@ def move_snapshot(env, query):
     }, set(notmuch_json(env, "tags", query))
 
 
-def exercise_move_safety(terminal, open_key, work, env):
-    index = "Carta · two · Inbox · 1 threads"
-    refusal = "message has copies in multiple account inboxes"
-    query = "id:second@example.test"
-    terminal.expect(ENTER_SCREEN, "Carta · Inbox · 2 threads")
+def exercise_scoped_trash_and_spam(terminal, env):
+    duplicate = "id:second@example.test"
+    stage = scoped_move_tag("two/Inbox", "to-trash")
+    expect_count(env, f"{duplicate} AND tag:unread", 1)
     start = len(terminal.output)
     terminal.send("gP")
-    terminal.expect(index, THREAD_SUBJECT, after=start)
+    terminal.expect("Carta · two · Inbox · 1 threads", after=start)
+    terminal.send("#")
+    expect_count(env, f"{duplicate} AND tag:{stage}", 1)
+    expect_count(env, f"{duplicate} AND tag:unread", 1)
 
     start = len(terminal.output)
-    terminal.send(open_key)
-    terminal.expect("Message 1/1", SECOND_BODY, after=start)
-    original_files, original_tags = move_snapshot(env, query)
-    expected_folders = {work / "mail" / account / "Inbox" for account in ("one", "two")}
-    if len(original_files) != 2 or {path.parent.parent for path in original_files} != expected_folders:
-        raise AssertionError("The fixture must have two indexed copies in separate Inbox folders")
+    terminal.send("gG")
+    terminal.expect("Carta · one · Inbox · 2 threads", after=start)
+    terminal.send("j!")
+    expect_count(env, f"{duplicate} AND tag:spam-review", 1)
+    expect_count(env, f"{duplicate} AND tag:{stage}", 1)
+
+    subprocess.run(
+        [
+            "notmuch", "tag", "+unread", "-spam-review", f"-{stage}", "--",
+            "id:first@example.test OR id:second@example.test",
+        ],
+        env=env, check=True, capture_output=True, timeout=5,
+    )
+    expect_count(env, f"tag:{stage}", 0)
+    expect_count(env, "tag:spam-review", 0)
+    start = len(terminal.output)
+    terminal.send("gi")
+    terminal.expect("Carta · Inbox · 2 threads", after=start)
+
+
+def exercise_move_safety(terminal, open_key, work, env):
+    inbox = "Carta · Inbox · 2 threads"
+    physical = "Carta · two · Inbox · 1 threads"
+    refusal = "message has copies in multiple account inboxes"
+    query = "id:second@example.test"
+    terminal.expect(ENTER_SCREEN, inbox, THREAD_SUBJECT)
+    exercise_scoped_trash_and_spam(terminal, env)
+    first_before = move_snapshot(env, "id:first@example.test")
+    duplicate_before = move_snapshot(env, query)
 
     start = len(terminal.output)
-    terminal.send("e")
+    terminal.send("je")
     terminal.expect(refusal, after=start)
-    if move_snapshot(env, query) != (original_files, original_tags):
-        raise AssertionError("Refused staging changed a copy or message tags")
+    if (
+        move_snapshot(env, "id:first@example.test") != first_before
+        or move_snapshot(env, query) != duplicate_before
+    ):
+        raise AssertionError("Refused unified staging changed a thread copy or tags")
 
+    start = len(terminal.output)
+    terminal.send("?")
+    terminal.expect("Carta · Keyboard shortcuts", after=start)
     start = len(terminal.output)
     terminal.send("q")
-    terminal.expect(index, after=start)
-    start = len(terminal.output)
-    terminal.send(open_key)
-    terminal.expect("Message 1/1", SECOND_BODY, after=start)
+    terminal.expect(inbox, after=start)
 
     subprocess.run(
         ["notmuch", "tag", "+to-archive", "--", query],
@@ -568,11 +622,27 @@ def exercise_move_safety(terminal, open_key, work, env):
     )
     start = len(terminal.output)
     terminal.send("A")
-    terminal.expect(refusal, after=start)
-    if move_snapshot(env, query) != (original_files, original_tags | {"to-archive"}):
-        raise AssertionError("Refused archive changed a copy or message tags")
+    terminal.expect("has legacy move tags and copies in multiple account inboxes", after=start)
+    if move_snapshot(env, query) != (duplicate_before[0], duplicate_before[1] | {"to-archive"}):
+        raise AssertionError("Refused legacy archive changed a copy or message tags")
     if (work / "archive-hook.json").exists() or LEAVE_SCREEN in terminal.output[start:]:
-        raise AssertionError("Refused archive reached the automatic move hook")
+        raise AssertionError("Refused legacy archive reached the automatic move hook")
+    subprocess.run(
+        ["notmuch", "tag", "-to-archive", "--", query],
+        env=env, check=True, capture_output=True, timeout=5,
+    )
+    expect_count(env, "tag:to-archive", 0)
+
+    start = len(terminal.output)
+    terminal.send("gP")
+    terminal.expect(physical, THREAD_SUBJECT, after=start)
+    start = len(terminal.output)
+    terminal.send(open_key)
+    terminal.expect("Message 1/1", SECOND_BODY, after=start)
+    original_files, original_tags = move_snapshot(env, query)
+    expected_folders = {work / "mail" / account / "Inbox" for account in ("one", "two")}
+    if len(original_files) != 2 or {path.parent.parent for path in original_files} != expected_folders:
+        raise AssertionError("The fixture must have two indexed copies in separate Inbox folders")
 
     start = len(terminal.output)
     terminal.send("l")
@@ -612,7 +682,7 @@ def exercise_move_safety(terminal, open_key, work, env):
         terminal.expect("destination folder changed or is not a directory", after=start)
         if list(outside.glob("*/*")):
             raise AssertionError("Refused filing wrote through the replacement symlink")
-        if move_snapshot(env, query) != (original_files, original_tags | {"to-archive"}):
+        if move_snapshot(env, query) != (original_files, original_tags):
             raise AssertionError("Refused symlink filing changed a copy or message tags")
     finally:
         discovered.unlink()
@@ -621,9 +691,54 @@ def exercise_move_safety(terminal, open_key, work, env):
     start = len(terminal.output)
     terminal.send("q")
     terminal.expect("Carta · Message", after=start)
+    stage = scoped_move_tag("two/Inbox", "to-archive")
+    start = len(terminal.output)
+    terminal.send("e")
+    terminal.expect("[archive]", after=start)
+    expect_count(env, f"{query} AND tag:{stage}", 1)
+    if move_snapshot(env, query) != (original_files, original_tags | {stage}):
+        raise AssertionError("Staging the physical copy changed its files or unrelated tags")
+    if (work / "archive-hook.json").exists():
+        raise AssertionError("Staging the physical copy ran the automatic move hook")
+
     start = len(terminal.output)
     terminal.send("q")
-    terminal.expect(index, after=start)
+    terminal.expect(physical, after=start)
+    start = len(terminal.output)
+    terminal.send("q")
+    terminal.expect(LEAVE_SCREEN, after=start)
+
+
+def exercise_scoped_archive_after_restart(terminal, work, env):
+    inbox = "Carta · Inbox · 2 threads"
+    query = "id:second@example.test"
+    root = work / "mail"
+    stage = scoped_move_tag("two/Inbox", "to-archive")
+    terminal.expect(ENTER_SCREEN, inbox)
+    expect_count(env, f"{query} AND tag:{stage}", 1)
+    original_files, staged_tags = move_snapshot(env, query)
+    keep = next(path for path in original_files if path.parent.parent == root / "one" / "Inbox")
+    move = next(path for path in original_files if path.parent.parent == root / "two" / "Inbox")
+
+    start = len(terminal.output)
+    terminal.send("A")
+    terminal.expect(LEAVE_SCREEN, ENTER_SCREEN, inbox, after=start)
+    report = json.loads((work / "archive-hook.json").read_text())
+    if not report["archive_exists"] or report["originals"]:
+        raise AssertionError(f"Automatic hook ran before scoped archive: {report}")
+    current_files, current_tags = move_snapshot(env, query)
+    archived = [path for path in current_files if path.parent.parent == root / "two" / "Archive"]
+    if (
+        len(current_files) != 2
+        or len(archived) != 1
+        or current_files[archived[0]] != original_files[move]
+        or current_files.get(keep) != original_files[keep]
+        or move.exists()
+    ):
+        raise AssertionError("Scoped archive failed to move only the selected account copy")
+    if current_tags != staged_tags - {stage}:
+        raise AssertionError("Scoped archive failed to consume only its own staging tag")
+
     start = len(terminal.output)
     terminal.send("q")
     terminal.expect(LEAVE_SCREEN, after=start)
@@ -966,14 +1081,15 @@ def main():
     if args.exercise_writes:
         with tempfile.TemporaryDirectory(prefix="carta-smoke-write-") as directory:
             work = Path(directory)
-            profile, env = create_fixture(work)
+            profile, env = create_fixture(work, archive=True)
             smoke(
                 binary, work, profile, env,
                 lambda terminal: exercise(terminal, args.open_key, work, env, True),
                 writable=True,
             )
             expect_count(env, "id:second@example.test AND tag:unread", 1)
-            expect_count(env, "tag:to-archive", 1)
+            expect_count(env, f"tag:{scoped_move_tag('two/Inbox', 'to-archive')}", 1)
+            expect_count(env, "tag:to-archive", 0)
     if args.exercise_compose:
         with tempfile.TemporaryDirectory(prefix="carta-smoke-compose-") as directory:
             work = Path(directory)
@@ -996,10 +1112,15 @@ def main():
     if args.exercise_move_safety:
         with tempfile.TemporaryDirectory(prefix="carta-smoke-move-safety-") as directory:
             work = Path(directory)
-            profile, env = create_fixture(work, archive=True, duplicate=True, projects=True)
+            profile, env = create_fixture(work, archive=True, duplicate=True, projects=True, trash=True)
             smoke(
                 binary, work, profile, env,
                 lambda terminal: exercise_move_safety(terminal, args.open_key, work, env),
+                writable=True,
+            )
+            smoke(
+                binary, work, profile, env,
+                lambda terminal: exercise_scoped_archive_after_restart(terminal, work, env),
                 writable=True,
             )
     if args.exercise_navigation:

@@ -72,10 +72,15 @@ impl Config {
         config.mail_root = config.mail_root.map(expand_home).transpose()?;
         config.notmuch_config = config.notmuch_config.map(expand_home).transpose()?;
         let mut names = HashSet::new();
+        let mut inboxes = HashSet::new();
         for account in &config.accounts {
             ensure!(
                 !account.name.trim().is_empty() && names.insert(&account.name),
                 "account names must be nonempty and unique"
+            );
+            ensure!(
+                inboxes.insert(Path::new(&account.inbox)),
+                "configured Inbox folders must be distinct"
             );
             ensure!(
                 (config.read_only || !account.address.trim().is_empty())

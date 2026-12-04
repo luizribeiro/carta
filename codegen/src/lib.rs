@@ -47,7 +47,15 @@ pub struct Screen {
     pub title: &'static str,
     pub content: Content,
     pub on_enter: &'static [Action],
+    pub on_tick: &'static [Action],
+    pub tag_badges: &'static [TagBadge],
     pub on_back: Option<BackRule>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct TagBadge {
+    pub tag: &'static str,
+    pub label: &'static str,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -173,6 +181,10 @@ pub enum Action {
     TagThread,
     TargetTagged,
     ToggleTag(&'static str, &'static [&'static str]),
+    StageMove {
+        tag: &'static str,
+        remove: &'static [&'static str],
+    },
     MarkRead,
     ToggleUnread,
     RawPager,
@@ -245,4 +257,14 @@ pub struct Binding {
     pub help: &'static str,
     pub repeat: bool,
     pub alternative: Option<Alternative>,
+}
+
+pub struct Program<'a> {
+    pub initial_view: &'a str,
+    pub initial_mode: Mode,
+    pub refresh_seconds: u64,
+    pub views: &'a [View],
+    pub screens: &'a [Screen],
+    pub prompts: &'a [Prompt],
+    pub bindings: &'a [Binding],
 }

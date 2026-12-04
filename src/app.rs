@@ -298,6 +298,7 @@ impl App {
                 );
             }
             Action::ToggleTag(toggle, remove) => self.toggle_tag(toggle, remove)?,
+            Action::StageMove { tag, remove } => self.stage_move(tag, remove)?,
             Action::MarkRead => {
                 if !self.read_only && self.mode == Mode::Pager {
                     let id = self.current_message()?.id.clone();
@@ -739,18 +740,88 @@ impl App {
         Ok(ids)
     }
 
+    fn selected_inbox(&self) -> Option<&str> {
+        let mailbox = &self.mailboxes[self.mailbox];
+        let path = mailbox.physical.as_deref()?;
+        let account = &self.config.accounts[mailbox.account?];
+        (path == account.inbox).then_some(path)
+    }
+
+    fn stage_move(&mut self, toggle: &str, remove: &[&str]) -> Result<()> {
+        self.writable()?;
+        let view = &self.mailboxes[self.mailbox];
+        ensure!(
+            (view.physical.is_none() && view.folder.is_none_or(|role| role == Folder::Inbox))
+                || self.selected_inbox().is_some(),
+            "stage moves from an Inbox, or use l to move the selected file"
+        );
+        let targets = self.targeted_ids()?;
+        mail_moves::stage(
+            &self.backend,
+            &self.config,
+            &targets,
+            self.selected_inbox(),
+            toggle,
+            remove,
+            generated::MOVE_ROUTES,
+        )?;
+        self.refresh_pager_tags()
+    }
+
     fn toggle_tag(&mut self, toggle: &str, remove: &[&str]) -> Result<()> {
         self.writable()?;
-        let targets = self.targeted_ids()?;
-        if generated::is_move_tag(toggle) {
-            for id in &targets {
-                mail_moves::check_scope(&self.backend, &self.config, id)?;
-            }
+        for id in self.targeted_ids()? {
+            let staged = self.backend.message_tags(&id)?;
+            let mut to_remove = remove.to_vec();
+            to_remove.extend(staged.iter().filter_map(|mark| {
+                let route = mail_moves::scoped_route(mark)?;
+                (remove.contains(&route)
+                    && self
+                        .selected_inbox()
+                        .is_none_or(|inbox| *mark == mail_moves::scoped_tag(inbox, route)))
+                .then_some(mark.as_str())
+            }));
+            let add = if staged.iter().any(|tag| tag == toggle) {
+                to_remove.push(toggle);
+                &[][..]
+            } else {
+                std::slice::from_ref(&toggle)
+            };
+            self.backend.update_tags(&id, add, &to_remove)?;
         }
-        for id in targets {
-            self.backend.tag(&id, toggle, remove)?;
+        self.refresh_pager_tags()
+    }
+
+    fn refresh_pager_tags(&mut self) -> Result<()> {
+        if generated::screen(self.mode).1 == Content::Message
+            && let Some(message) = self.messages.get_mut(self.message)
+        {
+            message.tags = self.backend.message_tags(&message.id)?;
         }
         Ok(())
+    }
+
+    fn tag_badges(&self, tags: &[String]) -> String {
+        let inbox = self.selected_inbox();
+        let badges = generated::tag_badges(self.mode)
+            .iter()
+            .filter_map(|badge| {
+                let selected = inbox.map(|inbox| mail_moves::scoped_tag(inbox, badge.tag));
+                let marked = tags.iter().any(|tag| {
+                    tag == badge.tag
+                        || match &selected {
+                            Some(scoped) => tag == scoped,
+                            None => mail_moves::scoped_route(tag) == Some(badge.tag),
+                        }
+                });
+                marked.then_some(badge.label)
+            })
+            .collect::<Vec<_>>();
+        if badges.is_empty() {
+            String::new()
+        } else {
+            format!("  [{}]", badges.join(", "))
+        }
     }
 
     fn chooser_mailboxes(&self, physical_only: bool) -> impl Iterator<Item = (usize, &Mailbox)> {
@@ -1045,9 +1116,10 @@ impl App {
                     .current_message()
                     .map(|message| {
                         format!(
-                            "From: {}\nSubject: {}\nMessage {}/{}\n\n{}",
+                            "From: {}\nSubject: {}{}\nMessage {}/{}\n\n{}",
                             one_line(&message.from),
                             one_line(&message.subject),
+                            self.tag_badges(&message.tags),
                             self.message + 1,
                             self.messages.len(),
                             message.body
@@ -1122,9 +1194,10 @@ impl App {
                             " "
                         };
                         format!(
-                            "{tagged}{unread} {}  {}",
+                            "{tagged}{unread} {}  {}{}",
                             one_line(&row.authors),
-                            one_line(&row.subject)
+                            one_line(&row.subject),
+                            self.tag_badges(&row.tags)
                         )
                     })
                     .collect(),
