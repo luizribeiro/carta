@@ -535,6 +535,7 @@ fn compile_binding(actions: &[Action], alternative: Option<Alternative>) -> Toke
 
 fn condition_tokens(condition: Condition) -> TokenStream {
     match condition {
+        Condition::AttachmentMime(mime) => quote!(Condition::AttachmentMime(#mime)),
         Condition::WritableFolder(folder) => {
             let folder = unit(quote!(Folder), folder);
             quote!(Condition::WritableFolder(#folder))
@@ -554,6 +555,11 @@ fn action_tokens(action: &Action) -> TokenStream {
         } => {
             let target = unit(quote!(Mode), target);
             quote!(Action::OpenThread { prefer_tag: #prefer_tag, target: #target, step: #step })
+        }
+        Action::PreviewAttachment { format, target } => {
+            let format = unit(quote!(AttachmentFormat), format);
+            let target = unit(quote!(Mode), target);
+            quote!(Action::PreviewAttachment { format: #format, target: #target })
         }
         Action::PrepareDraft { source, sender } => {
             let source = match source {
@@ -722,6 +728,30 @@ mod tests {
         assert!(source.contains("if app.matches(Condition::WritableFolder(Folder::Drafts))"));
         assert!(source.contains("app.act(Action::Screen(Mode::Compose))"));
         assert!(source.contains("app.act(Action::First)"));
+    }
+
+    #[test]
+    fn generates_the_mime_guard_and_preview_decoder() {
+        let binding = Binding {
+            modes: &[Mode::Attachments],
+            keys: &[Key::Enter],
+            actions: &[Action::OpenAttachment],
+            help: "Open attachment",
+            repeat: false,
+            alternative: Some(Alternative {
+                when: Condition::AttachmentMime("text/calendar"),
+                actions: &[Action::PreviewAttachment {
+                    format: crate::AttachmentFormat::Calendar,
+                    target: Mode::Preview,
+                }],
+            }),
+        };
+        let source = generate(&fixture(&screens(), &prompts(), &[binding])).unwrap();
+        assert!(source.contains("app.matches(Condition::AttachmentMime(\"text/calendar\"))"));
+        assert!(source.contains("Action::PreviewAttachment {"));
+        assert!(source.contains("format: AttachmentFormat::Calendar"));
+        assert!(source.contains("target: Mode::Preview"));
+        assert!(source.contains("app.act(Action::OpenAttachment)"));
     }
 
     #[test]

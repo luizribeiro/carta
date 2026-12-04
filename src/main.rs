@@ -1,6 +1,5 @@
 mod app;
 mod backend;
-#[cfg(test)]
 mod calendar;
 mod compose;
 mod config;

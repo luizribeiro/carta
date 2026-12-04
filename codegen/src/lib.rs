@@ -10,6 +10,7 @@ pub enum Mode {
     Pager,
     Compose,
     Attachments,
+    Preview,
     Links,
     FileTo,
     Views,
@@ -17,11 +18,12 @@ pub enum Mode {
 }
 
 impl Mode {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Index,
         Self::Pager,
         Self::Compose,
         Self::Attachments,
+        Self::Preview,
         Self::Links,
         Self::FileTo,
         Self::Views,
@@ -37,6 +39,7 @@ pub enum Content {
     Mailboxes,
     Destinations,
     Attachments,
+    Preview,
     Links,
     Shortcuts,
 }
@@ -234,6 +237,11 @@ pub enum SenderRule {
 }
 
 #[derive(Clone, Copy, Debug)]
+pub enum AttachmentFormat {
+    Calendar,
+}
+
+#[derive(Clone, Copy, Debug)]
 pub enum Action {
     Move(isize),
     Page(isize),
@@ -268,6 +276,10 @@ pub enum Action {
     RawPager,
     Attachments,
     OpenAttachment,
+    PreviewAttachment {
+        format: AttachmentFormat,
+        target: Mode,
+    },
     ShowLinks,
     OpenLink,
     Reindex,
@@ -323,6 +335,7 @@ pub struct View {
 
 #[derive(Clone, Copy, Debug)]
 pub enum Condition {
+    AttachmentMime(&'static str),
     WritableFolder(Folder),
     HasDraft,
     LoadingMailbox,

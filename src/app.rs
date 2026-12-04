@@ -13,9 +13,9 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use carta_codegen::{
-    Action, ClickTarget, Condition, Content, DraftSource, Folder, Key, MessageField, Mode,
-    MousePane, PromptId, PromptInitial, ReadingLayout, SenderRule, TextInput, ThreadField,
-    WheelTarget,
+    Action, AttachmentFormat, ClickTarget, Condition, Content, DraftSource, Folder, Key,
+    MessageField, Mode, MousePane, PromptId, PromptInitial, ReadingLayout, SenderRule, TextInput,
+    ThreadField, WheelTarget,
 };
 use iocraft::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use smol::channel::{self, Receiver, Sender};
@@ -66,6 +66,12 @@ enum ReadRequest {
         id: String,
         files: Vec<PathBuf>,
     },
+    Preview {
+        view: Mailbox,
+        message: String,
+        part: usize,
+        format: AttachmentFormat,
+    },
 }
 
 struct PendingThread {
@@ -89,6 +95,7 @@ impl PendingThread {
 enum ReadTarget {
     Thread(PendingThread),
     Message { position: usize, id: String },
+    Preview(Mode),
 }
 
 struct PendingRead {
@@ -107,6 +114,12 @@ pub enum ReaderResult {
         message: Message,
         cleaned: Option<String>,
     },
+    Preview(String),
+}
+
+struct AttachmentPreview {
+    text: String,
+    wrapped: RefCell<Option<terminal::WrappedText>>,
 }
 
 enum MailWrite {
@@ -221,6 +234,7 @@ pub struct App {
     decoded_messages: BTreeMap<usize, Option<String>>,
     attachments: Vec<Attachment>,
     attachment: usize,
+    attachment_preview: Option<AttachmentPreview>,
     links: Vec<String>,
     link: usize,
     preview_dirs: Vec<tempfile::TempDir>,
@@ -271,6 +285,23 @@ impl App {
                     let message = read_body(&backend, &reader_config, &view, &id, &files)?;
                     let cleaned = terminal::clean_body(&message.body);
                     Ok(ReaderResult::Body { message, cleaned })
+                }
+                ReadRequest::Preview {
+                    view,
+                    message,
+                    part,
+                    format,
+                } => {
+                    let text = read_attachment_preview(
+                        &backend,
+                        &reader_config,
+                        &view,
+                        &message,
+                        part,
+                        format,
+                    )
+                    .context("Could not preview calendar invitation")?;
+                    Ok(ReaderResult::Preview(text))
                 }
             }
         });
@@ -350,6 +381,7 @@ impl App {
             decoded_messages: BTreeMap::new(),
             attachments: Vec::new(),
             attachment: 0,
+            attachment_preview: None,
             links: Vec::new(),
             link: 0,
             preview_dirs: Vec::new(),
@@ -487,6 +519,17 @@ impl App {
                 self.install_message(&mut pending.target, message, cleaned)?;
                 Ok(true)
             }
+            ReaderResult::Preview(text) => {
+                let ReadTarget::Preview(mode) = pending.target else {
+                    anyhow::bail!("received an attachment preview for a message request");
+                };
+                self.attachment_preview = Some(AttachmentPreview {
+                    text,
+                    wrapped: RefCell::new(None),
+                });
+                self.enter(mode)?;
+                Ok(true)
+            }
         });
         if matches!(install, Ok(false)) {
             self.pending_read = Some(pending);
@@ -555,6 +598,7 @@ impl App {
                 self.decoded_messages.insert(*position, cleaned);
                 self.select_message(*position);
             }
+            ReadTarget::Preview(_) => anyhow::bail!("received a message for an attachment request"),
         }
         Ok(())
     }
@@ -687,6 +731,9 @@ impl App {
                 }
                 Some(ClickTarget::Selection) => {
                     let content = generated::screen(self.mode).1;
+                    if content == Content::Attachments {
+                        self.cancel_read();
+                    }
                     let target = match content {
                         Content::Mailboxes | Content::Destinations => &mut self.chooser,
                         Content::Links => &mut self.link,
@@ -790,7 +837,7 @@ impl App {
             Action::Move(_) | Action::Page(_) | Action::First | Action::Last
         ) && matches!(
             generated::screen(self.mode).1,
-            Content::Message | Content::Draft
+            Content::Message | Content::Preview | Content::Draft
         );
         if self.pending_write.is_some() {
             if matches!(action, Action::CancelLoad) {
@@ -811,12 +858,24 @@ impl App {
             }
         }
         if self.pending_read.is_some() && !scrolls_body {
+            let attachment_pending = matches!(self.pending_target(), Some(ReadTarget::Preview(_)));
             match action {
                 Action::CancelLoad
                 | Action::OpenThread { .. }
                 | Action::Message(_)
                 | Action::Sidebar
                 | Action::CycleReadingLayout => {}
+                Action::PreviewAttachment { .. } if attachment_pending => {}
+                Action::Move(_)
+                | Action::Page(_)
+                | Action::First
+                | Action::Last
+                | Action::OpenAttachment
+                | Action::Prompt(PromptId::SaveAttachment)
+                    if attachment_pending =>
+                {
+                    self.cancel_read();
+                }
                 Action::Back => {
                     if self.cancel_read() {
                         return Ok(());
@@ -986,6 +1045,9 @@ impl App {
                 self.preview_dirs.push(directory);
                 self.external = Some(External::OpenPath(path));
             }
+            Action::PreviewAttachment { format, target } => {
+                self.preview_attachment(format, target)?
+            }
             Action::ShowLinks => {
                 let message = self.target_message()?;
                 let duplicate = self.message_file(&message)?.map(|(index, _)| index);
@@ -1017,8 +1079,15 @@ impl App {
             }
             Action::CancelLoad => {
                 if self.pending_read.is_some() {
+                    let is_attachment =
+                        matches!(self.pending_target(), Some(ReadTarget::Preview(_)));
                     self.cancel_read();
-                    self.status = "Message load cancelled".into();
+                    self.status = if is_attachment {
+                        "Calendar preview cancelled"
+                    } else {
+                        "Message load cancelled"
+                    }
+                    .into();
                 } else {
                     self.loader.cancel();
                     self.pending = None;
@@ -1407,15 +1476,35 @@ impl App {
             .attachments
             .get(self.attachment)
             .context("no attachment selected")?;
-        let copy = self.message_file(message)?;
         Ok((
             safe_basename(&attached.name),
-            self.backend.attachment(
+            read_attachment(
+                &self.backend,
+                &self.config,
+                &self.mailboxes[self.mailbox],
                 &message.id,
-                copy.as_ref().map(|(index, path)| (*index, path.as_path())),
                 attached.part,
             )?,
         ))
+    }
+
+    fn preview_attachment(&mut self, format: AttachmentFormat, target: Mode) -> Result<()> {
+        let attached = self
+            .attachments
+            .get(self.attachment)
+            .context("no attachment selected")?;
+        let ticket = self.reader.request(ReadRequest::Preview {
+            view: self.mailboxes[self.mailbox].clone(),
+            message: self.current_message()?.id.clone(),
+            part: attached.part,
+            format,
+        })?;
+        self.continuations.clear();
+        self.pending_read = Some(PendingRead {
+            ticket,
+            target: ReadTarget::Preview(target),
+        });
+        Ok(())
     }
 
     pub(crate) fn matches(&self, condition: Condition) -> bool {
@@ -1432,6 +1521,10 @@ impl App {
             Condition::SplitReader => {
                 self.mode == Mode::Pager && self.frame_shell().split.is_some()
             }
+            Condition::AttachmentMime(mime) => self
+                .attachments
+                .get(self.attachment)
+                .is_some_and(|part| part.kind.eq_ignore_ascii_case(mime)),
         }
     }
 
@@ -1525,7 +1618,7 @@ impl App {
                 (&preview.messages, preview.selected, true)
             }
             Some(ReadTarget::Message { position, .. }) => (&self.messages, *position, false),
-            None => (&self.messages, self.message, false),
+            Some(ReadTarget::Preview(_)) | None => (&self.messages, self.message, false),
         };
         let position = from
             .checked_add_signed(step)
@@ -1607,15 +1700,21 @@ impl App {
             return Ok(());
         };
         let from = std::mem::replace(&mut self.mode, previous);
+        if generated::screen(from).1 == Content::Preview {
+            self.attachment_preview = None;
+        }
         self.scroll = 0;
         generated::go_back(self, from, previous)
     }
 
     fn move_cursor(&mut self, by: isize) {
         let content = generated::screen(self.mode).1;
-        if content == Content::Message {
+        if matches!(content, Content::Message | Content::Preview) {
             self.scroll_message(by);
             return;
+        }
+        if content == Content::Attachments {
+            self.cancel_read();
         }
         if content == Content::Threads {
             self.thread_scroll = None;
@@ -1998,6 +2097,7 @@ impl App {
                 (&preview.messages, preview.selected)
             }
             Some(ReadTarget::Message { position, .. }) => (&self.messages, *position),
+            Some(ReadTarget::Preview(_)) => return Vec::new(),
             None => (&self.messages, self.message),
         };
         let Some(message) = messages.get(position) else {
@@ -2038,16 +2138,28 @@ impl App {
     }
 
     fn wrapped_body<T>(&self, width: u16, needed: usize, read: impl FnOnce(&[String]) -> T) -> T {
-        let Some(text) = self.raw_pager.as_deref().or_else(|| {
-            let message = self.messages.get(self.message)?;
-            let cleaned = self.decoded_messages.get(&self.message)?.as_deref();
-            Some(cleaned.unwrap_or(&message.body))
-        }) else {
+        let reader_text = if generated::screen(self.mode).1 == Content::Preview {
+            self.attachment_preview
+                .as_ref()
+                .map(|preview| (preview.text.as_str(), &preview.wrapped, false))
+        } else if let Some(text) = &self.raw_pager {
+            Some((text.as_str(), &self.wrapped_message, true))
+        } else {
+            self.current_message().ok().and_then(|message| {
+                let cleaned = self.decoded_messages.get(&self.message)?.as_deref();
+                Some((
+                    cleaned.unwrap_or(&message.body),
+                    &self.wrapped_message,
+                    false,
+                ))
+            })
+        };
+        let Some((text, cache, raw)) = reader_text else {
             return read(&[]);
         };
-        let mut cache = self.wrapped_message.borrow_mut();
+        let mut cache = cache.borrow_mut();
         if cache.as_ref().is_none_or(|body| body.width() != width) {
-            *cache = Some(if self.raw_pager.is_some() {
+            *cache = Some(if raw {
                 terminal::WrappedText::raw(width)
             } else {
                 terminal::WrappedText::new(width)
@@ -2308,7 +2420,8 @@ impl App {
     pub fn frame(&self) -> Frame {
         let mut frame = self.frame_shell();
         let content = generated::screen(self.mode).1;
-        if content == Content::Message {
+        let has_reading_body = matches!(content, Content::Message | Content::Preview);
+        if has_reading_body {
             let (width, height) = self.message_size(&frame);
             let visible = self.visible_message(width, height);
             if let Some(split) = &mut frame.split {
@@ -2333,7 +2446,7 @@ impl App {
                 .displayed_thread()
                 .checked_sub(start)
                 .filter(|&index| index < frame.lines.len());
-        } else if content != Content::Message {
+        } else if !has_reading_body {
             let (lines, selected) = match content {
                 Content::Destinations | Content::Mailboxes => (
                     self.chooser_mailboxes(content == Content::Destinations)
@@ -2368,7 +2481,11 @@ impl App {
             notice.clone()
         } else if self.pending_read.is_some() {
             if self.status.is_empty() {
-                "Loading message… · Esc cancels".into()
+                if matches!(self.pending_target(), Some(ReadTarget::Preview(_))) {
+                    "Loading calendar invitation… · Esc cancels".into()
+                } else {
+                    "Loading message… · Esc cancels".into()
+                }
             } else {
                 self.status.clone()
             }
@@ -2422,6 +2539,7 @@ fn waits_for_read_mark(action: Action) -> bool {
             action,
             Action::Attachments
                 | Action::OpenAttachment
+                | Action::PreviewAttachment { .. }
                 | Action::ShowLinks
                 | Action::RawPager
                 | Action::OpenBrowser
@@ -2509,6 +2627,35 @@ fn read_thread_headers(backend: &Backend, request: ThreadRequest) -> Result<Thre
         .position(|message| message.tags.iter().any(|tag| tag == request.prefer_tag))
         .unwrap_or(messages.len() - 1);
     Ok(ThreadHeaders { messages, selected })
+}
+
+fn read_attachment(
+    backend: &Backend,
+    config: &Config,
+    view: &Mailbox,
+    id: &str,
+    part: usize,
+) -> Result<Vec<u8>> {
+    let copy = message_file(backend, config, view, id)?;
+    backend.attachment(
+        id,
+        copy.as_ref().map(|(index, path)| (*index, path.as_path())),
+        part,
+    )
+}
+
+fn read_attachment_preview(
+    backend: &Backend,
+    config: &Config,
+    view: &Mailbox,
+    id: &str,
+    part: usize,
+    format: AttachmentFormat,
+) -> Result<String> {
+    let bytes = read_attachment(backend, config, view, id, part)?;
+    match format {
+        AttachmentFormat::Calendar => crate::calendar::preview(&bytes),
+    }
 }
 
 fn read_body(

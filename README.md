@@ -17,6 +17,7 @@ python3 tests/terminal_smoke.py target/debug/carta \
   --exercise-responsive-load --exercise-background-read-mark \
   --exercise-streaming-mailbox --exercise-neomutt-drafts --exercise-responsive-reader
 python3 -B tests/reader_preview_smoke.py target/debug/carta
+python3 -B tests/calendar_preview_smoke.py target/debug/carta
 ```
 
 The terminal tests use disposable Maildirs. The Rust backend tests use the
@@ -90,6 +91,10 @@ scroll the message. In full-screen mode, `j` and `k` also scroll the body.
 The selection changes immediately and the reader shows headers as soon as they
 arrive. You can use `n` and `p` while the body is loading. Escape returns to
 the previous loaded message or the index if you just opened the reader.
+
+Press `v` in the reader and open a calendar attachment with Enter to view the
+event, time zone, organizer, and description in Carta. In the attachment list,
+`s` saves the original file and `O` opens it in your system viewer.
 
 With writes enabled, `e`, `#`, and `!` stage archive, trash, and spam review.
 Archive and trash marks name a physical Inbox. If a message appears in two

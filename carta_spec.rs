@@ -1,7 +1,7 @@
 use carta_codegen::{
-    Action as A, Alternative, BackRule, Binding, Condition, Content, DraftSource, Folder, Key,
-    Mode, Program, Prompt, PromptAccept, PromptId, PromptInitial, Screen, SenderRule, TagBadge,
-    TextInput, View,
+    Action as A, Alternative, AttachmentFormat, BackRule, Binding, Condition, Content, DraftSource,
+    Folder, Key, Mode, Program, Prompt, PromptAccept, PromptId, PromptInitial, Screen, SenderRule,
+    TagBadge, TextInput, View,
 };
 use carta_codegen::{
     ClickTarget, MessageColumn, MessageField, MousePane, PointerRule, ReadingLayout, ThreadColumn,
@@ -13,6 +13,7 @@ const INDEX: &[Mode] = &[Mode::Index];
 const PAGER: &[Mode] = &[Mode::Pager];
 const FILE_TO: &[Mode] = &[Mode::FileTo];
 const ATTACHMENTS: &[Mode] = &[Mode::Attachments];
+const PREVIEW: &[Mode] = &[Mode::Preview];
 const LINKS: &[Mode] = &[Mode::Links];
 const COMPOSE: &[Mode] = &[Mode::Compose];
 const VIEWS_SCREEN: &[Mode] = &[Mode::Views];
@@ -129,7 +130,7 @@ const POINTERS: &[PointerRule] = &[
         wheel: Some(WheelTarget::Primary),
     },
     PointerRule {
-        modes: &[Mode::Compose, Mode::Help],
+        modes: &[Mode::Compose, Mode::Help, Mode::Preview],
         pane: MousePane::Primary,
         click: None,
         then: &[],
@@ -190,6 +191,11 @@ pub const SCREENS: &[Screen] = &[
         Mode::Attachments,
         "Carta · Attachments",
         Content::Attachments,
+    ),
+    screen(
+        Mode::Preview,
+        "Carta · Calendar invitation",
+        Content::Preview,
     ),
     screen(Mode::Links, "Carta · Links", Content::Links),
     Screen {
@@ -404,6 +410,19 @@ const fn browse_or_scroll(
     }
 }
 
+const fn open_attachment(keys: &'static [Key]) -> Binding {
+    Binding {
+        alternative: Some(Alternative {
+            when: Condition::AttachmentMime("text/calendar"),
+            actions: &[A::PreviewAttachment {
+                format: AttachmentFormat::Calendar,
+                target: Mode::Preview,
+            }],
+        }),
+        ..binding(ATTACHMENTS, keys, &[A::OpenAttachment], "Open attachment")
+    }
+}
+
 pub const BINDINGS: &[Binding] = &[
     open_message(&[C('o')]),
     open_message(&[Key::Enter]),
@@ -435,6 +454,7 @@ pub const BINDINGS: &[Binding] = &[
             Mode::Pager,
             Mode::Compose,
             Mode::Attachments,
+            Mode::Preview,
             Mode::Links,
             Mode::FileTo,
             Mode::Views,
@@ -457,6 +477,7 @@ pub const BINDINGS: &[Binding] = &[
             Mode::Pager,
             Mode::Compose,
             Mode::Attachments,
+            Mode::Preview,
             Mode::Links,
             Mode::FileTo,
             Mode::Views,
@@ -704,17 +725,13 @@ pub const BINDINGS: &[Binding] = &[
         &[A::Move(-1)],
         "Previous attachment",
     ),
+    open_attachment(&[C('o')]),
+    open_attachment(&[Key::Enter]),
     binding(
         ATTACHMENTS,
-        &[C('o')],
+        &[C('O')],
         &[A::OpenAttachment],
-        "Open attachment",
-    ),
-    binding(
-        ATTACHMENTS,
-        &[Key::Enter],
-        &[A::OpenAttachment],
-        "Open attachment",
+        "Open in system viewer",
     ),
     binding(
         ATTACHMENTS,
@@ -722,6 +739,16 @@ pub const BINDINGS: &[Binding] = &[
         &[A::Prompt(PromptId::SaveAttachment)],
         "Save attachment",
     ),
+    binding(PREVIEW, &[C('j')], &[A::Move(1)], "Scroll down"),
+    binding(PREVIEW, &[C('k')], &[A::Move(-1)], "Scroll up"),
+    binding(PREVIEW, &[Key::Down], &[A::Move(1)], "Scroll down"),
+    binding(PREVIEW, &[Key::Up], &[A::Move(-1)], "Scroll up"),
+    binding(PREVIEW, &[Key::PageDown], &[A::Page(1)], "Next page"),
+    binding(PREVIEW, &[Key::PageUp], &[A::Page(-1)], "Previous page"),
+    binding(PREVIEW, &[C('g'), C('g')], &[A::First], "First"),
+    binding(PREVIEW, &[C('G')], &[A::Last], "Last"),
+    binding(PREVIEW, &[Key::Home], &[A::First], "First"),
+    binding(PREVIEW, &[Key::End], &[A::Last], "Last"),
     binding(
         MAIL,
         &[C('g'), C('G')],
