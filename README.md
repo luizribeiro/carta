@@ -18,6 +18,7 @@ python3 tests/terminal_smoke.py target/debug/carta \
   --exercise-streaming-mailbox --exercise-neomutt-drafts --exercise-responsive-reader
 python3 -B tests/reader_preview_smoke.py target/debug/carta
 python3 -B tests/message_lists_smoke.py target/debug/carta
+python3 -B tests/raw_browser_smoke.py target/debug/carta
 python3 -B tests/calendar_preview_smoke.py target/debug/carta
 python3 -B tests/attachment_io_smoke.py target/debug/carta
 python3 -B tests/filing_smoke.py target/debug/carta
@@ -91,7 +92,10 @@ while you scroll. Escape cancels an active folder or message read.
 
 In the index or pager, `L` finds links in the background. In the pager, `n` and
 `p` move within the thread, the backtick toggles full-screen raw source, and `q`
-returns to the index. `--query` opens a one-off Notmuch query. Carta reads
+returns to the index. `O` opens the message with your configured browser command.
+Carta loads the source for both actions in the background. Escape cancels the load.
+
+`--query` opens a one-off Notmuch query. Carta reads
 `$XDG_CONFIG_HOME/carta/config.toml` by default, with `~/.config/carta/config.toml`
 as the fallback.
 

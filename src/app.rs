@@ -80,7 +80,17 @@ enum ReadRequest {
         selection: MailSelection,
     },
     Draft(DraftRequest),
+    RawPager {
+        input: RawInput,
+        viewport: (u16, u16),
+    },
+    Browser(RawSource),
     DiscoverFolders,
+}
+
+enum RawInput {
+    Read(RawSource),
+    Rewrap(String),
 }
 
 struct RawSource {
@@ -210,6 +220,8 @@ enum ReadTarget {
     FilingSources,
     Folders,
     Draft,
+    RawPager,
+    Browser,
 }
 
 struct PendingRead {
@@ -262,6 +274,12 @@ pub enum ReaderResult {
     },
     Folders(Vec<String>),
     Draft(Box<DraftSession>),
+    RawPager {
+        text: String,
+        wrapped: terminal::WrappedText,
+        height: u16,
+    },
+    Browser(Vec<u8>),
 }
 
 struct AttachmentPreview {
@@ -479,7 +497,6 @@ type Continuation = fn(&mut App) -> Result<()>;
 
 pub struct App {
     config: Arc<Config>,
-    backend: Backend,
     loader: Loader<String, Vec<Row>>,
     reader: Loader<ReadRequest, ReaderResult>,
     writes: Sender<MailWrite>,
@@ -574,14 +591,9 @@ impl App {
                         }
                         MessageInput::Rewrap { message, cleaned } => (message, cleaned),
                     };
-                    let mut wrapped = terminal::WrappedText::new(width);
                     let text = cleaned.as_deref().unwrap_or(&message.body);
-                    for row in 1..=usize::from(height) {
-                        ensure!(!cancel.is_cancelled(), "cancelled");
-                        if wrapped.through(text, row).len() < row {
-                            break;
-                        }
-                    }
+                    let wrapped =
+                        prepare_viewport(terminal::WrappedText::new(width), text, height, &cancel)?;
                     Ok(ReaderResult::Body {
                         message,
                         cleaned,
@@ -630,6 +642,35 @@ impl App {
                         .map(Box::new)
                         .map(ReaderResult::Draft)
                 }
+                ReadRequest::RawPager {
+                    input,
+                    viewport: (width, height),
+                } => {
+                    let text = match input {
+                        RawInput::Read(source) => {
+                            let bytes = source.read(&backend, &reader_config)?;
+                            ensure!(!cancel.is_cancelled(), "cancelled");
+                            String::from_utf8(bytes).unwrap_or_else(|error| {
+                                String::from_utf8_lossy(error.as_bytes()).into_owned()
+                            })
+                        }
+                        RawInput::Rewrap(text) => text,
+                    };
+                    let wrapped = prepare_viewport(
+                        terminal::WrappedText::raw(width),
+                        &text,
+                        height,
+                        &cancel,
+                    )?;
+                    Ok(ReaderResult::RawPager {
+                        text,
+                        wrapped,
+                        height,
+                    })
+                }
+                ReadRequest::Browser(source) => source
+                    .read(&backend, &reader_config)
+                    .map(ReaderResult::Browser),
                 ReadRequest::DiscoverFolders => Ok(ReaderResult::Folders(discover())),
             }
         });
@@ -717,7 +758,6 @@ impl App {
         };
         let mut app = Self {
             config,
-            backend,
             loader,
             reader,
             writes,
@@ -984,6 +1024,39 @@ impl App {
                 self.draft = Some(*draft);
                 Ok(true)
             }
+            ReaderResult::RawPager {
+                text,
+                wrapped,
+                height,
+            } => {
+                ensure!(
+                    matches!(pending.target, ReadTarget::RawPager),
+                    "received unexpected raw message"
+                );
+                let viewport = self.raw_viewport();
+                if viewport.0 != wrapped.width() || viewport.1 > height {
+                    pending.ticket = self.reader.request(ReadRequest::RawPager {
+                        input: RawInput::Rewrap(text),
+                        viewport,
+                    })?;
+                    return Ok(false);
+                }
+                self.raw_pager = Some(text);
+                *self.wrapped_message.get_mut() = Some(wrapped);
+                self.scroll = 0;
+                Ok(true)
+            }
+            ReaderResult::Browser(bytes) => {
+                ensure!(
+                    matches!(pending.target, ReadTarget::Browser),
+                    "received unexpected browser message"
+                );
+                self.external = Some(External::Browser(
+                    self.config.browser_command.clone(),
+                    bytes,
+                ));
+                Ok(true)
+            }
         });
         if matches!(install, Ok(false)) {
             self.pending_read = Some(pending);
@@ -1058,6 +1131,8 @@ impl App {
             | ReadTarget::List(_)
             | ReadTarget::FilingSources
             | ReadTarget::Draft
+            | ReadTarget::RawPager
+            | ReadTarget::Browser
             | ReadTarget::Folders => {
                 anyhow::bail!("received a body for a different reader request")
             }
@@ -1385,6 +1460,13 @@ impl App {
             Content::Message | Content::Preview | Content::Draft
         );
         if self.pending_write.is_some() {
+            if matches!(action, Action::RawPager)
+                && matches!(self.pending_write, Some(Action::RawPager))
+            {
+                self.cancel_pending_write();
+                self.status = "Raw message load cancelled".into();
+                return Ok(());
+            }
             if matches!(action, Action::CancelLoad) {
                 self.cancel_pending_write();
                 self.status = "Queued operation cancelled".into();
@@ -1419,6 +1501,11 @@ impl App {
                     if matches!(self.pending_target(), Some(ReadTarget::List(_))) => {}
                 Action::PrepareDraft { .. }
                     if matches!(self.pending_target(), Some(ReadTarget::Draft)) => {}
+                Action::RawPager | Action::OpenBrowser
+                    if matches!(
+                        self.pending_target(),
+                        Some(ReadTarget::RawPager | ReadTarget::Browser)
+                    ) => {}
                 Action::ChooseDestination
                     if matches!(self.pending_target(), Some(ReadTarget::FilingSources)) =>
                 {
@@ -1597,13 +1684,18 @@ impl App {
             Action::OpenAttachment => {
                 let (source, attachment) = self.selected_attachment()?;
                 let output = AttachmentOutput::Viewer(safe_basename(&attachment.name));
-                self.request_attachment(source, output, ReadTarget::OpenAttachment)?;
+                self.request_read(
+                    ReadRequest::Attachment { source, output },
+                    ReadTarget::OpenAttachment,
+                )?;
             }
             Action::PreviewAttachment { format, target } => {
                 let (source, _) = self.selected_attachment()?;
-                self.request_attachment(
-                    source,
-                    AttachmentOutput::Preview(format),
+                self.request_read(
+                    ReadRequest::Attachment {
+                        source,
+                        output: AttachmentOutput::Preview(format),
+                    },
                     ReadTarget::Preview(target),
                 )?;
             }
@@ -1612,20 +1704,7 @@ impl App {
                 let link = self.links.get(self.link).context("no link selected")?;
                 self.external = Some(External::OpenUrl(link.clone()));
             }
-            Action::RawPager => {
-                self.raw_pager = if self.raw_pager.is_some() {
-                    None
-                } else {
-                    Some(
-                        String::from_utf8_lossy(
-                            &self.raw_source()?.read(&self.backend, &self.config)?,
-                        )
-                        .into_owned(),
-                    )
-                };
-                self.wrapped_message.get_mut().take();
-                self.scroll = 0;
-            }
+            Action::RawPager => self.toggle_raw_pager()?,
             Action::Reindex => {
                 self.start_maintenance(Maintenance::Reindex, None)?;
             }
@@ -1636,6 +1715,8 @@ impl App {
                         Some(ReadTarget::Preview(_)) => "Calendar preview cancelled",
                         Some(ReadTarget::OpenAttachment) => "Attachment open cancelled",
                         Some(ReadTarget::Draft) => "Draft preparation cancelled",
+                        Some(ReadTarget::RawPager) => "Raw message load cancelled",
+                        Some(ReadTarget::Browser) => "Browser open cancelled",
                         Some(ReadTarget::FilingSources) => "Filing preparation cancelled",
                         Some(ReadTarget::Folders) => "Mailbox discovery cancelled",
                         _ => "Message load cancelled",
@@ -1668,12 +1749,15 @@ impl App {
                 self.start_draft_write(DraftWrite::Send(sent_copy), success)?
             }
             Action::OpenBrowser => {
-                let raw = self.raw_source()?.read(&self.backend, &self.config)?;
                 ensure!(
                     !self.config.browser_command.is_empty(),
                     "configure browser_command for raw message viewing"
                 );
-                self.external = Some(External::Browser(self.config.browser_command.clone(), raw));
+                let source = self.raw_source()?;
+                if matches!(source.message, MessageSource::Thread(_)) {
+                    self.cancel_pending_limit();
+                }
+                self.request_read(ReadRequest::Browser(source), ReadTarget::Browser)?;
             }
         }
         Ok(())
@@ -2043,6 +2127,27 @@ impl App {
         })
     }
 
+    fn toggle_raw_pager(&mut self) -> Result<()> {
+        if self.raw_pager.take().is_some() {
+            self.cancel_read();
+            self.wrapped_message.get_mut().take();
+            self.scroll = 0;
+        } else if matches!(self.pending_target(), Some(ReadTarget::RawPager)) {
+            self.cancel_read();
+            self.status = "Raw message load cancelled".into();
+        } else {
+            let input = RawInput::Read(self.raw_source()?);
+            self.request_read(
+                ReadRequest::RawPager {
+                    input,
+                    viewport: self.raw_viewport(),
+                },
+                ReadTarget::RawPager,
+            )?;
+        }
+        Ok(())
+    }
+
     fn selected_attachment(&self) -> Result<(AttachmentSource, &Attachment)> {
         let attached = self
             .attachments
@@ -2058,15 +2163,8 @@ impl App {
         ))
     }
 
-    fn request_attachment(
-        &mut self,
-        source: AttachmentSource,
-        output: AttachmentOutput,
-        target: ReadTarget,
-    ) -> Result<()> {
-        let ticket = self
-            .reader
-            .request(ReadRequest::Attachment { source, output })?;
+    fn request_read(&mut self, request: ReadRequest, target: ReadTarget) -> Result<()> {
+        let ticket = self.reader.request(request)?;
         if self.pending_read.is_some() {
             self.continuations.clear();
         }
@@ -2084,16 +2182,14 @@ impl App {
             }
             source
         };
-        let ticket = self.reader.request(ReadRequest::List {
-            view: self.mailboxes[self.mailbox].clone(),
-            source,
-            kind,
-        })?;
-        if self.pending_read.is_some() {
-            self.continuations.clear();
-        }
-        self.pending_read = Some(PendingRead::new(ticket, ReadTarget::List(kind)));
-        Ok(())
+        self.request_read(
+            ReadRequest::List {
+                view: self.mailboxes[self.mailbox].clone(),
+                source,
+                kind,
+            },
+            ReadTarget::List(kind),
+        )
     }
 
     fn message_source(&self) -> Result<MessageSource> {
@@ -2257,6 +2353,13 @@ impl App {
             |split| self.split_size(&split).0,
         );
         (width, self.height)
+    }
+
+    fn raw_viewport(&self) -> (u16, u16) {
+        (
+            terminal::content_width(self.width, self.sidebar) as u16,
+            self.height,
+        )
     }
 
     fn enter(&mut self, mode: Mode) -> Result<()> {
@@ -2604,17 +2707,15 @@ impl App {
                 thread,
             })
         };
-        let ticket = self.reader.request(ReadRequest::Draft(DraftRequest {
-            view,
-            message,
-            source,
-            senders,
-        }))?;
-        if self.pending_read.is_some() {
-            self.continuations.clear();
-        }
-        self.pending_read = Some(PendingRead::new(ticket, ReadTarget::Draft));
-        Ok(())
+        self.request_read(
+            ReadRequest::Draft(DraftRequest {
+                view,
+                message,
+                source,
+                senders,
+            }),
+            ReadTarget::Draft,
+        )
     }
 
     fn edit(&mut self) -> Result<()> {
@@ -3057,6 +3158,8 @@ impl App {
                     Some(ReadTarget::Preview(_)) => "Loading calendar invitation… · Esc cancels",
                     Some(ReadTarget::OpenAttachment) => "Opening attachment… · Esc cancels",
                     Some(ReadTarget::Draft) => "Preparing draft… · Esc cancels",
+                    Some(ReadTarget::RawPager) => "Loading raw message… · Esc cancels",
+                    Some(ReadTarget::Browser) => "Preparing message for browser… · Esc cancels",
                     Some(ReadTarget::FilingSources) => "Preparing messages to move… · Esc cancels",
                     Some(ReadTarget::Folders) => "Searching for mailboxes… · Esc cancels",
                     _ => "Loading message… · Esc cancels",
@@ -3346,6 +3449,21 @@ mod tests {
         assert_eq!(fs::read_dir(root.path().join("Drafts/cur"))?.count(), 1);
         Ok(())
     }
+}
+
+fn prepare_viewport(
+    mut wrapped: terminal::WrappedText,
+    text: &str,
+    height: u16,
+    cancel: &Cancellation,
+) -> Result<terminal::WrappedText> {
+    for row in 1..=usize::from(height) {
+        ensure!(!cancel.is_cancelled(), "cancelled");
+        if wrapped.through(text, row).len() < row {
+            break;
+        }
+    }
+    Ok(wrapped)
 }
 
 fn select_sender(
