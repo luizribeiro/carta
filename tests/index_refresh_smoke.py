@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise explicit reindexing and draft indexing in a PTY."""
+"""Exercise explicit reindexing, draft indexing, and mailbox discovery in a PTY."""
 
 import argparse
 from email import policy
@@ -18,11 +18,19 @@ from terminal_smoke import (
     ENTER_SCREEN,
     FIRST_BODY,
     LEAVE_SCREEN,
+    SECOND_BODY,
+    THREAD_SUBJECT,
     create_fixture,
+    create_maildir,
     expect_count,
     expect_editor_return,
     notmuch_calls,
+    open_thread,
+    return_to_index,
     smoke,
+    wait_notmuch_call,
+    watch_for_late_results,
+    watch_notmuch,
     write_message,
 )
 
@@ -223,6 +231,51 @@ def exercise_draft(terminal, work, env, log, *, fail):
     quit_fullscreen(terminal, started)
 
 
+def exercise_folder_discovery(terminal, open_key, work, log, query):
+    folder = "New Research"
+    terminal.expect(ENTER_SCREEN, INBOX, THREAD_SUBJECT)
+    terminal.send("j")
+    open_thread(terminal, open_key)
+
+    calls = len(notmuch_calls(log))
+    started = len(terminal.output)
+    terminal.send("n")
+    try:
+        terminal.expect("Message 2/2", "Loading body…", after=started, timeout=3)
+        wait_notmuch_call(log, "show", query, calls)
+        create_maildir(work / "mail" / folder)
+        terminal.send("gf")
+        terminal.expect("Carta · Mailboxes", folder, after=started, timeout=3)
+    finally:
+        (work / "release-body").touch()
+
+    watch_for_late_results(terminal, time.monotonic() + 1)
+    if SECOND_BODY.encode() in terminal.output[started:]:
+        raise AssertionError("The previous reader result painted over the folder chooser")
+    start = len(terminal.output)
+    terminal.resize(114, 27)
+    terminal.expect("Carta · Mailboxes", folder, after=start)
+    start = len(terminal.output)
+    terminal.send("/")
+    terminal.expect("Filter mailboxes", after=start)
+    terminal.send(f"{folder}\r")
+    start = len(terminal.output)
+    terminal.send("\r")
+    terminal.expect(f"Carta · {folder} · 0 threads", after=start)
+
+    start = len(terminal.output)
+    terminal.send("gi")
+    terminal.expect(INBOX, after=start)
+    terminal.send("j")
+    open_thread(terminal, open_key)
+    start = len(terminal.output)
+    terminal.send("n")
+    terminal.expect("Message 2/2", SECOND_BODY, after=start)
+    return_to_index(terminal)
+    verify_write_order(log, [])
+    quit_fullscreen(terminal, started)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path, help="path to the cargo-built Carta binary")
@@ -254,7 +307,17 @@ def main():
             ),
             writable=True,
         )
-    print("Carta background reindex PTY smoke tests passed")
+    with tempfile.TemporaryDirectory(prefix="carta-smoke-folder-discovery-") as directory:
+        work = Path(directory)
+        profile, env = create_fixture(work)
+        query = 'id:"second@example.test"'
+        launch_env, log = watch_notmuch(work, env, hold_body=query)
+        smoke(
+            binary, work, profile, launch_env,
+            lambda terminal: exercise_folder_discovery(terminal, args.open_key, work, log, query),
+            writable=False,
+        )
+    print("Carta background reindex and folder discovery PTY smoke tests passed")
 
 
 if __name__ == "__main__":

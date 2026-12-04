@@ -290,6 +290,7 @@ pub enum Action {
         routes: &'static [(&'static str, Folder)],
         idle_view: &'static str,
     },
+    DiscoverFolders,
     ChooseDestination,
     PrepareChooser {
         select_current: bool,

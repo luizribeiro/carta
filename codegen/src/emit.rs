@@ -959,6 +959,17 @@ mod tests {
     }
 
     #[test]
+    fn generates_the_chooser_continuation_after_discovery() {
+        let binding = Binding {
+            actions: &[Action::DiscoverFolders, Action::Screen(Mode::Views)],
+            ..FIRST
+        };
+        let source = generate(&fixture(&screens(), &prompts(), &[binding])).unwrap();
+        assert!(source.contains("app.act(Action::DiscoverFolders)?"));
+        assert!(source.contains("app.after(|app| app.act(Action::Screen(Mode::Views)))"));
+    }
+
+    #[test]
     fn generates_the_optional_mode_to_skip_after_filing() {
         let binding = Binding {
             modes: &[Mode::FileTo],

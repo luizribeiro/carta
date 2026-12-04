@@ -72,8 +72,8 @@ cargo run --locked -- --config /path/to/carta.toml --read-only
 
 Press `?` in any screen for commands. In the index, `j` and `k` select a thread,
 `o` opens it, `/` limits the current view with a Notmuch query, and `gf` opens the
-mailbox picker. Use `/` in a mailbox picker to filter folder names, including
-Maildirs discovered under the configured mail root. The reader opens below the
+mailbox picker after searching for folders in the background. Use `/` in the
+picker to filter configured and discovered Maildirs. The reader opens below the
 index on narrower terminals and beside it on wider terminals. Press `P` to cycle
 through adaptive, right, bottom, and full-screen layouts. Click a thread to open
 it and use the wheel over either pane to scroll it. `b` toggles the mailbox
@@ -109,8 +109,9 @@ mail writes are available again after reindexing. Carta returns to Inbox after
 an idle sync or refreshes the view you continued using. `$` runs just the
 Notmuch reindex in the background and refreshes the view you are reading.
 Use `l` to choose a folder for the selected copy. Press Enter to move it in the
-background. You can return to reading while Carta moves the files and reindexes. Carta reads legacy
-archive and trash tags when only one account Inbox contains the message.
+background. You can return to reading while Carta moves the files and reindexes.
+Carta reads legacy archive and trash tags when only one account Inbox contains
+the message.
 `c` opens the external editor for a new message. In Compose, use `a` to attach
 a file, `x` to remove an attachment, `p` to postpone, and `y` to confirm sending.
 After confirmation, delivery and Sent indexing run in the background. Press `q`
@@ -118,8 +119,8 @@ from Compose to keep reading. Mail writes resume once delivery finishes, and
 Carta reports the result in the status line.
 Postponed drafts retain their attachments and are indexed in the background.
 Reply and forward use the physical account when it can be identified from the
-selected message. Open a
-physical account mailbox to choose the sender when a message has multiple copies.
+selected message. Open a physical account mailbox to choose the sender when a
+message has multiple copies.
 
 Carta opens existing NeoMutt plain-text drafts and ordinary multipart drafts
 with attachments in the editor. It decodes flowed text and retains attachment

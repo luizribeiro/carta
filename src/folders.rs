@@ -7,9 +7,16 @@ use std::{
 };
 
 pub fn discover(root: &Path) -> Vec<String> {
+    discover_until(root, || false)
+}
+
+pub fn discover_until(root: &Path, cancelled: impl Fn() -> bool) -> Vec<String> {
     let mut folders = Vec::new();
     let mut pending = vec![root.to_owned()];
     while let Some(directory) = pending.pop() {
+        if cancelled() {
+            return Vec::new();
+        }
         if is_maildir(&directory)
             && let Ok(relative) = directory.strip_prefix(root)
             && let Some(name) = relative.to_str().filter(|name| !name.is_empty())
@@ -19,16 +26,24 @@ pub fn discover(root: &Path) -> Vec<String> {
         let Ok(entries) = fs::read_dir(directory) else {
             continue;
         };
-        pending.extend(entries.flatten().filter_map(|entry| {
-            if matches!(
-                entry.file_name().to_str()?,
-                "cur" | "new" | "tmp" | ".notmuch"
-            ) || !entry.file_type().ok()?.is_dir()
-            {
-                return None;
-            }
-            Some(entry.path())
-        }));
+        pending.extend(
+            entries
+                .flatten()
+                .take_while(|_| !cancelled())
+                .filter_map(|entry| {
+                    if matches!(
+                        entry.file_name().to_str()?,
+                        "cur" | "new" | "tmp" | ".notmuch"
+                    ) || !entry.file_type().ok()?.is_dir()
+                    {
+                        return None;
+                    }
+                    Some(entry.path())
+                }),
+        );
+    }
+    if cancelled() {
+        return Vec::new();
     }
     folders.sort_unstable();
     folders
@@ -109,6 +124,17 @@ mod tests {
         }
         fs::create_dir(root.join("Incomplete")).unwrap();
         assert_eq!(discover(root), ["Projects", "one/Inbox", "one/Inbox/.sub"]);
+    }
+
+    #[test]
+    fn stops_discovery_when_cancelled() {
+        let tree = tempfile::tempdir().unwrap();
+        let root = tree.path();
+        for name in ["cur", "new", "tmp"] {
+            fs::create_dir_all(root.join("Projects").join(name)).unwrap();
+        }
+        assert!(discover_until(root, || true).is_empty());
+        assert_eq!(discover_until(root, || false), ["Projects"]);
     }
 
     #[cfg(unix)]

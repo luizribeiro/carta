@@ -77,6 +77,7 @@ enum ReadRequest {
         view: Mailbox,
         selection: MailSelection,
     },
+    DiscoverFolders,
 }
 
 struct PendingThread {
@@ -102,6 +103,7 @@ enum ReadTarget {
     Message { position: usize, id: String },
     Preview(Mode),
     FilingSources,
+    Folders,
 }
 
 struct PendingRead {
@@ -121,7 +123,11 @@ pub enum ReaderResult {
         cleaned: Option<String>,
     },
     Preview(String),
-    FilingSources(Vec<operations::MaildirSource>),
+    FilingSources {
+        sources: Vec<operations::MaildirSource>,
+        folders: Vec<String>,
+    },
+    Folders(Vec<String>),
 }
 
 struct AttachmentPreview {
@@ -327,7 +333,17 @@ impl App {
         let read_backend = backend.clone();
         let reader_config = config.clone();
         let reader = Loader::start("carta-message-loader", move |request, cancel| {
-            let backend = read_backend.with_cancel(cancel);
+            let backend = read_backend.with_cancel(cancel.clone());
+            let discover = || {
+                reader_config
+                    .mail_root
+                    .as_deref()
+                    .map_or_else(Vec::new, |root| {
+                        folders::discover_until(root, || {
+                            cancel.load(std::sync::atomic::Ordering::Relaxed)
+                        })
+                    })
+            };
             match request {
                 ReadRequest::Thread(request) => {
                     read_thread_headers(&backend, request).map(ReaderResult::Headers)
@@ -355,9 +371,14 @@ impl App {
                     Ok(ReaderResult::Preview(text))
                 }
                 ReadRequest::FilingSources { view, selection } => {
-                    prepare_filing_sources(&backend, &reader_config, &view, selection)
-                        .map(ReaderResult::FilingSources)
+                    let sources =
+                        prepare_filing_sources(&backend, &reader_config, &view, selection)?;
+                    Ok(ReaderResult::FilingSources {
+                        sources,
+                        folders: discover(),
+                    })
                 }
+                ReadRequest::DiscoverFolders => Ok(ReaderResult::Folders(discover())),
             }
         });
         let (writes, jobs) = channel::unbounded();
@@ -617,12 +638,21 @@ impl App {
                 self.enter(mode)?;
                 Ok(true)
             }
-            ReaderResult::FilingSources(sources) => {
+            ReaderResult::FilingSources { sources, folders } => {
                 ensure!(
                     matches!(pending.target, ReadTarget::FilingSources),
                     "received filing sources for an unrelated reader request"
                 );
                 self.filing_sources = sources;
+                self.install_discovered_folders(folders);
+                Ok(true)
+            }
+            ReaderResult::Folders(folders) => {
+                ensure!(
+                    matches!(pending.target, ReadTarget::Folders),
+                    "received folders for an unrelated reader request"
+                );
+                self.install_discovered_folders(folders);
                 Ok(true)
             }
         });
@@ -693,7 +723,7 @@ impl App {
                 self.decoded_messages.insert(*position, cleaned);
                 self.select_message(*position);
             }
-            ReadTarget::Preview(_) | ReadTarget::FilingSources => {
+            ReadTarget::Preview(_) | ReadTarget::FilingSources | ReadTarget::Folders => {
                 anyhow::bail!("received a body for a different reader request")
             }
         }
@@ -991,6 +1021,11 @@ impl App {
                 {
                     anyhow::bail!("Preparing messages to move… · Esc cancels");
                 }
+                Action::DiscoverFolders
+                    if matches!(self.pending_target(), Some(ReadTarget::Folders)) =>
+                {
+                    anyhow::bail!("Searching for mailboxes… · Esc cancels");
+                }
                 Action::Move(_)
                 | Action::Page(_)
                 | Action::First
@@ -1011,6 +1046,7 @@ impl App {
                 | Action::AccountFolder(..)
                 | Action::CycleView(_)
                 | Action::OpenMailbox
+                | Action::DiscoverFolders
                 | Action::Screen(_) => {
                     self.cancel_read();
                 }
@@ -1094,8 +1130,14 @@ impl App {
                 self.switch(index as usize)?;
             }
             Action::Screen(mode) => self.enter(mode)?,
+            Action::DiscoverFolders => {
+                let ticket = self.reader.request(ReadRequest::DiscoverFolders)?;
+                self.pending_read = Some(PendingRead {
+                    ticket,
+                    target: ReadTarget::Folders,
+                });
+            }
             Action::PrepareChooser { select_current } => {
-                self.refresh_folders();
                 self.chooser_filter.clear();
                 self.chooser = if select_current { self.mailbox } else { 0 };
             }
@@ -1201,6 +1243,7 @@ impl App {
                     self.status = match self.pending_target() {
                         Some(ReadTarget::Preview(_)) => "Calendar preview cancelled",
                         Some(ReadTarget::FilingSources) => "Filing preparation cancelled",
+                        Some(ReadTarget::Folders) => "Mailbox discovery cancelled",
                         _ => "Message load cancelled",
                     }
                     .into();
@@ -1746,9 +1789,8 @@ impl App {
                 (&preview.messages, preview.selected, true)
             }
             Some(ReadTarget::Message { position, .. }) => (&self.messages, *position, false),
-            Some(ReadTarget::Preview(_) | ReadTarget::FilingSources) | None => {
-                (&self.messages, self.message, false)
-            }
+            Some(ReadTarget::Preview(_) | ReadTarget::FilingSources | ReadTarget::Folders)
+            | None => (&self.messages, self.message, false),
         };
         let position = from
             .checked_add_signed(step)
@@ -1812,7 +1854,7 @@ impl App {
         generated::enter_screen(self, mode)
     }
 
-    fn refresh_folders(&mut self) {
+    fn install_discovered_folders(&mut self, folders: Vec<String>) {
         let active = &self.mailboxes[self.mailbox];
         let (id, path, discovered) = (
             active.id.clone(),
@@ -1824,7 +1866,7 @@ impl App {
         };
         self.mailboxes
             .retain(|view| !view.discovered || is_active(view));
-        append_discovered(&self.config, &mut self.mailboxes);
+        append_discovered(&self.config, &mut self.mailboxes, folders);
         self.mailbox = self
             .mailboxes
             .iter()
@@ -2278,7 +2320,9 @@ impl App {
             }
             Some(ReadTarget::Message { position, .. }) => (&self.messages, *position),
             Some(ReadTarget::Preview(_)) => return Vec::new(),
-            Some(ReadTarget::FilingSources) | None => (&self.messages, self.message),
+            Some(ReadTarget::FilingSources | ReadTarget::Folders) | None => {
+                (&self.messages, self.message)
+            }
         };
         let Some(message) = messages.get(position) else {
             return Vec::new();
@@ -2664,6 +2708,7 @@ impl App {
                 match self.pending_target() {
                     Some(ReadTarget::Preview(_)) => "Loading calendar invitation… · Esc cancels",
                     Some(ReadTarget::FilingSources) => "Preparing messages to move… · Esc cancels",
+                    Some(ReadTarget::Folders) => "Searching for mailboxes… · Esc cancels",
                     _ => "Loading message… · Esc cancels",
                 }
                 .into()
@@ -3175,30 +3220,27 @@ fn mailboxes(config: &Config) -> Vec<Mailbox> {
             }
         }
     }
-    append_discovered(config, &mut mailboxes);
+    if let Some(root) = &config.mail_root {
+        append_discovered(config, &mut mailboxes, folders::discover(root));
+    }
     mailboxes
 }
 
-fn append_discovered(config: &Config, mailboxes: &mut Vec<Mailbox>) {
-    if let Some(root) = &config.mail_root {
-        let listed: BTreeSet<_> = mailboxes
-            .iter()
-            .filter_map(|view| view.physical.clone())
-            .collect();
-        for name in folders::discover(root)
-            .into_iter()
-            .filter(|name| !listed.contains(name))
-        {
-            mailboxes.push(Mailbox {
-                id: String::new(),
-                title: name.clone(),
-                query: folder_query(&name),
-                account: folders::owner(&name, &config.accounts),
-                folder: None,
-                physical: Some(name),
-                discovered: true,
-            });
-        }
+fn append_discovered(config: &Config, mailboxes: &mut Vec<Mailbox>, folders: Vec<String>) {
+    let listed: BTreeSet<_> = mailboxes
+        .iter()
+        .filter_map(|view| view.physical.clone())
+        .collect();
+    for name in folders.into_iter().filter(|name| !listed.contains(name)) {
+        mailboxes.push(Mailbox {
+            id: String::new(),
+            title: name.clone(),
+            query: folder_query(&name),
+            account: folders::owner(&name, &config.accounts),
+            folder: None,
+            physical: Some(name),
+            discovered: true,
+        });
     }
 }
 

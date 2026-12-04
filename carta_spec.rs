@@ -489,7 +489,7 @@ pub const BINDINGS: &[Binding] = &[
     binding(
         MAIL,
         &[C('g'), C('f')],
-        &[A::Screen(Mode::Views)],
+        &[A::DiscoverFolders, A::Screen(Mode::Views)],
         "Choose mailbox",
     ),
     binding(MAIL, &[C('g'), C('i')], &[A::View("inbox")], "Inbox"),
