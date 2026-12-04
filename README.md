@@ -140,7 +140,8 @@ the message.
 a file, `x` to remove an attachment by number, `p` to postpone, and `y` to confirm
 sending. Press `v` to see the draft attachments. Use `j`, `k`, the arrow keys,
 or a mouse click to select an attachment, then press `x` to remove it. Press `q`
-to return to the draft.
+to return to the draft. Press `o` or Enter in the list to open the selected
+attachment's stored copy in your system viewer.
 Carta reads files you attach in the background. Press Escape to cancel the
 attachment load.
 After confirmation, delivery and Sent indexing run in the background. Press `q`
