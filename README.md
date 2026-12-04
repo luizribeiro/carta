@@ -26,6 +26,7 @@ python3 -B tests/attachment_io_smoke.py target/debug/carta
 python3 -B tests/filing_smoke.py target/debug/carta
 python3 -B tests/index_refresh_smoke.py target/debug/carta
 python3 -B tests/triage_smoke.py target/debug/carta
+python3 -B tests/queue_views_smoke.py target/debug/carta
 python3 -B tests/postpone_smoke.py target/debug/carta
 python3 -B tests/compose_prepare_smoke.py target/debug/carta
 python3 -B tests/draft_preview_smoke.py target/debug/carta
@@ -138,6 +139,11 @@ Use `l` to choose a folder for the selected copy. Press Enter to move it in the
 background. You can return to reading while Carta moves the files and reindexes.
 Carta reads legacy archive and trash tags when only one account Inbox contains
 the message.
+
+Press `gm` to inspect Pending moves and `g!` to open Spam review. Opening mail
+in either queue preserves its unread state. In Spam review, `!` clears the
+review flag. `A` applies pending moves from any mailbox.
+
 `c` opens the external editor for a new message. In Compose, use `a` to attach
 a file, `x` to remove an attachment by number, `p` to postpone, and `y` to confirm
 sending. Press `v` to see the draft attachments. Use `j`, `k`, the arrow keys,
