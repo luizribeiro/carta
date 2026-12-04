@@ -1,4 +1,4 @@
-use super::DraftSession;
+use crate::compose::DraftSession;
 use crate::{
     loader::{Cancellation, LoadResult, Loader},
     terminal::{WrappedText, clean_body, one_line},

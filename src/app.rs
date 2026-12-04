@@ -2,9 +2,7 @@ use crate::generated::Lookup;
 use crate::{
     backend::{Attachment, Backend, Message, Row},
     compose::{
-        DraftSession, EditorJob, EditorPreparation, OutgoingAttachment,
-        preview::{DraftPreview, DraftViewport},
-        read_outgoing_attachment,
+        DraftSession, EditorJob, EditorPreparation, OutgoingAttachment, read_outgoing_attachment,
     },
     config::{Config, folder_query},
     folders, generated,
@@ -15,6 +13,7 @@ use crate::{
         self, Frame, Input, Pointer, PointerAction, PointerPane, SplitPane, SplitPlacement,
         ThreadRows, one_line,
     },
+    viewport::{DraftPreview, DraftViewport},
 };
 use anyhow::{Context, Result, ensure};
 use carta_codegen::{

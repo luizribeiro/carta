@@ -8,8 +8,6 @@ use std::{
 };
 use tempfile::TempDir;
 
-pub(crate) mod preview;
-
 pub use crate::draft::OutgoingAttachment;
 
 pub struct DraftSession {

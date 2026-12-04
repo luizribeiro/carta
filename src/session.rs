@@ -1,10 +1,11 @@
 use crate::{
     app::{App, AppUpdate, ReaderResult, WriteResult},
     backend::Row,
-    compose::{OutgoingAttachment, preview::DraftViewport},
+    compose::OutgoingAttachment,
     config::Config,
     loader::LoadResult,
     terminal::{self, ExitReason, Frame, Input, Update},
+    viewport::DraftViewport,
 };
 use anyhow::{Result, anyhow};
 use smol::channel::{self, Receiver, Sender};

@@ -11,6 +11,7 @@ mod mail_moves;
 mod operations;
 mod session;
 mod terminal;
+mod viewport;
 
 use anyhow::{Context, Result, ensure};
 use config::Config;
