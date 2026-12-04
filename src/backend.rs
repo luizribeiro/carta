@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::ffi::OsString;
 use std::future::Future;
 use std::io::{self, BufReader, Read, Seek};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Output, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -312,20 +312,40 @@ impl Backend {
         Ok(message)
     }
 
-    pub fn attachment(&self, id: &str, duplicate: Option<usize>, part: usize) -> Result<Vec<u8>> {
-        ensure!(
-            self.attachments(id, duplicate)?
-                .iter()
-                .any(|attachment| attachment.part == part),
-            "message attachment {part} was not found"
-        );
+    pub fn attachment(
+        &self,
+        id: &str,
+        copy: Option<(usize, &Path)>,
+        part: usize,
+    ) -> Result<Vec<u8>> {
+        let duplicate = copy.map(|(index, _)| index);
+        let check_copy = |files: &[PathBuf]| -> Result<()> {
+            if let Some((index, path)) = copy {
+                ensure!(
+                    files.get(index).map(PathBuf::as_path) == Some(path),
+                    "selected message copy changed while reading attachment"
+                );
+            }
+            Ok(())
+        };
+        let message = self.show_message(id, duplicate, &[])?;
+        check_copy(&message.filename)?;
+        let mut found = false;
+        visit_attachments(&message.body, &mut |attachment| {
+            found |= attachment.number == part
+        });
+        ensure!(found, "message attachment {part} was not found");
         let option = duplicate_option(duplicate)?;
         let part = format!("--part={part}");
         let query = message_query(id)?;
         let mut args = vec!["--format=raw", part.as_str()];
         args.extend(option.as_deref());
         args.extend(["--", &query]);
-        self.run("show", args)
+        let bytes = self.run("show", args)?;
+        if copy.is_some() {
+            check_copy(&self.message_files(id)?)?;
+        }
+        Ok(bytes)
     }
 
     #[cfg(test)]
@@ -1359,9 +1379,21 @@ mod tests {
         assert_eq!(attachments[0].name, "part-5.ics");
         assert_eq!(attachments[1].name, "test.bin");
         assert_eq!(attachments[2].name, "empty.txt");
-        assert_eq!(backend.attachment(&sample.id, Some(index), 6)?, [1, 2]);
-        assert!(backend.attachment(&sample.id, Some(index), 7)?.is_empty());
-        assert!(backend.attachment(&sample.id, Some(index), 4).is_err());
+        let attachment_copy = Some((index, duplicate.as_path()));
+        assert_eq!(backend.attachment(&sample.id, attachment_copy, 6)?, [1, 2]);
+        assert!(
+            backend
+                .attachment(&sample.id, attachment_copy, 7)?
+                .is_empty()
+        );
+        assert!(backend.attachment(&sample.id, attachment_copy, 4).is_err());
+        assert_eq!(
+            backend
+                .attachment(&sample.id, Some((index, files[1 - index].as_path())), 6)
+                .unwrap_err()
+                .to_string(),
+            "selected message copy changed while reading attachment"
+        );
         assert!(backend.attachments(&sample.id, Some(2)).is_err());
 
         let other_id = "other@example.invalid";

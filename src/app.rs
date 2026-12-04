@@ -1406,11 +1406,14 @@ impl App {
             .attachments
             .get(self.attachment)
             .context("no attachment selected")?;
-        let duplicate = self.message_file(message)?.map(|(index, _)| index);
+        let copy = self.message_file(message)?;
         Ok((
             safe_basename(&attached.name),
-            self.backend
-                .attachment(&message.id, duplicate, attached.part)?,
+            self.backend.attachment(
+                &message.id,
+                copy.as_ref().map(|(index, path)| (*index, path.as_path())),
+                attached.part,
+            )?,
         ))
     }
 
