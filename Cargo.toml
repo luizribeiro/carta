@@ -1,0 +1,30 @@
+[package]
+name = "carta"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.94"
+default-run = "carta"
+
+[workspace]
+members = ["codegen"]
+resolver = "3"
+
+[dependencies]
+anyhow = "1"
+carta-codegen = { path = "codegen" }
+chrono = { version = "0.4", default-features = false, features = ["now"] }
+crossterm = "0.29"
+lettre = { version = "0.11.23", default-features = false, features = ["builder"] }
+html-escape = "0.2"
+iocraft = "=0.9.5"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+shell-words = "1"
+smol = "2"
+tempfile = "3"
+toml = "0.8"
+unicode-segmentation = "1"
+unicode-width = "0.1"
+
+[build-dependencies]
+carta-codegen = { path = "codegen", features = ["emit"] }
