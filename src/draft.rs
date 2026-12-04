@@ -5,11 +5,43 @@ use lettre::message::header::{
     Bcc, Cc, ContentTransferEncoding, ContentType, From as FromHeader, HeaderName, HeaderValue,
     Headers, MimeVersion, ReplyTo, To,
 };
-use lettre::message::{Body, Mailbox, Mailboxes};
+use lettre::message::{Attachment, Body, Mailbox, Mailboxes, MultiPart, SinglePart};
 use std::collections::HashSet;
+use std::fmt::Write;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+const ATTACHMENT_DRAFT_HEADER: &str = "X-Carta-Attachment-Draft";
+const ATTACHMENT_COUNT_HEADER: &str = "X-Carta-Attachment-Count";
+
+pub struct OutgoingAttachment {
+    pub name: String,
+    pub content_type: String,
+    pub bytes: Vec<u8>,
+}
+
+impl OutgoingAttachment {
+    pub(crate) fn validate(&self) -> Result<()> {
+        self.mime_type().map(|_| ())
+    }
+
+    fn mime_type(&self) -> Result<ContentType> {
+        ensure!(
+            !self.name.trim().is_empty()
+                && !self.name.contains(['/', '\\'])
+                && !self.name.chars().any(char::is_control),
+            "invalid attachment filename"
+        );
+        ensure!(
+            self.content_type.is_ascii() && !self.content_type.chars().any(char::is_control),
+            "invalid attachment content type"
+        );
+        self.content_type
+            .parse()
+            .context("invalid attachment content type")
+    }
+}
 
 pub fn new_message(address: &str) -> String {
     static NEXT_ID: AtomicU64 = AtomicU64::new(0);
@@ -29,12 +61,23 @@ pub fn new_message(address: &str) -> String {
 }
 
 pub fn prepare(text: &str, address: &str) -> Result<Vec<u8>> {
+    prepare_with_attachments(text, address, &[])
+}
+
+pub fn prepare_with_attachments(
+    text: &str,
+    address: &str,
+    attachments: &[OutgoingAttachment],
+) -> Result<Vec<u8>> {
     let account = account_address(address)?;
     let text = text.replace("\r\n", "\n");
     let (raw_headers, body) = text
         .split_once("\n\n")
         .context("add a blank line between the message headers and body")?;
     let fields = parse_headers(raw_headers)?;
+    if !attachments.is_empty() {
+        check_editable_attachment_headers(&fields)?;
+    }
     let mut headers = Headers::new();
     let mut recipients = false;
     let mut explicit_mime = false;
@@ -106,6 +149,7 @@ pub fn prepare(text: &str, address: &str) -> Result<Vec<u8>> {
             name if name.starts_with("resent-") => {
                 bail!("Resent headers are unsupported in drafts")
             }
+            _ if is_attachment_draft_header(name) => {}
             _ => set_text_header(&mut headers, name, value)?,
         }
     }
@@ -136,14 +180,16 @@ pub fn prepare(text: &str, address: &str) -> Result<Vec<u8>> {
     if headers.get_raw("MIME-Version").is_none() {
         headers.set(MimeVersion::default());
     }
-    if headers.get_raw("Content-Type").is_none() {
-        headers.set(ContentType::TEXT_PLAIN);
-    }
-
     ensure!(
         !body.contains(['\r', '\0']),
         "invalid control character in message body"
     );
+    if !attachments.is_empty() {
+        return attachment_message(headers.to_string(), body, attachments);
+    }
+    if headers.get_raw("Content-Type").is_none() {
+        headers.set(ContentType::TEXT_PLAIN);
+    }
     let body = if explicit_mime {
         preserve_mime_body(
             body,
@@ -165,6 +211,121 @@ pub fn prepare(text: &str, address: &str) -> Result<Vec<u8>> {
     if !message.ends_with(b"\r\n") {
         message.extend_from_slice(b"\r\n");
     }
+    Ok(message)
+}
+
+pub fn attachment_draft(text: &str, attachments: &[OutgoingAttachment]) -> Result<Vec<u8>> {
+    ensure!(
+        !attachments.is_empty(),
+        "an attachment draft must contain at least one attachment"
+    );
+    let text = text.replace("\r\n", "\n");
+    let (raw_headers, body) = text
+        .split_once("\n\n")
+        .context("add a blank line between the message headers and body")?;
+    let fields = parse_headers(raw_headers)?;
+    check_editable_attachment_headers(&fields)?;
+    ensure!(
+        !body.contains(['\r', '\0']),
+        "invalid control character in message body"
+    );
+    let mut headers = String::new();
+    for (name, value) in fields {
+        if !is_attachment_draft_header(name) {
+            write!(headers, "{name}: {value}\r\n")?;
+        }
+    }
+    write!(
+        headers,
+        "{ATTACHMENT_DRAFT_HEADER}: 1\r\n{ATTACHMENT_COUNT_HEADER}: {}\r\nMIME-Version: 1.0\r\n",
+        attachments.len()
+    )?;
+    attachment_message(headers, body, attachments)
+}
+
+pub fn editable_attachment_draft(raw: &str, decoded_body: &str) -> Result<Option<(String, usize)>> {
+    let raw = raw.replace("\r\n", "\n");
+    let parts = raw.split_once("\n\n");
+    let candidate_headers = parts.map_or(raw.as_str(), |(headers, _)| headers);
+    if !candidate_headers
+        .lines()
+        .filter_map(|line| line.split_once(':'))
+        .any(|(name, _)| name.eq_ignore_ascii_case(ATTACHMENT_DRAFT_HEADER))
+    {
+        return Ok(None);
+    }
+    let (raw_headers, _) = parts.context("Carta attachment draft is missing its MIME body")?;
+    let fields = parse_headers(raw_headers)?;
+    ensure!(
+        fields.iter().any(
+            |(name, value)| name.eq_ignore_ascii_case(ATTACHMENT_DRAFT_HEADER) && value == "1"
+        ),
+        "unsupported Carta attachment draft version"
+    );
+    let count = fields
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(ATTACHMENT_COUNT_HEADER))
+        .and_then(|(_, value)| value.parse::<usize>().ok())
+        .filter(|&count| count > 0)
+        .context("Carta attachment draft is missing a valid attachment count")?;
+    ensure!(
+        fields
+            .iter()
+            .any(|(name, value)| name.eq_ignore_ascii_case("Content-Type")
+                && value
+                    .split(';')
+                    .next()
+                    .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("multipart/mixed"))),
+        "Carta attachment draft is missing its multipart content type"
+    );
+    let mut text = String::new();
+    for (name, value) in fields {
+        if !is_mime_header(name) && !is_attachment_draft_header(name) {
+            writeln!(text, "{name}: {value}")?;
+        }
+    }
+    text.push('\n');
+    text.push_str(decoded_body);
+    Ok(Some((text, count)))
+}
+
+fn is_attachment_draft_header(name: &str) -> bool {
+    name.eq_ignore_ascii_case(ATTACHMENT_DRAFT_HEADER)
+        || name.eq_ignore_ascii_case(ATTACHMENT_COUNT_HEADER)
+}
+
+fn check_editable_attachment_headers(fields: &[(&str, String)]) -> Result<()> {
+    ensure!(
+        !fields.iter().any(|(name, _)| is_mime_header(name)),
+        "adding files to an existing MIME message requires an editable text draft"
+    );
+    Ok(())
+}
+
+fn is_mime_header(name: &str) -> bool {
+    name.eq_ignore_ascii_case("MIME-Version")
+        || name
+            .get(..8)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("Content-"))
+}
+
+fn attachment_message(
+    headers: String,
+    body: &str,
+    attachments: &[OutgoingAttachment],
+) -> Result<Vec<u8>> {
+    ensure!(
+        headers.split("\r\n").all(|line| line.len() <= 998),
+        "message header line exceeds 998 bytes"
+    );
+    let mut multipart = MultiPart::mixed().singlepart(SinglePart::plain(body.to_owned()));
+    for attachment in attachments {
+        let part = Attachment::new(attachment.name.clone())
+            .body(attachment.bytes.clone(), attachment.mime_type()?);
+        multipart = multipart.singlepart(part);
+    }
+    let mut message = headers.into_bytes();
+    message.extend_from_slice(&multipart.formatted());
     Ok(message)
 }
 
@@ -272,6 +433,67 @@ mod tests {
 
     const ADDRESS: &str = "alex@example.com";
 
+    fn attachment() -> OutgoingAttachment {
+        OutgoingAttachment {
+            name: "receipt.pdf".into(),
+            content_type: "application/pdf".into(),
+            bytes: vec![0, 1, 2, 255],
+        }
+    }
+
+    #[test]
+    fn restores_an_incomplete_attachment_draft_and_omits_the_marker_when_sending() -> Result<()> {
+        let text = format!(
+            "From: {ADDRESS}\nTo: \nSubject: Suivi — café\nMessage-ID: <draft@example.com>\n\nMerci pour le café.\n"
+        );
+        let saved = String::from_utf8(attachment_draft(&text, &[attachment()])?)?;
+        assert!(saved.contains("X-Carta-Attachment-Draft: 1\r\n"));
+        assert!(saved.contains("Content-Type: multipart/mixed;"));
+        assert!(saved.contains("filename=\"receipt.pdf\""));
+        assert!(saved.contains("AAEC/w==\r\n"));
+        let (editable, count) =
+            editable_attachment_draft(&saved, "Merci pour le café.\n")?.unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(editable, text);
+        assert!(prepare_with_attachments(&editable, ADDRESS, &[attachment()]).is_err());
+
+        let completed = editable.replace("To: \n", "To: taylor@example.org\n");
+        let sent = String::from_utf8(prepare_with_attachments(
+            &completed,
+            ADDRESS,
+            &[attachment()],
+        )?)?;
+        assert!(!sent.contains(ATTACHMENT_DRAFT_HEADER));
+        assert!(!sent.contains(ATTACHMENT_COUNT_HEADER));
+        assert!(sent.contains("Content-Type: multipart/mixed;"));
+        assert!(sent.contains("Message-ID: <draft@example.com>\r\n"));
+        assert!(sent.contains("Merci pour le caf=C3=A9.\r\n"));
+        assert!(sent.contains("AAEC/w==\r\n"));
+        Ok(())
+    }
+
+    #[test]
+    fn marked_attachment_drafts_require_a_positive_unique_count() -> Result<()> {
+        let saved = String::from_utf8(attachment_draft(
+            "To: \nSubject: Report\n\nAttached.\n",
+            &[attachment(), attachment()],
+        )?)?;
+        assert_eq!(
+            editable_attachment_draft(&saved, "Attached.")?.unwrap().1,
+            2
+        );
+        let count = "X-Carta-Attachment-Count: 2\r\n";
+        for invalid in [
+            "",
+            "X-Carta-Attachment-Count: 0\r\n",
+            "X-Carta-Attachment-Count: bogus\r\n",
+            "X-Carta-Attachment-Count: 1\r\nX-Carta-Attachment-Count: 2\r\n",
+        ] {
+            assert!(editable_attachment_draft(&saved.replace(count, invalid), "").is_err());
+        }
+        Ok(())
+    }
+
     #[test]
     fn editable_draft_has_stable_id_and_encodes_unicode() -> Result<()> {
         let draft = new_message(ADDRESS)
@@ -336,6 +558,7 @@ mod tests {
         let draft = format!(
             "To: taylor@example.org\r\nDate: Wed, 14 May 2025 11:00:00 -0400\r\nMessage-ID: <original@example.com>\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=section\r\n\r\n{body}"
         );
+        assert!(editable_attachment_draft(&draft, "Original body.")?.is_none());
         let message = String::from_utf8(prepare(&draft, ADDRESS)?)?;
         let (headers, actual_body) = message.split_once("\r\n\r\n").unwrap();
         assert!(headers.contains("Message-ID: <original@example.com>"));

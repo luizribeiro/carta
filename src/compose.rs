@@ -7,11 +7,14 @@ use std::{
 };
 use tempfile::TempDir;
 
+pub use crate::draft::OutgoingAttachment;
+
 pub struct DraftSession {
     pub account: usize,
     pub text: String,
     submission: Submission,
     source: Option<operations::MaildirSource>,
+    attachments: Vec<OutgoingAttachment>,
 }
 
 enum Submission {
@@ -64,6 +67,7 @@ impl DraftSession {
             text,
             submission: Submission::Editing,
             source: None,
+            attachments: Vec::new(),
         }
     }
 
@@ -74,12 +78,66 @@ impl DraftSession {
 
     pub fn postpone(&self, folder: &Path) -> Result<PathBuf> {
         self.ensure_editable()?;
+        let packaged;
+        let bytes = if self.attachments.is_empty() {
+            self.text.as_bytes()
+        } else {
+            packaged = draft::attachment_draft(&self.text, &self.attachments)?;
+            &packaged
+        };
         if let Some(source) = &self.source
-            && let Some(path) = source.replace_draft(folder, self.text.as_bytes())?
+            && let Some(path) = source.replace_draft(folder, bytes)?
         {
             return Ok(path);
         }
-        operations::write_maildir(folder, self.text.as_bytes(), "DS")
+        operations::write_maildir(folder, bytes, "DS")
+    }
+
+    pub fn attach_path(&mut self, path: &Path) -> Result<()> {
+        self.ensure_editable()?;
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .context("attachment path has no UTF-8 filename")?;
+        let mut attachment = OutgoingAttachment {
+            name: name.to_owned(),
+            content_type: attachment_content_type(path).into(),
+            bytes: Vec::new(),
+        };
+        attachment.validate()?;
+        let metadata = fs::metadata(path).context("inspect outgoing attachment")?;
+        ensure!(metadata.is_file(), "attachment must be a regular file");
+        attachment.bytes = fs::read(path).context("read outgoing attachment")?;
+        self.attachments.push(attachment);
+        Ok(())
+    }
+
+    pub fn restore_attachments(&mut self, attachments: Vec<OutgoingAttachment>) -> Result<()> {
+        ensure!(
+            matches!(self.submission, Submission::Editing),
+            "submission already attempted"
+        );
+        for attachment in &attachments {
+            attachment.validate()?;
+        }
+        self.attachments = attachments;
+        Ok(())
+    }
+
+    pub fn attachment_names(&self) -> impl Iterator<Item = &str> {
+        self.attachments
+            .iter()
+            .map(|attachment| attachment.name.as_str())
+    }
+
+    pub fn remove_attachment(&mut self, index: usize) -> Result<()> {
+        self.ensure_editable()?;
+        ensure!(
+            index < self.attachments.len(),
+            "attachment number is out of range"
+        );
+        self.attachments.remove(index);
+        Ok(())
     }
 
     pub fn editor_job(&self, editor: String) -> Result<EditorJob> {
@@ -115,6 +173,15 @@ impl DraftSession {
         Ok(())
     }
 
+    pub fn finish_accepted(&mut self) -> Result<bool> {
+        if matches!(self.submission, Submission::Accepted { .. }) {
+            self.finish_sent()?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
     pub fn submit(&mut self, account: &Account, sent_folder: Option<&Path>) -> Result<()> {
         self.submit_with_recovery(account, sent_folder, recovery_directory)
     }
@@ -138,7 +205,11 @@ impl DraftSession {
             .send_command
             .split_first()
             .context("configure a send command")?;
-        let bytes = draft::prepare(&self.text, &account.address)?;
+        let bytes = if self.attachments.is_empty() {
+            draft::prepare(&self.text, &account.address)?
+        } else {
+            draft::prepare_with_attachments(&self.text, &account.address, &self.attachments)?
+        };
         let directory = state_directory()?;
         let requested_path = self
             .source
@@ -153,12 +224,29 @@ impl DraftSession {
             }
         };
         self.submission = Submission::Unknown(recovery.clone());
-        operations::pipe(program, args, &bytes).with_context(|| {
-            format!(
-                "submission outcome is unknown. Recovery: {}",
-                recovery.display()
-            )
-        })?;
+        if let Err(error) = operations::pipe(program, args, &bytes) {
+            if error.is::<operations::SpawnError>() {
+                let cleanup = remove_if_present(&recovery)
+                    .context("remove submission recovery file")
+                    .and_then(|()| operations::sync_directory(&directory));
+                if let Err(cleanup) = cleanup {
+                    return Err(error).with_context(|| {
+                        format!(
+                            "transport did not start. Recovery cleanup failed at {}: {cleanup:#}",
+                            recovery.display()
+                        )
+                    });
+                }
+                self.submission = Submission::Editing;
+                return Err(error).context("transport did not start. Draft retained");
+            }
+            return Err(error).with_context(|| {
+                format!(
+                    "submission outcome is unknown. Recovery: {}",
+                    recovery.display()
+                )
+            });
+        }
         let sent_copy = sent_folder.map_or(SentCopy::Filed, |folder| SentCopy::Pending {
             folder: folder.to_owned(),
             bytes: without_bcc(&bytes),
@@ -203,6 +291,27 @@ impl DraftSession {
             )
         })?;
         Ok(())
+    }
+}
+
+fn attachment_content_type(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("txt") => "text/plain",
+        Some("md") => "text/markdown",
+        Some("csv") => "text/csv",
+        Some("pdf") => "application/pdf",
+        Some("json") => "application/json",
+        Some("zip") => "application/zip",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("png") => "image/png",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        _ => "application/octet-stream",
     }
 }
 
@@ -291,6 +400,64 @@ mod tests {
 
     const MESSAGE: &str =
         "To: reader@example.org\nBcc: private@example.org\nSubject: Follow-up\n\nThank you.\n";
+
+    #[test]
+    #[cfg(unix)]
+    fn attaches_restores_and_sends_binary_files() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("report.pdf");
+        fs::write(&path, [0, 1, 2, 255])?;
+        let text = "To: \nSubject: Report\n\nSee the report.\n";
+        let mut session = DraftSession::new(0, text.into());
+        session.attach_path(&path)?;
+        assert_eq!(
+            session.attachment_names().collect::<Vec<_>>(),
+            ["report.pdf"]
+        );
+        assert!(
+            session
+                .attach_path(&root.path().join("missing.pdf"))
+                .is_err()
+        );
+        assert!(session.remove_attachment(10).is_err());
+        assert!(
+            session
+                .restore_attachments(vec![OutgoingAttachment {
+                    name: "invalid\r\nname".into(),
+                    content_type: "application/pdf".into(),
+                    bytes: Vec::new(),
+                }])
+                .is_err()
+        );
+        assert_eq!(
+            session.attachment_names().collect::<Vec<_>>(),
+            ["report.pdf"]
+        );
+
+        let drafts = root.path().join("Drafts");
+        let source = session.postpone(&drafts)?;
+        let pinned = operations::MaildirSource::open(&source)?;
+        let saved = pinned.read_text()?;
+        let (editor, count) =
+            draft::editable_attachment_draft(&saved, "See the report.\n")?.unwrap();
+        assert_eq!(editor, text);
+        assert_eq!(count, session.attachments.len());
+        let mut reopened =
+            DraftSession::new(0, editor.replace("To: \n", "To: reader@example.org\n"))
+                .with_source(pinned);
+        reopened.restore_attachments(session.attachments)?;
+        reopened.attach_path(&path)?;
+        reopened.remove_attachment(1)?;
+        let log = root.path().join("transport-log");
+        let account = account(&log, "cat > \"$1\"");
+        reopened.submit_with_recovery(&account, None, || Ok(root.path().join("recovery")))?;
+        assert!(!source.exists());
+        let wire = fs::read_to_string(log)?;
+        assert!(!wire.contains("X-Carta-Attachment-Draft"));
+        assert!(wire.contains("Content-Type: application/pdf"));
+        assert_eq!(wire.matches("AAEC/w==\r\n").count(), 1);
+        Ok(())
+    }
 
     #[test]
     fn postponing_replaces_only_the_matching_drafts_message() -> Result<()> {
@@ -424,6 +591,44 @@ mod tests {
         assert!(error.to_string().contains("submission outcome is unknown"));
         assert_eq!(fs::read(&record)?, original_recovery);
         assert_eq!(fs::read_dir(&directory)?.count(), 1);
+        assert_eq!(fs::read_to_string(log)?.matches("Subject:").count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn failed_spawn_releases_recovery_and_allows_one_corrected_submission() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let drafts = root.path().join("Drafts");
+        let source = operations::write_maildir(&drafts, MESSAGE.as_bytes(), "DS")?;
+        let pinned = operations::MaildirSource::open(&source)?;
+        let directory = root.path().join("recovery");
+        let record = draft_recovery_path(&directory, &pinned)?;
+        let state_directory = || Ok(directory.clone());
+        let mut session = DraftSession::new(0, MESSAGE.into()).with_source(pinned);
+        let log = root.path().join("transport-log");
+        let mut transport = account(&log, "cat >> \"$1\"");
+        let valid_command = transport.send_command.clone();
+        transport.send_command = vec![
+            root.path()
+                .join("uninstalled")
+                .to_string_lossy()
+                .into_owned(),
+        ];
+
+        let error = session
+            .submit_with_recovery(&transport, None, state_directory)
+            .unwrap_err();
+        assert!(error.is::<operations::SpawnError>());
+        session.ensure_editable()?;
+        assert!(!record.exists());
+        assert!(source.exists());
+        assert!(!log.exists());
+
+        transport.send_command = valid_command;
+        session.submit_with_recovery(&transport, None, state_directory)?;
+        assert!(!source.exists());
+        assert!(!record.exists());
         assert_eq!(fs::read_to_string(log)?.matches("Subject:").count(), 1);
         Ok(())
     }
