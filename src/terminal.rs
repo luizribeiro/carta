@@ -266,6 +266,10 @@ fn scroll_start(lines: usize, scroll: usize, rows: usize) -> usize {
     scroll.min(lines.saturating_sub(rows))
 }
 
+pub fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 fn clean_line(line: &str) -> String {
     line.chars()
         .filter(|&ch| !strip_terminal_char(ch))

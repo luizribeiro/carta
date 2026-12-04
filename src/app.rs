@@ -8,6 +8,7 @@ use crate::{
     mail_moves, operations,
     terminal::{
         self, Frame, Input, Pointer, PointerAction, PointerPane, SplitPane, SplitPlacement, Update,
+        one_line,
     },
 };
 use anyhow::{Context, Result, ensure};
@@ -2717,10 +2718,6 @@ fn save_private(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
     std::io::Write::write_all(file.as_file_mut(), bytes)?;
     file.persist_noclobber(path).map_err(|error| error.error)?;
     Ok(())
-}
-
-fn one_line(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn mailboxes(config: &Config) -> Vec<Mailbox> {
