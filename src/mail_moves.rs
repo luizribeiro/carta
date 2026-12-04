@@ -196,34 +196,44 @@ struct PlannedMove {
     consumed: BTreeSet<String>,
 }
 
+pub(crate) fn pending_query<'a>(
+    inboxes: impl IntoIterator<Item = &'a str>,
+    routes: &[(&str, Folder)],
+) -> Option<String> {
+    let inboxes = inboxes.into_iter().collect::<Vec<_>>();
+    if inboxes.is_empty() || routes.is_empty() {
+        return None;
+    }
+    let folders = inboxes
+        .iter()
+        .map(|inbox| folder_query(inbox))
+        .collect::<Vec<_>>()
+        .join(" OR ");
+    let legacy = routes
+        .iter()
+        .map(|(tag, _)| tag_query(tag))
+        .collect::<Vec<_>>()
+        .join(" OR ");
+    let scoped = inboxes
+        .iter()
+        .flat_map(|inbox| routes.iter().map(|(tag, _)| scoped_tag(inbox, tag)))
+        .map(|tag| tag_query(&tag))
+        .collect::<Vec<_>>()
+        .join(" OR ");
+    Some(format!("({scoped}) OR (({folders}) AND ({legacy}))"))
+}
+
 pub fn apply(backend: &Backend, config: &Config, routes: &[(&str, Folder)]) -> Result<()> {
     let Some(root) = config.mail_root.as_deref() else {
         return Ok(());
     };
     let inboxes = configured_inboxes(root, config)?;
     let mut ids = BTreeSet::new();
-    if !inboxes.is_empty() && !routes.is_empty() {
-        let folders = inboxes
-            .iter()
-            .map(|inbox| folder_query(&inbox.account.inbox))
-            .collect::<Vec<_>>()
-            .join(" OR ");
-        let legacy = routes
-            .iter()
-            .map(|(tag, _)| tag_query(tag))
-            .collect::<Vec<_>>()
-            .join(" OR ");
-        let scoped = inboxes
-            .iter()
-            .flat_map(|inbox| {
-                routes
-                    .iter()
-                    .map(|(tag, _)| scoped_tag(&inbox.account.inbox, tag))
-            })
-            .map(|tag| tag_query(&tag))
-            .collect::<Vec<_>>()
-            .join(" OR ");
-        ids.extend(backend.message_ids(&format!("({scoped}) OR (({folders}) AND ({legacy}))"))?);
+    if let Some(query) = pending_query(
+        inboxes.iter().map(|inbox| inbox.account.inbox.as_str()),
+        routes,
+    ) {
+        ids.extend(backend.message_ids(&query)?);
     }
 
     let mut planned = Vec::new();
@@ -314,7 +324,7 @@ pub fn apply(backend: &Backend, config: &Config, routes: &[(&str, Folder)]) -> R
     outcome
 }
 
-fn tag_query(tag: &str) -> String {
+pub(crate) fn tag_query(tag: &str) -> String {
     format!("tag:\"{}\"", tag.replace('"', "\"\""))
 }
 
@@ -390,6 +400,25 @@ mod tests {
 
     const ROUTES: &[(&str, Folder)] =
         &[("to-archive", Folder::Archive), ("to-trash", Folder::Trash)];
+
+    #[test]
+    fn pending_query_pairs_known_scoped_marks_with_inbox_filtered_legacy_marks() {
+        let inboxes = ["one/Inbox", "two/\"Inbox"];
+        let routes = [
+            ("to-archive", Folder::Archive),
+            ("to-\"trash", Folder::Trash),
+        ];
+        let expected = format!(
+            "(tag:\"{}\" OR tag:\"{}\" OR tag:\"{}\" OR tag:\"{}\") OR ((folder:\"one/Inbox\" OR folder:\"two/\"\"Inbox\") AND (tag:\"to-archive\" OR tag:\"to-\"\"trash\"))",
+            scoped_tag(inboxes[0], routes[0].0),
+            scoped_tag(inboxes[0], "to-\"\"trash"),
+            scoped_tag(inboxes[1], routes[0].0),
+            scoped_tag(inboxes[1], "to-\"\"trash"),
+        );
+        assert_eq!(pending_query(inboxes, &routes), Some(expected));
+        assert_eq!(pending_query([], &routes), None);
+        assert_eq!(pending_query(inboxes, &[]), None);
+    }
 
     #[test]
     fn scoped_tags_have_stable_lowercase_sha256_keys() {
