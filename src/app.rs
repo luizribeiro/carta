@@ -1,7 +1,9 @@
 use crate::generated::Lookup;
 use crate::{
     backend::{Attachment, Backend, Message, Row},
-    compose::{DraftSession, EditorJob, OutgoingAttachment, read_outgoing_attachment},
+    compose::{
+        DraftSession, EditorJob, EditorPreparation, OutgoingAttachment, read_outgoing_attachment,
+    },
     config::{Config, folder_query},
     folders, generated,
     loader::{Cancellation, LoadResult, Loader},
@@ -80,6 +82,7 @@ enum ReadRequest {
         selection: MailSelection,
     },
     Draft(DraftRequest),
+    Editor(EditorPreparation),
     RawPager {
         input: RawInput,
         viewport: (u16, u16),
@@ -249,6 +252,7 @@ enum ReadTarget {
     FilingSources,
     Folders,
     Draft,
+    Editor,
     RawPager,
     MessageCommand(MessageCommand),
 }
@@ -303,6 +307,7 @@ pub enum ReaderResult {
     },
     Folders(Vec<String>),
     Draft(Box<DraftSession>),
+    Editor(EditorJob),
     RawPager {
         text: String,
         wrapped: terminal::WrappedText,
@@ -681,6 +686,9 @@ impl App {
                     prepare_message_draft(&backend, &reader_config, &cancel, request)
                         .map(Box::new)
                         .map(ReaderResult::Draft)
+                }
+                ReadRequest::Editor(preparation) => {
+                    preparation.stage(&cancel).map(ReaderResult::Editor)
                 }
                 ReadRequest::RawPager {
                     input,
@@ -1104,6 +1112,14 @@ impl App {
                 self.draft = Some(*draft);
                 Ok(true)
             }
+            ReaderResult::Editor(job) => {
+                ensure!(
+                    matches!(pending.target, ReadTarget::Editor),
+                    "received an unexpected editor buffer"
+                );
+                self.external = Some(External::Edit(job));
+                Ok(true)
+            }
             ReaderResult::RawPager {
                 text,
                 wrapped,
@@ -1210,6 +1226,7 @@ impl App {
             | ReadTarget::List(_)
             | ReadTarget::FilingSources
             | ReadTarget::Draft
+            | ReadTarget::Editor
             | ReadTarget::RawPager
             | ReadTarget::MessageCommand(_)
             | ReadTarget::Folders => {
@@ -1661,6 +1678,9 @@ impl App {
                 _ if self.pending_attachment.is_some() => {
                     anyhow::bail!("Wait for the attachment to load or press Esc");
                 }
+                _ if matches!(self.pending_target(), Some(ReadTarget::Editor)) => {
+                    anyhow::bail!("Wait for the editor to be ready or press Esc");
+                }
                 _ => anyhow::bail!("Wait for the selected message to load or press Esc"),
             }
         }
@@ -1835,6 +1855,7 @@ impl App {
                         Some(ReadTarget::Preview(_)) => "Calendar preview cancelled",
                         Some(ReadTarget::OpenAttachment) => "Attachment open cancelled",
                         Some(ReadTarget::Draft) => "Draft preparation cancelled",
+                        Some(ReadTarget::Editor) => "Editor preparation cancelled",
                         Some(ReadTarget::RawPager) => "Raw message load cancelled",
                         Some(ReadTarget::MessageCommand(command)) => command.cancelled(),
                         Some(ReadTarget::FilingSources) => "Filing preparation cancelled",
@@ -2559,6 +2580,9 @@ impl App {
 
     fn move_cursor(&mut self, by: isize) {
         let content = generated::screen(self.mode).1;
+        if content == Content::Draft && matches!(self.pending_target(), Some(ReadTarget::Editor)) {
+            return;
+        }
         if matches!(content, Content::Message | Content::Preview) {
             self.scroll_message(by);
             return;
@@ -2881,8 +2905,8 @@ impl App {
             .or_else(|| std::env::var("VISUAL").ok())
             .or_else(|| std::env::var("EDITOR").ok())
             .unwrap_or_else(|| "nvim".into());
-        self.external = Some(External::Edit(draft.editor_preparation(editor)?.stage()?));
-        Ok(())
+        let preparation = draft.editor_preparation(editor)?;
+        self.request_read(ReadRequest::Editor(preparation), ReadTarget::Editor)
     }
 
     pub fn run_external(&mut self) {
@@ -3051,6 +3075,9 @@ impl App {
 
     fn text_lines(&self) -> Vec<String> {
         let text = match generated::screen(self.mode).1 {
+            Content::Draft if matches!(self.pending_target(), Some(ReadTarget::Editor)) => {
+                return Vec::new();
+            }
             Content::Draft => self
                 .draft
                 .as_ref()
@@ -3313,6 +3340,7 @@ impl App {
                     Some(ReadTarget::Preview(_)) => "Loading calendar invitation… · Esc cancels",
                     Some(ReadTarget::OpenAttachment) => "Opening attachment… · Esc cancels",
                     Some(ReadTarget::Draft) => "Preparing draft… · Esc cancels",
+                    Some(ReadTarget::Editor) => "Preparing editor… · Esc cancels",
                     Some(ReadTarget::RawPager) => "Loading raw message… · Esc cancels",
                     Some(ReadTarget::MessageCommand(command)) => command.loading(),
                     Some(ReadTarget::FilingSources) => "Preparing messages to move… · Esc cancels",
@@ -3596,6 +3624,66 @@ mod tests {
         app.draft = Some(DraftSession::new(0, DRAFT_TEXT.into()));
         app.enter(Mode::Compose)?;
         Ok(app)
+    }
+
+    #[test]
+    fn editor_staging_can_be_cancelled_and_retried_without_losing_the_draft() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut app = compose_fixture(root.path())?;
+        let (started, observed) = mpsc::channel();
+        let (release, proceed) = mpsc::channel();
+        let timeout = Duration::from_secs(3);
+        app.reader = Loader::start("gated-editor-staging", move |request, cancel| {
+            let ReadRequest::Editor(preparation) = request else {
+                anyhow::bail!("expected editor staging");
+            };
+            started.send(cancel.clone())?;
+            ensure!(proceed.recv_timeout(timeout)?, "failed to stage draft");
+            preparation.stage(&cancel).map(ReaderResult::Editor)
+        });
+        let key = |code| Input::Key(KeyEvent::new(KeyEventKind::Press, code));
+        app.scroll = 3;
+        assert_eq!(app.update(key(KeyCode::Char('e'))), AppUpdate::Redraw);
+        let cancelled = observed.recv_timeout(timeout)?;
+        let ticket = app.pending_read.as_ref().unwrap().ticket;
+        assert_eq!(app.update(Input::Resize(120, 30)), AppUpdate::Redraw);
+        assert_eq!(app.frame().status, "Preparing editor… · Esc cancels");
+        app.act(Action::Move(1))?;
+        assert_eq!(app.scroll, 3);
+        assert_eq!(app.update(key(KeyCode::Esc)), AppUpdate::Redraw);
+        assert!(cancelled.is_cancelled());
+        assert_eq!(app.frame().status, "Editor preparation cancelled");
+
+        let draft = app.draft.as_ref().unwrap();
+        let stale = draft
+            .editor_preparation("unused".into())?
+            .stage(&Cancellation::new())?;
+        assert_eq!(
+            app.reader_loaded(LoadResult {
+                ticket,
+                complete: true,
+                result: Ok(ReaderResult::Editor(stale)),
+            }),
+            AppUpdate::Keep
+        );
+        release.send(true)?;
+
+        for (ready, outcome) in [(false, AppUpdate::Redraw), (true, AppUpdate::Suspend)] {
+            assert_eq!(app.update(key(KeyCode::Char('e'))), AppUpdate::Redraw);
+            observed.recv_timeout(timeout)?;
+            release.send(ready)?;
+            assert_eq!(
+                app.reader_loaded(completed(app.reader_results(), timeout)?),
+                outcome
+            );
+            assert_eq!(app.mode, Mode::Compose);
+            assert_eq!(app.draft.as_ref().unwrap().text.as_str(), DRAFT_TEXT);
+            assert_eq!(app.has_external(), ready);
+            if !ready {
+                assert_eq!(app.frame().status, "failed to stage draft");
+            }
+        }
+        Ok(())
     }
 
     fn thread_row(id: &str) -> Row {

@@ -148,7 +148,7 @@ message has multiple copies.
 
 Carta prepares replies, forwards, and saved drafts in the background before
 opening the editor. Press Escape to cancel preparation and stay in the reader
-or index.
+or index. During editor staging, Escape keeps the draft in Compose. Use `e` to retry.
 
 Carta opens existing NeoMutt plain-text drafts and ordinary multipart drafts
 with attachments in the editor. It decodes flowed text and retains attachment
