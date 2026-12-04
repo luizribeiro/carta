@@ -5,7 +5,8 @@ use crate::{
     config::{Config, folder_query},
     folders, generated,
     loader::{LoadResult, Loader},
-    mail_moves, operations,
+    mail_moves::{self, TagDelta, TagToggle},
+    operations,
     terminal::{
         self, Frame, Input, Pointer, PointerAction, PointerPane, SplitPane, SplitPlacement, Update,
         one_line,
@@ -57,7 +58,6 @@ enum MailboxOutput {
 struct ThreadRequest {
     query: String,
     thread: String,
-    prefer_tag: &'static str,
 }
 
 enum ReadRequest {
@@ -84,6 +84,7 @@ struct PendingThread {
     mode: Mode,
     row: usize,
     id: String,
+    prefer_tag: &'static str,
     preview: Option<ThreadHeaders>,
     opened: bool,
 }
@@ -109,15 +110,34 @@ enum ReadTarget {
 struct PendingRead {
     ticket: u64,
     target: ReadTarget,
+    tag_changes: BTreeMap<String, Vec<TagDelta>>,
 }
 
-pub struct ThreadHeaders {
+impl PendingRead {
+    fn new(ticket: u64, target: ReadTarget) -> Self {
+        Self {
+            ticket,
+            target,
+            tag_changes: BTreeMap::new(),
+        }
+    }
+
+    fn apply_tags(&self, message: &mut Message) {
+        if let Some(changes) = self.tag_changes.get(&message.id) {
+            for change in changes {
+                change.apply_to(&mut message.tags);
+            }
+        }
+    }
+}
+
+struct ThreadHeaders {
     messages: Vec<Message>,
     selected: usize,
 }
 
 pub enum ReaderResult {
-    Headers(ThreadHeaders),
+    Headers(Vec<Message>),
     Body {
         message: Message,
         cleaned: Option<String>,
@@ -137,6 +157,7 @@ struct AttachmentPreview {
 
 enum MailWrite {
     MarkRead(String),
+    UpdateTags(TagJob),
     Maintain(Maintenance),
     File {
         folder: String,
@@ -152,6 +173,10 @@ enum MailWrite {
 pub enum WriteResult {
     MarkedRead {
         id: String,
+        result: Result<()>,
+    },
+    TagsUpdated {
+        changes: BTreeMap<String, TagDelta>,
         result: Result<()>,
     },
     MaintenanceReindexing,
@@ -221,6 +246,23 @@ enum MailSelection {
     Threads { query: String, threads: Vec<String> },
 }
 
+enum TagTargets {
+    Selected(MailSelection),
+    LastInThread { query: String, thread: String },
+}
+
+enum TagOperation {
+    Stage(TagToggle<'static>),
+    Toggle(TagToggle<'static>),
+    Unread,
+}
+
+struct TagJob {
+    view: Mailbox,
+    operation: TagOperation,
+    targets: TagTargets,
+}
+
 impl MailSelection {
     fn resolve(self, backend: &Backend) -> Result<BTreeSet<String>> {
         let mut ids = BTreeSet::new();
@@ -277,6 +319,7 @@ pub struct App {
     write_notice: Option<String>,
     deferred_reads: BTreeSet<String>,
     marking_read: BTreeSet<String>,
+    pending_tags: usize,
     pending_write: Option<Action>,
     pending: Option<PendingMailbox>,
     pending_read: Option<PendingRead>,
@@ -394,6 +437,11 @@ impl App {
                             let result = writer.mark_read(&id);
                             WriteResult::MarkedRead { id, result }
                         }
+                        MailWrite::UpdateTags(job) => {
+                            let mut changes = BTreeMap::new();
+                            let result = run_tag_job(&writer, &write_config, job, &mut changes);
+                            WriteResult::TagsUpdated { changes, result }
+                        }
                         MailWrite::Maintain(task) => WriteResult::MaintenanceFinished(
                             run_maintenance(task, &writer, &write_config, &finished),
                         ),
@@ -462,6 +510,7 @@ impl App {
             write_notice: None,
             deferred_reads: BTreeSet::new(),
             marking_read: BTreeSet::new(),
+            pending_tags: 0,
             pending_write: None,
             pending: None,
             pending_read: None,
@@ -534,6 +583,7 @@ impl App {
                     && self.active_maintenance.is_none()
                     && self.active_filing.is_none()
                     && self.active_delivery.is_none()
+                    && self.pending_tags == 0
                     && self.marking_read.is_empty() =>
             {
                 generated::tick(self, self.mode)
@@ -616,14 +666,27 @@ impl App {
         }
         let mut pending = self.pending_read.take().expect("active reader request");
         let install = result.result.and_then(|loaded| match loaded {
-            ReaderResult::Headers(headers) => {
+            ReaderResult::Headers(mut messages) => {
+                for message in &mut messages {
+                    pending.apply_tags(message);
+                }
+                pending.tag_changes.clear();
                 let ReadTarget::Thread(thread) = &mut pending.target else {
                     anyhow::bail!("received thread headers for a message request");
                 };
-                pending.ticket = self.preview_thread(thread, headers)?;
+                let selected = messages
+                    .iter()
+                    .position(|message| message.tags.iter().any(|tag| tag == thread.prefer_tag))
+                    .unwrap_or(messages.len() - 1);
+                pending.ticket =
+                    self.preview_thread(thread, ThreadHeaders { messages, selected })?;
                 Ok(false)
             }
-            ReaderResult::Body { message, cleaned } => {
+            ReaderResult::Body {
+                mut message,
+                cleaned,
+            } => {
+                pending.apply_tags(&mut message);
                 self.install_message(&mut pending.target, message, cleaned)?;
                 Ok(true)
             }
@@ -744,6 +807,7 @@ impl App {
     pub fn write_finished(&mut self, result: WriteResult) -> Update {
         match result {
             WriteResult::MarkedRead { id, result } => self.read_mark_finished(&id, result),
+            WriteResult::TagsUpdated { changes, result } => self.tags_finished(changes, result),
             WriteResult::MaintenanceReindexing => {
                 if let Some(maintenance) = &mut self.active_maintenance {
                     maintenance.reindexing = true;
@@ -778,13 +842,62 @@ impl App {
         self.marking_read.remove(id);
         match result {
             Ok(()) => {
-                if let Some(message) = self.messages.iter_mut().find(|message| message.id == id) {
-                    mail_moves::TagDelta::remove("unread").apply_to(&mut message.tags);
-                }
+                self.apply_tag_changes(BTreeMap::from([(id.into(), TagDelta::remove("unread"))]))
             }
             Err(error) => self.status = format!("Could not mark message read: {error:#}"),
         }
+        self.resume_pending_write();
+    }
+
+    fn tags_finished(&mut self, changes: BTreeMap<String, TagDelta>, result: Result<()>) {
+        self.pending_tags -= 1;
+        self.apply_tag_changes(changes);
+        let refreshed = if self.pending_tags == 0 {
+            self.refresh_open_mailbox()
+                .context("Could not refresh mailbox after updating tags")
+        } else {
+            Ok(())
+        };
+        if let Err(error) = result.context("Could not update tags").and(refreshed) {
+            self.write_notice = Some(format!("{error:#}"));
+        }
+        self.resume_pending_write();
+    }
+
+    fn apply_tag_changes(&mut self, changes: BTreeMap<String, TagDelta>) {
+        let apply = |messages: &mut [Message]| {
+            for message in messages {
+                if let Some(change) = changes.get(&message.id) {
+                    change.apply_to(&mut message.tags);
+                }
+            }
+        };
+        apply(&mut self.messages);
+        if let Some(pending) = &mut self.pending_read {
+            match &mut pending.target {
+                ReadTarget::Thread(thread) => {
+                    if let Some(preview) = &mut thread.preview {
+                        apply(&mut preview.messages);
+                    }
+                    for (id, change) in changes {
+                        pending.tag_changes.entry(id).or_default().push(change);
+                    }
+                }
+                ReadTarget::Message { id, .. } => {
+                    for (key, change) in changes {
+                        if &key == id {
+                            pending.tag_changes.entry(key).or_default().push(change);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn resume_pending_write(&mut self) {
         if self.marking_read.is_empty()
+            && self.pending_tags == 0
             && let Some(action) = self.pending_write.take()
         {
             self.status.clear();
@@ -924,6 +1037,9 @@ impl App {
     }
 
     pub(crate) fn act(&mut self, action: Action) -> Result<()> {
+        if self.pending_tags != 0 && matches!(action, Action::Quit) {
+            anyhow::bail!("Tag updates are running. Quit after they finish");
+        }
         if self.active_filing.is_some() {
             if matches!(action, Action::FileMessages { .. }) {
                 anyhow::bail!("Filing already running");
@@ -1073,7 +1189,9 @@ impl App {
             self.loader.cancel();
             self.pending = None;
         }
-        if !self.marking_read.is_empty() && waits_for_read_mark(action) {
+        if (!self.marking_read.is_empty() && waits_for_read_mark(action))
+            || (self.pending_tags != 0 && waits_for_tag_updates(action))
+        {
             if self.pending.take().is_some() {
                 self.loader.cancel();
             }
@@ -1132,10 +1250,7 @@ impl App {
             Action::Screen(mode) => self.enter(mode)?,
             Action::DiscoverFolders => {
                 let ticket = self.reader.request(ReadRequest::DiscoverFolders)?;
-                self.pending_read = Some(PendingRead {
-                    ticket,
-                    target: ReadTarget::Folders,
-                });
+                self.pending_read = Some(PendingRead::new(ticket, ReadTarget::Folders));
             }
             Action::PrepareChooser { select_current } => {
                 self.chooser_filter.clear();
@@ -1180,19 +1295,14 @@ impl App {
                     self.tagged.len()
                 );
             }
-            Action::ToggleTag(toggle, remove) => self.toggle_tag(toggle, remove)?,
-            Action::StageMove { tag, remove } => self.stage_move(tag, remove)?,
-            Action::MarkRead => self.mark_current_read()?,
-            Action::ToggleUnread => {
-                self.writable()?;
-                if self.target_tagged {
-                    self.toggle_tag("unread", &[])?;
-                } else {
-                    let message = self.target_message()?;
-                    self.backend.tag(&message.id, "unread", &[])?;
-                    self.refresh_pager_tags()?;
-                }
+            Action::ToggleTag(tag, remove) => {
+                self.queue_triage(TagOperation::Toggle(TagToggle { tag, remove }))?;
             }
+            Action::StageMove { tag, remove } => {
+                self.queue_triage(TagOperation::Stage(TagToggle { tag, remove }))?;
+            }
+            Action::MarkRead => self.mark_current_read()?,
+            Action::ToggleUnread => self.queue_triage(TagOperation::Unread)?,
             Action::Attachments => {
                 let message = self.current_message()?;
                 let duplicate = self.message_file(message)?.map(|(index, _)| index);
@@ -1671,10 +1781,7 @@ impl App {
             format,
         })?;
         self.continuations.clear();
-        self.pending_read = Some(PendingRead {
-            ticket,
-            target: ReadTarget::Preview(target),
-        });
+        self.pending_read = Some(PendingRead::new(ticket, ReadTarget::Preview(target)));
         Ok(())
     }
 
@@ -1761,21 +1868,21 @@ impl App {
         let ticket = self.reader.request(ReadRequest::Thread(ThreadRequest {
             query: self.query(),
             thread: id.clone(),
-            prefer_tag,
         }))?;
         self.continuations.clear();
         self.thread_scroll = None;
         self.status.clear();
-        self.pending_read = Some(PendingRead {
+        self.pending_read = Some(PendingRead::new(
             ticket,
-            target: ReadTarget::Thread(PendingThread {
+            ReadTarget::Thread(PendingThread {
                 mode: target,
                 row,
                 id,
+                prefer_tag,
                 preview: None,
                 opened,
             }),
-        });
+        ));
         Ok(())
     }
 
@@ -1815,15 +1922,17 @@ impl App {
         if let Some(PendingRead {
             ticket: active,
             target: ReadTarget::Thread(thread),
+            tag_changes,
         }) = &mut self.pending_read
         {
             thread.preview.as_mut().expect("preview headers").selected = position;
             *active = ticket;
+            tag_changes.clear();
         } else {
-            self.pending_read = Some(PendingRead {
+            self.pending_read = Some(PendingRead::new(
                 ticket,
-                target: ReadTarget::Message { position, id },
-            });
+                ReadTarget::Message { position, id },
+            ));
         }
         Ok(())
     }
@@ -1942,60 +2051,40 @@ impl App {
         })
     }
 
-    fn targeted_ids(&mut self) -> Result<BTreeSet<String>> {
-        self.mail_selection()?.resolve(&self.backend)
-    }
-
     fn selected_inbox(&self) -> Option<&str> {
-        let mailbox = &self.mailboxes[self.mailbox];
-        let path = mailbox.physical.as_deref()?;
-        let account = &self.config.accounts[mailbox.account?];
-        (path == account.inbox).then_some(path)
+        physical_inbox(&self.mailboxes[self.mailbox], &self.config)
     }
 
-    fn stage_move(&mut self, toggle: &str, remove: &[&str]) -> Result<()> {
+    fn queue_triage(&mut self, operation: TagOperation) -> Result<()> {
         self.writable()?;
         let view = &self.mailboxes[self.mailbox];
-        ensure!(
-            (view.physical.is_none() && view.folder.is_none_or(|role| role == Folder::Inbox))
-                || self.selected_inbox().is_some(),
-            "stage moves from an Inbox, or use l to move the selected file"
-        );
-        let targets = self.targeted_ids()?;
-        mail_moves::stage(
-            &self.backend,
-            &self.config,
-            &targets,
-            self.selected_inbox(),
-            mail_moves::TagToggle {
-                tag: toggle,
-                remove,
-            },
-            generated::MOVE_ROUTES,
-            &mut BTreeMap::new(),
-        )?;
-        self.refresh_pager_tags()
-    }
-
-    fn toggle_tag(&mut self, tag: &str, remove: &[&str]) -> Result<()> {
-        self.writable()?;
-        let targets = self.targeted_ids()?;
-        mail_moves::toggle_tags(
-            &self.backend,
-            &targets,
-            self.selected_inbox(),
-            mail_moves::TagToggle { tag, remove },
-            &mut BTreeMap::new(),
-        )?;
-        self.refresh_pager_tags()
-    }
-
-    fn refresh_pager_tags(&mut self) -> Result<()> {
-        if generated::screen(self.mode).1 == Content::Message
-            && let Some(message) = self.messages.get_mut(self.message)
-        {
-            message.tags = self.backend.message_tags(&message.id)?;
+        if matches!(operation, TagOperation::Stage(_)) {
+            ensure!(
+                (view.physical.is_none() && view.folder.is_none_or(|role| role == Folder::Inbox))
+                    || self.selected_inbox().is_some(),
+                "stage moves from an Inbox, or use l to move the selected file"
+            );
         }
+        let view = view.clone();
+        let targets = if matches!(operation, TagOperation::Unread)
+            && self.mode != Mode::Pager
+            && !self.target_tagged
+        {
+            TagTargets::LastInThread {
+                query: self.query(),
+                thread: self.selected_thread()?.to_owned(),
+            }
+        } else {
+            TagTargets::Selected(self.mail_selection()?)
+        };
+        self.writes
+            .try_send(MailWrite::UpdateTags(TagJob {
+                view,
+                operation,
+                targets,
+            }))
+            .context("mail writer stopped")?;
+        self.pending_tags += 1;
         Ok(())
     }
 
@@ -2046,10 +2135,7 @@ impl App {
             selection,
         })?;
         self.filing_sources.clear();
-        self.pending_read = Some(PendingRead {
-            ticket,
-            target: ReadTarget::FilingSources,
-        });
+        self.pending_read = Some(PendingRead::new(ticket, ReadTarget::FilingSources));
         Ok(())
     }
 
@@ -2726,8 +2812,12 @@ impl App {
             .into()
         } else if let Some(maintenance) = &self.active_maintenance {
             maintenance.task.label(maintenance.reindexing).into()
-        } else if self.pending_write.is_some() {
+        } else if self.pending_write.is_some() && !self.marking_read.is_empty() {
             "Waiting for Notmuch to finish marking read… · Esc cancels".into()
+        } else if self.pending_write.is_some() && self.pending_tags != 0 {
+            "Waiting for tag updates… · Esc cancels".into()
+        } else if self.pending_tags != 0 {
+            "Updating tags…".into()
         } else if !self.marking_read.is_empty() {
             "Marking read…".into()
         } else if self.read_only {
@@ -2774,6 +2864,75 @@ fn waits_for_read_mark(action: Action) -> bool {
                     ..
                 }
         )
+}
+
+fn waits_for_tag_updates(action: Action) -> bool {
+    waits_for_read_mark(action)
+        && !matches!(
+            action,
+            Action::ToggleTag(..)
+                | Action::StageMove { .. }
+                | Action::ToggleUnread
+                | Action::ApplyMoves { .. }
+                | Action::Sync { .. }
+                | Action::Reindex { .. }
+                | Action::FileMessages { .. }
+        )
+}
+
+fn physical_inbox<'a>(view: &'a Mailbox, config: &Config) -> Option<&'a str> {
+    let path = view.physical.as_deref()?;
+    let account = &config.accounts[view.account?];
+    (path == account.inbox).then_some(path)
+}
+
+fn run_tag_job(
+    backend: &Backend,
+    config: &Config,
+    job: TagJob,
+    changes: &mut BTreeMap<String, TagDelta>,
+) -> Result<()> {
+    let ids = match job.targets {
+        TagTargets::Selected(selection) => selection.resolve(backend)?,
+        TagTargets::LastInThread { query, thread } => {
+            let message = backend
+                .thread_headers(&format!("({query}) AND {thread}"))?
+                .pop()
+                .context("no messages match this view")?;
+            if job.view.physical.is_some() && message.files.len() <= 1 {
+                config.mail_root.as_ref().context("configure mail_root")?;
+            }
+            if job.view.physical.is_some() || message.files.len() > 1 {
+                message_file(backend, config, &job.view, &message.id)?;
+            }
+            BTreeSet::from([message.id])
+        }
+    };
+    let inbox = physical_inbox(&job.view, config);
+    match job.operation {
+        TagOperation::Stage(toggle) => mail_moves::stage(
+            backend,
+            config,
+            &ids,
+            inbox,
+            toggle,
+            generated::MOVE_ROUTES,
+            changes,
+        ),
+        TagOperation::Toggle(toggle) => {
+            mail_moves::toggle_tags(backend, &ids, inbox, toggle, changes)
+        }
+        TagOperation::Unread => mail_moves::toggle_tags(
+            backend,
+            &ids,
+            inbox,
+            TagToggle {
+                tag: "unread",
+                remove: &[],
+            },
+            changes,
+        ),
+    }
 }
 
 fn run_maintenance(
@@ -2848,15 +3007,11 @@ fn scoped_messages(backend: &Backend, query: &str, thread: &str) -> Result<Vec<M
         .collect())
 }
 
-fn read_thread_headers(backend: &Backend, request: ThreadRequest) -> Result<ThreadHeaders> {
+fn read_thread_headers(backend: &Backend, request: ThreadRequest) -> Result<Vec<Message>> {
     let messages =
         backend.thread_headers(&format!("({}) AND {}", request.query, request.thread))?;
     ensure!(!messages.is_empty(), "no messages match this view");
-    let selected = messages
-        .iter()
-        .position(|message| message.tags.iter().any(|tag| tag == request.prefer_tag))
-        .unwrap_or(messages.len() - 1);
-    Ok(ThreadHeaders { messages, selected })
+    Ok(messages)
 }
 
 fn prepare_filing_sources(

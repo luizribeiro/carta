@@ -246,16 +246,6 @@ impl Backend {
         Ok(())
     }
 
-    pub fn tag(&self, id: &str, toggle: &str, remove: &[&str]) -> Result<()> {
-        if self.message_tags(id)?.iter().any(|tag| tag == toggle) {
-            let mut remove = remove.to_vec();
-            remove.push(toggle);
-            self.update_tags(id, &[], &remove)
-        } else {
-            self.update_tags(id, &[toggle], remove)
-        }
-    }
-
     pub fn clear_tags(&self, id: &str, tags: &[&str]) -> Result<()> {
         self.update_tags(id, &[], tags)
     }
@@ -1301,10 +1291,10 @@ mod tests {
         backend.mark_read(&sample.id)?;
         backend.mark_read(&sample.id)?;
         assert!(backend.search("tag:unread")?.is_empty());
-        backend.tag(&sample.id, "archived", &["inbox"])?;
+        backend.update_tags(&sample.id, &["archived"], &["inbox"])?;
         assert!(backend.search("tag:inbox")?.is_empty());
         assert_eq!(backend.search("tag:archived")?.len(), 1);
-        backend.tag(&sample.id, "archived", &[])?;
+        backend.update_tags(&sample.id, &[], &["archived"])?;
         assert!(backend.search("tag:archived")?.is_empty());
 
         let duplicate = maildir.join("cur").join("with-attachments:2,S");

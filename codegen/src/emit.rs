@@ -481,6 +481,10 @@ fn validate_actions(actions: &[Action], views: &BTreeSet<&str>) -> Result<()> {
                 index + 1 == actions.len(),
                 "reindex must be the last action in a route"
             ),
+            Action::StageMove { .. } | Action::ToggleTag(..) | Action::ToggleUnread => ensure!(
+                index + 1 == actions.len(),
+                "tag write must be the last action in a route"
+            ),
             Action::PrepareDraft { sender, .. } => {
                 ensure!(!sender.is_empty(), "draft has no sender rules")
             }
@@ -862,20 +866,23 @@ mod tests {
         let error = generate(&fixture(&screens(), &prompts(), &[binding])).unwrap_err();
         assert_eq!(error.to_string(), "unknown mailbox missing");
 
-        let binding = Binding {
-            actions: &[
-                Action::StageMove {
-                    tag: "staged",
-                    remove: &[],
-                },
-                Action::ApplyMoves {
-                    routes: ROUTES,
-                    idle_view: "index",
-                },
-            ],
+        let stage = Binding {
+            keys: &[Key::Char('e')],
+            actions: &[Action::StageMove {
+                tag: "staged",
+                remove: &[],
+            }],
             ..FIRST
         };
-        let source = generate(&fixture(&screens(), &prompts(), &[binding])).unwrap();
+        let apply = Binding {
+            keys: &[Key::Char('A')],
+            actions: &[Action::ApplyMoves {
+                routes: ROUTES,
+                idle_view: "index",
+            }],
+            ..FIRST
+        };
+        let source = generate(&fixture(&screens(), &prompts(), &[stage, apply])).unwrap();
         assert!(source.contains(
             r#"pub const MOVE_ROUTES: &[(&str, Folder)] = &[("staged", Folder::Archive)];"#
         ));
@@ -924,6 +931,21 @@ mod tests {
                 &[Action::Reindex { completed: None }, Action::Refresh][..],
                 "reindex",
             ),
+            (
+                &[
+                    Action::StageMove {
+                        tag: "to-archive",
+                        remove: &[],
+                    },
+                    Action::Refresh,
+                ][..],
+                "tag write",
+            ),
+            (
+                &[Action::ToggleTag("spam-review", &[]), Action::Refresh][..],
+                "tag write",
+            ),
+            (&[Action::ToggleUnread, Action::Refresh][..], "tag write"),
         ] {
             let binding = Binding { actions, ..FIRST };
             let error = generate(&fixture(&screens(), &prompts(), &[binding])).unwrap_err();

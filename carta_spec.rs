@@ -530,34 +530,28 @@ pub const BINDINGS: &[Binding] = &[
     binding(
         MAIL,
         &[C('e')],
-        &[
-            A::StageMove {
-                tag: "to-archive",
-                remove: &["to-trash", "spam-review"],
-            },
-            A::Refresh,
-        ],
+        &[A::StageMove {
+            tag: "to-archive",
+            remove: &["to-trash", "spam-review"],
+        }],
         "Stage archive",
     ),
     binding(
         MAIL,
         &[C('#')],
-        &[
-            A::StageMove {
-                tag: "to-trash",
-                remove: &["to-archive", "spam-review", "unread"],
-            },
-            A::Refresh,
-        ],
+        &[A::StageMove {
+            tag: "to-trash",
+            remove: &["to-archive", "spam-review", "unread"],
+        }],
         "Stage trash",
     ),
     binding(
         MAIL,
         &[C('!')],
-        &[
-            A::ToggleTag("spam-review", &["to-archive", "to-trash", "unread"]),
-            A::Refresh,
-        ],
+        &[A::ToggleTag(
+            "spam-review",
+            &["to-archive", "to-trash", "unread"],
+        )],
         "Flag for spam review",
     ),
     binding(
@@ -692,12 +686,7 @@ pub const BINDINGS: &[Binding] = &[
         "Send",
     ),
     binding(PAGER, &[C('`')], &[A::RawPager], "Toggle raw message"),
-    binding(
-        MAIL,
-        &[C('U')],
-        &[A::ToggleUnread, A::Refresh],
-        "Toggle unread",
-    ),
+    binding(MAIL, &[C('U')], &[A::ToggleUnread], "Toggle unread"),
     binding(
         COMPOSE,
         &[C('d')],

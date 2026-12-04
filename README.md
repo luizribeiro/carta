@@ -20,6 +20,7 @@ python3 -B tests/reader_preview_smoke.py target/debug/carta
 python3 -B tests/calendar_preview_smoke.py target/debug/carta
 python3 -B tests/filing_smoke.py target/debug/carta
 python3 -B tests/index_refresh_smoke.py target/debug/carta
+python3 -B tests/triage_smoke.py target/debug/carta
 ```
 
 The terminal tests use disposable Maildirs. The Rust backend tests use the
@@ -99,6 +100,8 @@ event, time zone, organizer, and description in Carta. In the attachment list,
 `s` saves the original file and `O` opens it in your system viewer.
 
 With writes enabled, `e`, `#`, and `!` stage archive, trash, and spam review.
+These tag updates and `U` for unread run in the background. You can keep
+browsing and press `A` while earlier marks are still being written.
 Archive and trash marks name a physical Inbox. If a message appears in two
 account inboxes, open the intended account Inbox to stage its copy. `A` applies
 explicit moves first and then runs the configured automatic move command in the
