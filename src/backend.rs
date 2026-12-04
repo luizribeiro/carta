@@ -153,35 +153,43 @@ impl Backend {
         )
     }
 
-    pub fn tag(&self, id: &str, toggle: &str, remove: &[&str]) -> Result<()> {
+    pub fn message_tags(&self, id: &str) -> Result<Vec<String>> {
+        self.json(
+            "search",
+            &["--output=tags", "--exclude=false"],
+            &message_query(id)?,
+        )
+    }
+
+    pub fn update_tags(&self, id: &str, add: &[&str], remove: &[&str]) -> Result<()> {
         let query = message_query(id)?;
-        let tags: Vec<String> =
-            self.json("search", &["--output=tags", "--exclude=false"], &query)?;
-        let direction = if tags.iter().any(|tag| tag == toggle) {
-            '-'
-        } else {
-            '+'
-        };
-        let toggle_arg = tag_argument(direction, toggle)?;
-        let mut changes = remove
+        let changes = remove
             .iter()
             .map(|tag| tag_argument('-', tag))
+            .chain(add.iter().map(|tag| tag_argument('+', tag)))
             .collect::<Result<Vec<_>>>()?;
-        changes.push(toggle_arg);
-        self.change_tags(&query, &changes)
+        if !changes.is_empty() {
+            self.change_tags(&query, &changes)?;
+        }
+        Ok(())
+    }
+
+    pub fn tag(&self, id: &str, toggle: &str, remove: &[&str]) -> Result<()> {
+        if self.message_tags(id)?.iter().any(|tag| tag == toggle) {
+            let mut remove = remove.to_vec();
+            remove.push(toggle);
+            self.update_tags(id, &[], &remove)
+        } else {
+            self.update_tags(id, &[toggle], remove)
+        }
     }
 
     pub fn clear_tags(&self, id: &str, tags: &[&str]) -> Result<()> {
-        let changes = tags
-            .iter()
-            .map(|tag| tag_argument('-', tag))
-            .collect::<Result<Vec<_>>>()?;
-        self.change_tags(&message_query(id)?, &changes)
+        self.update_tags(id, &[], tags)
     }
 
     pub fn mark_read(&self, id: &str) -> Result<()> {
-        self.run("tag", ["-unread", "--", &message_query(id)?])?;
-        Ok(())
+        self.update_tags(id, &[], &["unread"])
     }
 
     pub fn raw(&self, id: &str) -> Result<Vec<u8>> {
@@ -950,6 +958,26 @@ mod tests {
         assert!(backend.attachment(&sample.id, Some(index), 7)?.is_empty());
         assert!(backend.attachment(&sample.id, Some(index), 4).is_err());
         assert!(backend.attachments(&sample.id, Some(2)).is_err());
+
+        let other_id = "other@example.invalid";
+        fs::write(
+            maildir.join("new").join("other"),
+            message.replace(&sample.id, other_id),
+        )?;
+        backend.reindex()?;
+        for id in [sample.id.as_str(), other_id] {
+            backend.update_tags(id, &["staged", "retained"], &[])?;
+        }
+        let other_tags = backend.message_tags(other_id)?;
+        let original_tags = backend.message_tags(&sample.id)?;
+        assert!(backend.update_tags(&sample.id, &[""], &["staged"]).is_err());
+        assert_eq!(backend.message_tags(&sample.id)?, original_tags);
+        backend.update_tags(&sample.id, &["archived"], &["staged"])?;
+        let updated_tags = backend.message_tags(&sample.id)?;
+        assert!(updated_tags.iter().any(|tag| tag == "archived"));
+        assert!(updated_tags.iter().any(|tag| tag == "retained"));
+        assert!(!updated_tags.iter().any(|tag| tag == "staged"));
+        assert_eq!(backend.message_tags(other_id)?, other_tags);
         Ok(())
     }
 }
