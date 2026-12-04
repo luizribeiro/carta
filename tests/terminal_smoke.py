@@ -562,6 +562,33 @@ def exercise_reader_ui(terminal):
     terminal.expect("Reader body row 05", after=start)
 
     start = len(terminal.output)
+    terminal.send("k")
+    terminal.expect(f"Subject: {DECOY_SUBJECT}", "Message 1/1", DECOY_BODY, after=start)
+    start = len(terminal.output)
+    terminal.send("j")
+    terminal.expect(f"Subject: {THREAD_SUBJECT}", "Message 1/2", FIRST_BODY, after=start)
+
+    start = len(terminal.output)
+    terminal.send("n")
+    terminal.expect("Message 2/2", "To: two@example.test", SECOND_BODY, after=start)
+    start = len(terminal.output)
+    terminal.send("p")
+    terminal.expect("Message 1/2", "To: one@example.test", FIRST_BODY, after=start)
+
+    start = len(terminal.output)
+    terminal.send("\x1b[B")
+    terminal.expect("Reader body row 04", after=start)
+    start = len(terminal.output)
+    terminal.send("\x1b[A")
+    terminal.expect(FIRST_BODY, after=start)
+    start = len(terminal.output)
+    terminal.send("\x04")
+    terminal.expect("Reader body row 05", after=start)
+    start = len(terminal.output)
+    terminal.send("\x15")
+    terminal.expect(FIRST_BODY, after=start)
+
+    start = len(terminal.output)
     terminal.send("P")
     terminal.expect("Carta · Message", "│", "To: one@example.test", after=start)
     start = len(terminal.output)
@@ -572,6 +599,13 @@ def exercise_reader_ui(terminal):
     terminal.expect("Carta · Message", "From: Fixture Sender", "Reader body row 10", after=start)
     if "│".encode() in terminal.output[start:] or ("─" * 10).encode() in terminal.output[start:]:
         raise AssertionError("Full-screen reader still draws a split divider")
+    start = len(terminal.output)
+    terminal.send("j")
+    terminal.expect("Reader body row 15", after=start)
+    start = len(terminal.output)
+    terminal.send("k")
+    terminal.expect(FIRST_BODY, after=start)
+
     return_to_index(terminal)
     start = len(terminal.output)
     terminal.send("q")
@@ -596,7 +630,7 @@ def watch_for_late_results(terminal, deadline):
         terminal.output.extend(chunk)
 
 
-def exercise_responsive_load(terminal, env, log, open_key, slow_thread):
+def exercise_responsive_load(terminal, env, log, open_key, slow_thread, decoy_thread):
     unified = "Carta · Inbox · 2 threads"
     first = "Carta · one · Inbox · 2 threads"
     second = "Carta · two · Inbox · 1 threads"
@@ -667,6 +701,18 @@ def exercise_responsive_load(terminal, env, log, open_key, slow_thread):
     if FIRST_BODY.encode() in terminal.output[slow_start:]:
         raise AssertionError("A cancelled message load painted stale content")
     expect_count(env, "id:first@example.test AND tag:unread", 1)
+
+    begin = len(notmuch_calls(log))
+    start = len(terminal.output)
+    terminal.send("j")
+    terminal.expect(loading_message, after=start, timeout=3)
+    wait_notmuch_call(log, "show", slow_thread, begin)
+    begin = len(notmuch_calls(log))
+    terminal.send("k")
+    wait_notmuch_call(log, "show", decoy_thread, begin)
+    start = len(terminal.output)
+    terminal.resize(106, 26)
+    terminal.expect("Carta · Message", DECOY_BODY, after=start, timeout=3)
 
     start = len(terminal.output)
     terminal.send("q")
@@ -1513,12 +1559,16 @@ def main():
             profile, env = create_fixture(work)
             thread_id, = notmuch_json(env, "threads", "id:first@example.test")
             slow_thread = f"thread:{thread_id}"
+            decoy_id, = notmuch_json(env, "threads", "id:decoy@example.test")
+            decoy_thread = f"thread:{decoy_id}"
             launch_env, log = watch_notmuch(
                 work, env, delay_query='folder:"two/Inbox"', delay_show=slow_thread,
             )
             smoke(
                 binary, work, profile, launch_env,
-                lambda terminal: exercise_responsive_load(terminal, env, log, args.open_key, slow_thread),
+                lambda terminal: exercise_responsive_load(
+                    terminal, env, log, args.open_key, slow_thread, decoy_thread,
+                ),
                 writable=True,
             )
     if args.exercise_background_read_mark:

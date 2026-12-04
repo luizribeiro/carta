@@ -523,14 +523,19 @@ fn condition_tokens(condition: Condition) -> TokenStream {
         }
         Condition::HasDraft => quote!(Condition::HasDraft),
         Condition::LoadingMailbox => quote!(Condition::LoadingMailbox),
+        Condition::SplitReader => quote!(Condition::SplitReader),
     }
 }
 
 fn action_tokens(action: &Action) -> TokenStream {
     match action {
-        Action::OpenThread { prefer_tag, target } => {
+        Action::OpenThread {
+            prefer_tag,
+            target,
+            step,
+        } => {
             let target = unit(quote!(Mode), target);
-            quote!(Action::OpenThread { prefer_tag: #prefer_tag, target: #target })
+            quote!(Action::OpenThread { prefer_tag: #prefer_tag, target: #target, step: #step })
         }
         Action::PrepareDraft { source, sender } => {
             let source = match source {

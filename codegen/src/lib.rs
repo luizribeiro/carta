@@ -242,6 +242,7 @@ pub enum Action {
     OpenThread {
         prefer_tag: &'static str,
         target: Mode,
+        step: isize,
     },
     OpenMailbox,
     Message(isize),
@@ -320,6 +321,7 @@ pub enum Condition {
     WritableFolder(Folder),
     HasDraft,
     LoadingMailbox,
+    SplitReader,
 }
 
 #[derive(Clone, Copy, Debug)]

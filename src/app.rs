@@ -57,6 +57,23 @@ struct ThreadRequest {
     prefer_tag: &'static str,
 }
 
+struct PendingThread {
+    ticket: u64,
+    mode: Mode,
+    row: usize,
+    id: String,
+}
+
+impl PendingThread {
+    fn locate(&self, rows: &[Row]) -> Option<usize> {
+        if rows.get(self.row).is_some_and(|row| row.id == self.id) {
+            Some(self.row)
+        } else {
+            rows.iter().position(|row| row.id == self.id)
+        }
+    }
+}
+
 pub struct LoadedThread {
     messages: Vec<Message>,
     selected: usize,
@@ -93,7 +110,7 @@ pub struct App {
     marking_read: BTreeSet<String>,
     pending_write: Option<Action>,
     pending: Option<PendingMailbox>,
-    pending_thread: Option<(u64, Mode)>,
+    pending_thread: Option<PendingThread>,
     mailboxes: Vec<Mailbox>,
     mailbox: usize,
     mode: Mode,
@@ -296,21 +313,24 @@ impl App {
     }
 
     pub fn thread_loaded(&mut self, result: LoadResult<LoadedThread>) -> Update {
-        let Some((ticket, mode)) = self.pending_thread else {
+        let Some(pending) = self.pending_thread.as_ref() else {
             return Update::Keep;
         };
-        if ticket != result.ticket {
+        if pending.ticket != result.ticket {
             return Update::Keep;
         }
-        self.pending_thread = None;
+        let pending = self.pending_thread.take().expect("active thread request");
         let install = result.result.and_then(|thread| {
+            self.selected = pending
+                .locate(&self.rows)
+                .context("thread is no longer in this mailbox")?;
             self.messages = thread.messages;
             self.message = thread.selected;
             self.raw_pager = None;
             self.wrapped_message.get_mut().take();
             self.scroll = 0;
-            if self.mode != mode {
-                self.enter(mode)?;
+            if self.mode != pending.mode {
+                self.enter(pending.mode)?;
             }
             Ok(())
         });
@@ -465,6 +485,13 @@ impl App {
     }
 
     pub(crate) fn act(&mut self, action: Action) -> Result<()> {
+        let scrolls_body = matches!(
+            action,
+            Action::Move(_) | Action::Page(_) | Action::First | Action::Last
+        ) && matches!(
+            generated::screen(self.mode).1,
+            Content::Message | Content::Draft
+        );
         if self.pending_write.is_some() {
             if matches!(action, Action::CancelLoad) {
                 self.cancel_pending_write();
@@ -474,21 +501,23 @@ impl App {
             if waits_for_read_mark(action) {
                 anyhow::bail!("An operation is already waiting for Notmuch");
             }
-            let scrolls_body = matches!(
-                action,
-                Action::Move(_) | Action::Page(_) | Action::First | Action::Last
-            ) && matches!(
-                generated::screen(self.mode).1,
-                Content::Message | Content::Draft
-            );
-            if !scrolls_body && !matches!(action, Action::Sidebar | Action::CycleReadingLayout) {
+            if !scrolls_body
+                && !matches!(
+                    action,
+                    Action::OpenThread { .. } | Action::Sidebar | Action::CycleReadingLayout
+                )
+            {
                 self.cancel_pending_write();
             }
         }
         if self.pending_thread.is_some()
+            && !scrolls_body
             && !matches!(
                 action,
-                Action::CancelLoad | Action::Sidebar | Action::CycleReadingLayout
+                Action::CancelLoad
+                    | Action::OpenThread { .. }
+                    | Action::Sidebar
+                    | Action::CycleReadingLayout
             )
         {
             self.cancel_thread();
@@ -528,7 +557,11 @@ impl App {
             }
             Action::First => self.move_cursor(isize::MIN),
             Action::Last => self.move_cursor(isize::MAX),
-            Action::OpenThread { prefer_tag, target } => self.open_thread(prefer_tag, target)?,
+            Action::OpenThread {
+                prefer_tag,
+                target,
+                step,
+            } => self.open_thread(prefer_tag, target, step)?,
             Action::OpenMailbox => self.open_mailbox()?,
             Action::Message(by) => {
                 let selected = self
@@ -943,6 +976,9 @@ impl App {
                     || self.pending_thread.is_some()
                     || self.pending_write.is_some()
             }
+            Condition::SplitReader => {
+                self.mode == Mode::Pager && self.frame_shell().split.is_some()
+            }
         }
     }
 
@@ -1010,7 +1046,26 @@ impl App {
         Ok(draft)
     }
 
-    fn open_thread(&mut self, prefer_tag: &'static str, target: Mode) -> Result<()> {
+    fn open_thread(&mut self, prefer_tag: &'static str, target: Mode, step: isize) -> Result<()> {
+        let row = if step == 0 {
+            self.selected
+        } else {
+            let from = self
+                .pending_thread
+                .as_ref()
+                .and_then(|pending| pending.locate(&self.rows))
+                .unwrap_or(self.selected);
+            from.checked_add_signed(step)
+                .filter(|&row| row < self.rows.len())
+                .context(if step < 0 {
+                    "First thread"
+                } else {
+                    "Last thread"
+                })?
+        };
+        let id = self.rows.get(row).context("no thread selected")?.id.clone();
+        self.cancel_pending_write();
+        self.cancel_thread();
         if self
             .pending
             .as_ref()
@@ -1022,10 +1077,16 @@ impl App {
         let ticket = self.thread_loader.request(ThreadRequest {
             view: self.mailboxes[self.mailbox].clone(),
             query: self.query(),
-            thread: self.selected_thread()?.to_owned(),
+            thread: id.clone(),
             prefer_tag,
         })?;
-        self.pending_thread = Some((ticket, target));
+        self.thread_scroll = None;
+        self.pending_thread = Some(PendingThread {
+            ticket,
+            mode: target,
+            row,
+            id,
+        });
         Ok(())
     }
 

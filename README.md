@@ -80,6 +80,10 @@ toggles full-screen raw source, and `q` returns to the index. `--query` opens a
 one-off Notmuch query. Carta reads `$XDG_CONFIG_HOME/carta/config.toml` by default, with
 `~/.config/carta/config.toml` as the fallback.
 
+With the split reader open, `j` and `k` open the next or previous thread in the
+index. Use the arrow keys, `Ctrl-d` or `Ctrl-u`, or Page Down and Page Up to
+scroll the message. In full-screen mode, `j` and `k` also scroll the body.
+
 With writes enabled, `e`, `#`, and `!` stage archive, trash, and spam review.
 Archive and trash marks name a physical Inbox. If a message appears in two
 account inboxes, open the intended account Inbox to stage its copy. `A` applies

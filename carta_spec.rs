@@ -82,13 +82,18 @@ const fn metadata(field: MessageField, label: &'static str) -> MessageColumn {
     MessageColumn { field, label }
 }
 
-const READ_THREAD: &[A] = &[
-    A::OpenThread {
-        prefer_tag: "unread",
-        target: Mode::Pager,
-    },
-    A::MarkRead,
-];
+const fn read_thread(step: isize) -> [A; 2] {
+    [
+        A::OpenThread {
+            prefer_tag: "unread",
+            target: Mode::Pager,
+            step,
+        },
+        A::MarkRead,
+    ]
+}
+
+const READ_THREAD: &[A] = &read_thread(0);
 
 const POINTERS: &[PointerRule] = &[
     PointerRule {
@@ -388,11 +393,36 @@ const fn open_message(keys: &'static [Key]) -> Binding {
     }
 }
 
+const fn browse_or_scroll(
+    keys: &'static [Key],
+    scroll: &'static [A],
+    browse: &'static [A],
+    label: &'static str,
+) -> Binding {
+    Binding {
+        alternative: Some(Alternative {
+            when: Condition::SplitReader,
+            actions: browse,
+        }),
+        ..binding(MAIL, keys, scroll, label)
+    }
+}
+
 pub const BINDINGS: &[Binding] = &[
     open_message(&[C('o')]),
     open_message(&[Key::Enter]),
-    binding(MAIL, &[C('j')], &[A::Move(1)], "Down"),
-    binding(MAIL, &[C('k')], &[A::Move(-1)], "Up"),
+    browse_or_scroll(
+        &[C('j')],
+        &[A::Move(1)],
+        &read_thread(1),
+        "Next thread or scroll down",
+    ),
+    browse_or_scroll(
+        &[C('k')],
+        &[A::Move(-1)],
+        &read_thread(-1),
+        "Previous thread or scroll up",
+    ),
     binding(MAIL, &[Key::Down], &[A::Move(1)], "Down"),
     binding(MAIL, &[Key::Up], &[A::Move(-1)], "Up"),
     binding(MAIL, &[Ctrl('d')], &[A::Move(5)], "Down five"),
