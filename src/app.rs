@@ -83,6 +83,21 @@ enum ReadRequest {
     DiscoverFolders,
 }
 
+struct RawSource {
+    view: Mailbox,
+    message: MessageSource,
+}
+
+impl RawSource {
+    fn read(self, backend: &Backend, config: &Config) -> Result<Vec<u8>> {
+        let id = self.message.resolve(backend)?;
+        match message_file(backend, config, &self.view, &id)? {
+            Some((_, path)) => fs::read(path).context("read selected Maildir file"),
+            None => backend.raw(&id),
+        }
+    }
+}
+
 struct DraftRequest {
     view: Mailbox,
     message: DraftMessage,
@@ -274,26 +289,21 @@ enum MailWrite {
 }
 
 enum ExportSource {
-    Message {
-        view: Mailbox,
-        source: MessageSource,
-    },
+    Message(RawSource),
     Attachment(AttachmentSource),
 }
 
 impl ExportSource {
     fn read(self, backend: &Backend, config: &Config) -> Result<Vec<u8>> {
         match self {
-            Self::Message { view, source } => {
-                read_raw_message(backend, config, &view, &source.resolve(backend)?)
-            }
+            Self::Message(source) => source.read(backend, config),
             Self::Attachment(source) => source.read(backend, config),
         }
     }
 
     fn saving(&self) -> &'static str {
         match self {
-            Self::Message { .. } => "Saving message source…",
+            Self::Message(_) => "Saving message source…",
             Self::Attachment(_) => "Saving attachment…",
         }
     }
@@ -1607,8 +1617,10 @@ impl App {
                     None
                 } else {
                     Some(
-                        String::from_utf8_lossy(&self.raw_message(self.current_message()?)?)
-                            .into_owned(),
+                        String::from_utf8_lossy(
+                            &self.raw_source()?.read(&self.backend, &self.config)?,
+                        )
+                        .into_owned(),
                     )
                 };
                 self.wrapped_message.get_mut().take();
@@ -1656,8 +1668,7 @@ impl App {
                 self.start_draft_write(DraftWrite::Send(sent_copy), success)?
             }
             Action::OpenBrowser => {
-                let message = self.target_message()?;
-                let raw = self.raw_message(&message)?;
+                let raw = self.raw_source()?.read(&self.backend, &self.config)?;
                 ensure!(
                     !self.config.browser_command.is_empty(),
                     "configure browser_command for raw message viewing"
@@ -2025,36 +2036,11 @@ impl App {
             .context("no message selected")
     }
 
-    fn scoped_messages(&self) -> Result<Vec<Message>> {
-        scoped_messages(&self.backend, &self.query(), self.selected_thread()?)
-    }
-
-    fn target_message(&self) -> Result<Message> {
-        if self.mode == Mode::Pager {
-            return Ok(self.current_message()?.clone());
-        }
-        let message = self
-            .scoped_messages()?
-            .into_iter()
-            .last()
-            .context("no messages match this view")?;
-        Ok(read_copy(
-            &self.backend,
-            &self.config,
-            &self.mailboxes[self.mailbox],
-            &message.id,
-            &message.files,
-        )?
-        .unwrap_or(message))
-    }
-
-    fn raw_message(&self, message: &Message) -> Result<Vec<u8>> {
-        read_raw_message(
-            &self.backend,
-            &self.config,
-            &self.mailboxes[self.mailbox],
-            &message.id,
-        )
+    fn raw_source(&self) -> Result<RawSource> {
+        Ok(RawSource {
+            view: self.mailboxes[self.mailbox].clone(),
+            message: self.message_source()?,
+        })
     }
 
     fn selected_attachment(&self) -> Result<(AttachmentSource, &Attachment)> {
@@ -2556,10 +2542,7 @@ impl App {
                     "A file is already being saved"
                 );
                 let source = match kind {
-                    TextInput::SaveRaw => ExportSource::Message {
-                        view: self.mailboxes[self.mailbox].clone(),
-                        source: self.message_source()?,
-                    },
+                    TextInput::SaveRaw => ExportSource::Message(self.raw_source()?),
                     _ => ExportSource::Attachment(self.selected_attachment()?.0),
                 };
                 let saving = source.saving();
@@ -3365,18 +3348,6 @@ mod tests {
     }
 }
 
-fn scoped_messages(backend: &Backend, query: &str, thread: &str) -> Result<Vec<Message>> {
-    let ids: BTreeSet<_> = backend
-        .message_ids(&format!("({query}) AND {thread}"))?
-        .into_iter()
-        .collect();
-    Ok(backend
-        .thread(thread)?
-        .into_iter()
-        .filter(|message| ids.contains(&message.id))
-        .collect())
-}
-
 fn select_sender(
     config: &Config,
     view: &Mailbox,
@@ -3542,18 +3513,6 @@ fn run_filing(
                 }
             }
         }
-    }
-}
-
-fn read_raw_message(
-    backend: &Backend,
-    config: &Config,
-    view: &Mailbox,
-    id: &str,
-) -> Result<Vec<u8>> {
-    match message_file(backend, config, view, id)? {
-        Some((_, path)) => fs::read(path).context("read selected Maildir file"),
-        None => backend.raw(id),
     }
 }
 

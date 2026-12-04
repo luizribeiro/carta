@@ -189,6 +189,7 @@ impl Backend {
         stream_search(command, cancel, &mut publish).context("run notmuch search")
     }
 
+    #[cfg(test)]
     pub fn thread(&self, query: &str) -> Result<Vec<Message>> {
         self.show_thread(query, false)
     }
