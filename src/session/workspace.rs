@@ -165,8 +165,18 @@ fn CartaWorkspace(mut hooks: Hooks, props: &WorkspaceProps) -> impl Into<AnyElem
     );
 
     let placement = state.layout.map(|layout| layout.placement(columns));
+    let primary = workspace.clone();
     let threads_open = snapshot.panes.iter().any(|pane| pane.id == THREADS);
     let reader_open = snapshot.panes.iter().any(|pane| pane.id == READER);
+    let restore_threads = !threads_open && reader_open && placement.is_none() && !state.quit;
+    hooks.use_effect(
+        move || {
+            if restore_threads {
+                let _ = primary.open(THREADS);
+            }
+        },
+        restore_threads,
+    );
     let reader = workspace.clone();
     hooks.use_effect(
         move || {
@@ -203,8 +213,8 @@ fn CartaWorkspace(mut hooks: Hooks, props: &WorkspaceProps) -> impl Into<AnyElem
             Pane(key: THREADS, id: THREADS, title: "Carta") {
                 CartaPane(ui: props.ui.clone(), pane: WorkspacePane::Primary, columns: columns)
             }
-            #(placement.map(|placement| element! {
-                Pane(key: READER, id: READER, title: "Carta Reader", placement: Some(placement)) {
+            #((placement.is_some() || restore_threads).then(|| element! {
+                Pane(key: READER, id: READER, title: "Carta Reader", placement: placement) {
                     CartaPane(ui: props.ui.clone(), pane: WorkspacePane::Reader, columns: columns)
                 }
             }))

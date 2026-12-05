@@ -78,8 +78,19 @@ def smoke(rex, binary, profile, work):
     assert windows()[0]["focused_block_id"] == reader
     capture(reader, "Message 2/2")
 
-    press(reader, "q")
+    rex("block", "close", "-s", session, reader)
     wait_for("reader closing", lambda: layout().get("block_id") == threads)
+    capture(threads, "Message 2/2")
+    capture(threads, SECOND_BODY)
+    press(threads, "q")
+    capture(threads, "1 threads")
+
+    press(threads, "o")
+    reopened = split("vertical")
+    assert reopened != reader
+    capture(reopened, "Subject:")
+    press(reopened, "q")
+    wait_for("reopened reader closing", lambda: layout().get("block_id") == threads)
     capture(threads, "1 threads")
 
     def editor_block():
@@ -101,8 +112,25 @@ def smoke(rex, binary, profile, work):
     rex("send", "-b", threads, "\x1b[200~discard\x1b[201~")
     press(threads, "enter")
     capture(threads, "Editor session discarded")
+
+    press(threads, "o")
+    reader = split("vertical")
+    capture(reader, "Subject:")
+    rex("block", "close", "-s", session, threads)
+    wait_for("thread pane closing", lambda: layout().get("block_id") == reader)
+    press(reader, "q")
+    threads = wait_for(
+        "thread pane restored",
+        lambda: layout().get("block_id"),
+        lambda block: block is not None and block != reader,
+    )
+    capture(threads, "1 threads")
+
     press(threads, "q")
-    rex("wait", "-s", session, "--for", "8s", threads)
+    wait_for(
+        "Carta pane closing",
+        lambda: threads not in rex("block", "ls", "--all", "--quiet", "--short=false").splitlines(),
+    )
 
 
 def main():
