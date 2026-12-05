@@ -16,6 +16,9 @@ use std::{
     time::Duration,
 };
 
+#[cfg(test)]
+mod workspace;
+
 enum Event {
     Input(Input),
     Mailbox(LoadResult<Vec<Row>>),

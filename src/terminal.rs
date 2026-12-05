@@ -56,7 +56,7 @@ pub struct SplitPane {
     pub scroll: usize,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 pub enum SplitPlacement {
     Right,
     Bottom,
