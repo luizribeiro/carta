@@ -983,11 +983,13 @@ fn rule(rect: Rect, direction: SplitPlacement) -> AnyElement<'static> {
     )
 }
 
-fn render_frame(frame: &Frame, width: u16, height: u16) -> AnyElement<'static> {
-    let layout = Layout::frame(width, height, frame);
-    let width = usize::from(width);
-    let height = usize::from(height);
-    let mut regions = Vec::new();
+fn chrome_regions(
+    regions: &mut Vec<AnyElement<'static>>,
+    frame: &Frame,
+    (width, height): (u16, u16),
+    title: Option<&str>,
+) {
+    let (width, height) = (usize::from(width), usize::from(height));
     let show_prompt = frame.prompt.is_some() && height > 0;
     let top_rows = height - usize::from(show_prompt);
     let mut bar = |y, text, ink| {
@@ -999,8 +1001,8 @@ fn render_frame(frame: &Frame, width: u16, height: u16) -> AnyElement<'static> {
         };
         regions.push(region(area, vec![line(text, width, ink)]));
     };
-    if top_rows > 0 {
-        bar(0, &frame.title, STATUS);
+    if let Some(title) = title.filter(|_| top_rows > 0) {
+        bar(0, title, STATUS);
     }
     if top_rows > 1 {
         bar(top_rows.saturating_sub(2).max(1), &frame.status, STATUS);
@@ -1011,7 +1013,9 @@ fn render_frame(frame: &Frame, width: u16, height: u16) -> AnyElement<'static> {
     if let Some(prompt) = frame.prompt.as_ref().filter(|_| show_prompt) {
         bar(height - 1, prompt, HEADING);
     }
+}
 
+fn primary_regions(regions: &mut Vec<AnyElement<'static>>, frame: &Frame, layout: &Layout) {
     if layout.sidebar.width > 0 {
         regions.push(region(
             layout.sidebar,
@@ -1087,11 +1091,10 @@ fn render_frame(frame: &Frame, width: u16, height: u16) -> AnyElement<'static> {
             .collect()
     };
     regions.push(region(primary, primary_lines));
+}
 
-    if let Some((rect, direction)) = layout.split_rule {
-        regions.push(rule(rect, direction));
-    }
-    if let Some((detail, split)) = layout.detail.zip(frame.split.as_ref()) {
+fn detail_regions(regions: &mut Vec<AnyElement<'static>>, frame: &Frame, layout: &Layout) {
+    if let Some((detail, split)) = layout.detail.as_ref().zip(frame.split.as_ref()) {
         let mut top = Vec::new();
         if detail.top.height > 0 && !split.title.is_empty() {
             top.push(line(&split.title, detail.top.width, HEADING));
@@ -1116,6 +1119,17 @@ fn render_frame(frame: &Frame, width: u16, height: u16) -> AnyElement<'static> {
                 .collect(),
         ));
     }
+}
+
+fn render_frame(frame: &Frame, width: u16, height: u16) -> AnyElement<'static> {
+    let layout = Layout::frame(width, height, frame);
+    let mut regions = Vec::new();
+    chrome_regions(&mut regions, frame, (width, height), Some(&frame.title));
+    primary_regions(&mut regions, frame, &layout);
+    if let Some((rect, direction)) = layout.split_rule {
+        regions.push(rule(rect, direction));
+    }
+    detail_regions(&mut regions, frame, &layout);
 
     element! {
         View(width: width as u32, height: height as u32, background_color: BACKGROUND) {
