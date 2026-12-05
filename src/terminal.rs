@@ -268,27 +268,6 @@ fn Terminal(props: &TerminalProps, mut hooks: Hooks) -> impl Into<AnyElement<'st
     }
 }
 
-pub fn run_with_updates(
-    initial: Frame,
-    interval: Option<Duration>,
-    updates: smol::channel::Receiver<Update>,
-    update: impl FnMut(Input) -> Update + Send + 'static,
-) -> anyhow::Result<ExitReason> {
-    let session = Arc::new(Mutex::new(Session {
-        update: Box::new(update),
-        exit: None,
-    }));
-    let mut terminal = element!(Terminal(
-        initial: initial,
-        interval: interval,
-        session: Some(session.clone()),
-        updates: Some(updates),
-    ));
-    smol::block_on(terminal.fullscreen().enable_mouse_capture().ignore_ctrl_c())?;
-    let exit = session.lock().unwrap().exit.unwrap_or(ExitReason::Exit);
-    Ok(exit)
-}
-
 pub fn body_height(height: u16, has_prompt: bool) -> usize {
     usize::from(height).saturating_sub(3 + usize::from(has_prompt))
 }
