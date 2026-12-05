@@ -944,12 +944,10 @@ impl App {
         Ok(app)
     }
 
-    #[cfg(test)]
     pub fn enable_workspace(&mut self) {
         self.pane_sizes = Some(PaneSizes::default());
     }
 
-    #[cfg(test)]
     fn resize_pane(&mut self, pane: PointerPane, width: u16, height: u16) -> AppUpdate {
         let Some(sizes) = &mut self.pane_sizes else {
             return AppUpdate::Keep;
@@ -973,7 +971,6 @@ impl App {
                 self.height = height;
                 Ok(())
             }
-            #[cfg(test)]
             Input::PaneResize(pane, width, height) => return self.resize_pane(pane, width, height),
             Input::Key(event) => self.handle_key(event),
             Input::Pointer(event)

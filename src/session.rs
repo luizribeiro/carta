@@ -17,6 +17,8 @@ use std::{
 };
 
 #[cfg(test)]
+mod launch;
+#[cfg(test)]
 mod rex_editor;
 #[cfg(test)]
 mod workspace;
