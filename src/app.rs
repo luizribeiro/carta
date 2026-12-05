@@ -973,6 +973,13 @@ impl App {
             }
             Input::PaneResize(pane, width, height) => return self.resize_pane(pane, width, height),
             Input::Key(event) => self.handle_key(event),
+            Input::Paste(paste) => {
+                let Some((_, text)) = &mut self.prompt else {
+                    return AppUpdate::Keep;
+                };
+                text.extend(paste.chars().filter(|ch| !ch.is_control()));
+                Ok(())
+            }
             Input::Pointer(event)
                 if self.prompt.is_some()
                     || (matches!(event.action, PointerAction::Click(_))
@@ -4280,6 +4287,23 @@ mod tests {
                 expected
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn paste_appends_printable_text_only_to_a_prompt() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut app = app_fixture(root.path())?;
+        assert_eq!(app.update(Input::Paste("q".into())), AppUpdate::Keep);
+        app.act(Action::Prompt(PromptId::Limit))?;
+        assert_eq!(
+            app.update(Input::Paste("from:café\x1b\n".into())),
+            AppUpdate::Redraw
+        );
+        assert_eq!(
+            app.prompt.as_ref().map(|(_, text)| text.as_str()),
+            Some("from:café")
+        );
         Ok(())
     }
 

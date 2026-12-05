@@ -94,6 +94,7 @@ pub enum PointerAction {
 
 pub enum Input {
     Key(iocraft::KeyEvent),
+    Paste(String),
     Resize(u16, u16),
     PaneResize(PointerPane, u16, u16),
     Tick,

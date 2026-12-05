@@ -221,6 +221,7 @@ fn CartaPane(mut hooks: Hooks, props: &PaneProps) -> impl Into<AnyElement<'stati
         }
         let input = match event {
             TerminalEvent::Key(key) if key.kind != KeyEventKind::Release => Input::Key(key),
+            TerminalEvent::BracketedPaste(text) => Input::Paste(text),
             TerminalEvent::FullscreenMouse(event) => {
                 let Some(pointer) =
                     terminal::pane_pointer_event(&displayed, pane, size, columns, event)
