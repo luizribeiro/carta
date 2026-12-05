@@ -1241,6 +1241,29 @@ fn render_frame(frame: &Frame, width: u16, height: u16) -> AnyElement<'static> {
     .into()
 }
 
+pub fn render_pane(
+    frame: &Frame,
+    pane: WorkspacePane,
+    size: (u16, u16),
+    workspace_width: u16,
+) -> AnyElement<'static> {
+    let layout = Layout::pane(pane, size, workspace_width, frame);
+    let mut regions = Vec::new();
+    let title = (pane == WorkspacePane::Primary).then_some(frame.title.as_str());
+    chrome_regions(&mut regions, frame, size, title);
+    match pane {
+        WorkspacePane::Primary => primary_regions(&mut regions, frame, &layout),
+        WorkspacePane::Reader => detail_regions(&mut regions, frame, &layout),
+    }
+    let (width, height) = size;
+    element! {
+        View(width: width, height: height, background_color: BACKGROUND) {
+            #(regions)
+        }
+    }
+    .into()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1450,6 +1473,10 @@ mod tests {
         assert_eq!(hit(29), Some(PointerPane::Sidebar));
         assert_eq!(hit(30), None);
         assert_eq!(hit(31), Some(PointerPane::Primary));
+        let rendered = render_pane(&frame, WorkspacePane::Primary, size, 180).to_string();
+        assert!(rendered.contains("Date  Subject"));
+        assert!(rendered.contains("Thread 12"));
+        assert!(!rendered.contains("Message preview"));
     }
 
     #[test]
@@ -1473,6 +1500,10 @@ mod tests {
         assert_eq!(hit(26, 1), Some(PointerPane::Detail));
         assert_eq!(hit(26, 3), Some(PointerPane::Detail));
         assert_eq!(hit(26, 9), None);
+        let rendered = render_pane(&frame, WorkspacePane::Reader, size, 100).to_string();
+        let rows = rendered.lines().collect::<Vec<_>>();
+        assert!(rows[3].contains("Body line 04"));
+        assert!(rows[9].contains("Search: fixture"));
     }
 
     #[test]
@@ -1631,17 +1662,19 @@ mod tests {
         frame.selected = None;
         frame.scroll = 5;
         assert_eq!(primary_body_size(70, 10, &frame), (52, 5));
-        let layout = Layout::frame(70, 10, &frame);
-        let mut view = render_frame(&frame, 70, 10);
-        let rendered = view.to_string();
+        let size = (70, 10);
+        let layout = Layout::primary_pane(size, 70, &frame);
+        let rendered = render_pane(&frame, WorkspacePane::Primary, size, 70).to_string();
         let rows = rendered.lines().collect::<Vec<_>>();
         assert!(rows[1].contains("From: sender"));
         assert!(rows[2].contains("To: mailbox"));
         assert!(rows[3].contains("Thread 05"));
         assert_eq!(
-            pointer_event(
+            pane_pointer_event(
                 &frame,
-                (70, 10),
+                WorkspacePane::Primary,
+                size,
+                70,
                 FullscreenMouseEvent::new(
                     MouseEventKind::Down(MouseButton::Left),
                     layout.primary.x as u16,
