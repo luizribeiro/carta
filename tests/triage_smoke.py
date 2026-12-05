@@ -215,10 +215,14 @@ def exercise_failed_tags(terminal, work, env):
     expect_count(env, f"{DECOY} AND tag:spam-review", 1)
     expect_count(env, f"{DECOY} AND tag:unread", 0)
     terminal.send("U")
+    expect_count(env, f"{SECOND} AND tag:unread", 0)
+    expect_count(env, f"{DECOY} AND tag:unread", 0)
+    terminal.send("k")
+    terminal.send("U")
     expect_count(env, f"{DECOY} AND tag:unread", 1)
     expect_count(env, f"{DECOY} AND tag:spam-review", 1)
     expect_count(env, f"{FIRST} AND tag:unread", 1)
-    expect_count(env, f"{SECOND} AND tag:unread", 1)
+    expect_count(env, f"{SECOND} AND tag:unread", 0)
     start = len(terminal.output)
     terminal.send("gu")
     terminal.expect("Carta · Unread · 2 threads", after=start)
@@ -266,7 +270,7 @@ def main():
     for fail in (False, True):
         with tempfile.TemporaryDirectory(prefix="carta-smoke-triage-") as directory:
             work = Path(directory)
-            profile, env = create_fixture(work, archive=True, duplicate=True, trash=True)
+            profile, env = create_fixture(work, archive=True, duplicate=not fail, trash=True)
             # Use only the explicit routes in this fixture. The archive hook in
             # terminal_smoke expects a different message and destination.
             profile.write_text(

@@ -45,6 +45,10 @@ pub(crate) struct TagDelta {
 }
 
 impl TagDelta {
+    pub(crate) fn adds_tag(&self) -> bool {
+        self.add.is_some()
+    }
+
     pub(crate) fn apply_to(&self, tags: &mut Vec<String>) {
         tags.retain(|tag| !self.remove.contains(tag));
         if let Some(tag) = &self.add

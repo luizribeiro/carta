@@ -126,6 +126,9 @@ source saves continue in the background after you choose a destination.
 With writes enabled, `e`, `#`, and `!` stage archive, trash, and spam review.
 These tag updates and `U` for unread run in the background. You can keep
 browsing and press `A` while earlier marks are still being written.
+After adding an archive, trash, or spam review mark to the current selection,
+Carta advances to the next thread in the index or the next message in the
+reader. At the end of a thread, the reader opens the next thread if available.
 Archive and trash marks name a physical Inbox. If a message appears in two
 account inboxes, open the intended account Inbox to stage its copy. `A` applies
 explicit moves first and then runs the configured automatic move command in the

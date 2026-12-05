@@ -408,6 +408,7 @@ pub enum WriteResult {
         result: Result<()>,
     },
     TagsUpdated {
+        advance: Option<TriageAdvance>,
         changes: BTreeMap<String, TagDelta>,
         result: Result<()>,
     },
@@ -505,6 +506,13 @@ struct TagJob {
     view: Mailbox,
     operation: TagOperation,
     targets: TagTargets,
+    advance: Option<TriageAdvance>,
+}
+
+pub struct TriageAdvance {
+    mailbox_revision: u64,
+    thread: String,
+    message: Option<String>,
 }
 
 impl MailSelection {
@@ -785,10 +793,15 @@ impl App {
                             let result = writer.mark_read(&id);
                             WriteResult::MarkedRead { id, result }
                         }
-                        MailWrite::UpdateTags(job) => {
+                        MailWrite::UpdateTags(mut job) => {
                             let mut changes = BTreeMap::new();
+                            let advance = job.advance.take();
                             let result = run_tag_job(&writer, &write_config, job, &mut changes);
-                            WriteResult::TagsUpdated { changes, result }
+                            WriteResult::TagsUpdated {
+                                advance,
+                                changes,
+                                result,
+                            }
                         }
                         MailWrite::Maintain(task) => WriteResult::MaintenanceFinished(
                             run_maintenance(task, &writer, &write_config, &finished),
@@ -1327,7 +1340,11 @@ impl App {
     pub fn write_finished(&mut self, result: WriteResult) -> AppUpdate {
         match result {
             WriteResult::MarkedRead { id, result } => self.read_mark_finished(&id, result),
-            WriteResult::TagsUpdated { changes, result } => self.tags_finished(changes, result),
+            WriteResult::TagsUpdated {
+                advance,
+                changes,
+                result,
+            } => self.tags_finished(advance, changes, result),
             WriteResult::MaintenanceReindexing => {
                 if let Some(maintenance) = &mut self.active_maintenance {
                     maintenance.reindexing = true;
@@ -1374,19 +1391,68 @@ impl App {
         self.resume_pending_write();
     }
 
-    fn tags_finished(&mut self, changes: BTreeMap<String, TagDelta>, result: Result<()>) {
+    fn tags_finished(
+        &mut self,
+        advance: Option<TriageAdvance>,
+        changes: BTreeMap<String, TagDelta>,
+        result: Result<()>,
+    ) {
         self.pending_tags -= 1;
+        let added = changes.values().any(TagDelta::adds_tag);
         self.apply_tag_changes(changes);
+        let advanced = if result.is_ok()
+            && added
+            && let Some(advance) = advance
+        {
+            self.advance_after_triage(advance)
+                .context("Could not advance after updating tags")
+        } else {
+            Ok(())
+        };
         let refreshed = if self.pending_tags == 0 {
             self.refresh_open_mailbox()
                 .context("Could not refresh mailbox after updating tags")
         } else {
             Ok(())
         };
-        if let Err(error) = result.context("Could not update tags").and(refreshed) {
+        if let Err(error) = result
+            .context("Could not update tags")
+            .and(advanced)
+            .and(refreshed)
+        {
             self.write_notice = Some(format!("{error:#}"));
         }
         self.resume_pending_write();
+    }
+
+    fn advance_after_triage(&mut self, advance: TriageAdvance) -> Result<()> {
+        if self.mailbox_revision != advance.mailbox_revision
+            || self.selected_thread().ok() != Some(advance.thread.as_str())
+            || self
+                .pending
+                .as_ref()
+                .is_some_and(|request| request.switch || request.limit != self.limit)
+            || self.pending_read.is_some()
+            || self.pending_write.is_some()
+            || self.prompt.is_some()
+        {
+            return Ok(());
+        }
+        match (self.mode, advance.message) {
+            (Mode::Index, None) => self.move_cursor(1),
+            (Mode::Pager, Some(id)) if self.current_message().is_ok_and(|msg| msg.id == id) => {
+                if self.message + 1 < self.messages.len() {
+                    self.change_message(1)?;
+                } else if self.selected + 1 < self.rows.len() {
+                    self.open_thread("unread", Mode::Pager, 1)?;
+                } else {
+                    return Ok(());
+                }
+                self.after(Self::mark_current_read)?;
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     fn apply_tag_changes(&mut self, changes: BTreeMap<String, TagDelta>) {
@@ -2826,6 +2892,8 @@ impl App {
             );
         }
         let view = view.clone();
+        let advance_on_add = !self.target_tagged
+            && matches!(operation, TagOperation::Stage(_) | TagOperation::Toggle(_));
         let targets = if matches!(operation, TagOperation::Unread)
             && self.mode != Mode::Pager
             && !self.target_tagged
@@ -2837,11 +2905,24 @@ impl App {
         } else {
             TagTargets::Selected(self.mail_selection()?)
         };
+        let advance = self
+            .selected_thread()
+            .ok()
+            .filter(|_| advance_on_add)
+            .map(|thread| TriageAdvance {
+                mailbox_revision: self.mailbox_revision,
+                thread: thread.to_owned(),
+                message: match &targets {
+                    TagTargets::Selected(MailSelection::Message(id)) => Some(id.clone()),
+                    _ => None,
+                },
+            });
         self.writes
             .try_send(MailWrite::UpdateTags(TagJob {
                 view,
                 operation,
                 targets,
+                advance,
             }))
             .context("mail writer stopped")?;
         self.pending_tags += 1;
