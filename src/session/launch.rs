@@ -80,7 +80,10 @@ fn update_workspace(
                 app.run_external_with_editor(|editor| rex.run(editor));
             }
             while let Ok(input) = inputs.try_recv() {
-                if matches!(input, Input::Resize(..) | Input::PaneResize(..)) {
+                if matches!(
+                    input,
+                    Input::Resize(..) | Input::PaneResize(..) | Input::ReaderClosed
+                ) {
                     app.update(input);
                 }
             }

@@ -639,6 +639,7 @@ pub struct App {
     first_body_page: Option<FirstBodyPage>,
     thread_scroll: Option<usize>,
     reading_layout: usize,
+    reader_closed: bool,
     revision: u64,
     mailbox_revision: u64,
     chooser: usize,
@@ -918,6 +919,7 @@ impl App {
             first_body_page: None,
             thread_scroll: None,
             reading_layout: 0,
+            reader_closed: false,
             revision: 0,
             mailbox_revision: 0,
             chooser: 0,
@@ -972,6 +974,10 @@ impl App {
                 Ok(())
             }
             Input::PaneResize(pane, width, height) => return self.resize_pane(pane, width, height),
+            Input::ReaderClosed => {
+                self.reader_closed = true;
+                Ok(())
+            }
             Input::Key(event) => self.handle_key(event),
             Input::Paste(paste) => {
                 let Some((_, text)) = &mut self.prompt else {
@@ -1979,6 +1985,7 @@ impl App {
             }
             Action::Sidebar => self.sidebar = !self.sidebar,
             Action::CycleReadingLayout => {
+                self.reader_closed = false;
                 self.reading_layout = (self.reading_layout + 1) % generated::READING_LAYOUTS.len();
                 self.scroll = ScrollPosition::Start(0);
                 self.status = match generated::READING_LAYOUTS[self.reading_layout] {
@@ -2785,6 +2792,9 @@ impl App {
     }
 
     fn enter(&mut self, mode: Mode) -> Result<()> {
+        if mode == Mode::Pager {
+            self.reader_closed = false;
+        }
         if mode == Mode::DraftAttachments {
             ensure!(self.draft.is_some(), "No draft to manage");
             self.draft_attachment = 0;
@@ -3490,6 +3500,9 @@ impl App {
     }
 
     fn split_message(&self, heading: &str, metadata: Vec<String>) -> Option<SplitPane> {
+        if self.reader_closed {
+            return None;
+        }
         let (placement, percent) = match generated::READING_LAYOUTS[self.reading_layout] {
             ReadingLayout::Adaptive {
                 side_at,
@@ -4304,6 +4317,25 @@ mod tests {
             app.prompt.as_ref().map(|(_, text)| text.as_str()),
             Some("from:café")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn reader_can_reopen_after_native_close_in_one_input_burst() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut app = app_fixture(root.path())?;
+        app.enable_workspace();
+        app.enter(Mode::Pager)?;
+        app.update(Input::ReaderClosed);
+        assert!(app.frame_shell().split.is_none());
+
+        app.back()?;
+        app.enter(Mode::Pager)?;
+        assert!(app.frame_shell().split.is_some());
+
+        app.update(Input::ReaderClosed);
+        app.act(Action::CycleReadingLayout)?;
+        assert!(app.frame_shell().split.is_some());
         Ok(())
     }
 

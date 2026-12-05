@@ -97,6 +97,7 @@ pub enum Input {
     Paste(String),
     Resize(u16, u16),
     PaneResize(PointerPane, u16, u16),
+    ReaderClosed,
     Tick,
     Pointer(Pointer),
 }

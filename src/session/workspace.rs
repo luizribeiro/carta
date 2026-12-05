@@ -9,7 +9,8 @@ use std::{
 use iocraft::prelude::*;
 use smol::channel::Sender;
 use umux::{
-    Direction, Pane, Placement, PlacementError, Shared, Workspace, use_shared, use_workspace,
+    Direction, Pane, Placement, PlacementError, Shared, Workspace, WorkspaceEvent, use_shared,
+    use_workspace,
 };
 
 use crate::terminal::{self, Frame, Input, PointerPane, SplitPlacement, WorkspacePane};
@@ -51,6 +52,7 @@ impl ReaderLayout {
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct WorkspaceState {
     layout: Option<ReaderLayout>,
+    layout_revision: u64,
     quit: bool,
 }
 
@@ -66,6 +68,7 @@ impl Ui {
     pub(super) fn new(frame: Frame, inputs: Sender<Input>) -> Self {
         let state = WorkspaceState {
             layout: ReaderLayout::frame(&frame),
+            layout_revision: 0,
             quit: false,
         };
         Self {
@@ -84,7 +87,10 @@ impl Ui {
         let layout = ReaderLayout::frame(&frame);
         self.frame.set(Arc::new(frame));
         if self.state.get().layout != layout {
-            self.state.update(|state| state.layout = layout);
+            self.state.update(|state| {
+                state.layout = layout;
+                state.layout_revision = state.layout_revision.wrapping_add(1);
+            });
         }
     }
 
@@ -125,6 +131,17 @@ fn CartaWorkspace(mut hooks: Hooks, props: &WorkspaceProps) -> impl Into<AnyElem
         },
         extent.map(|size| (size.columns, size.rows)),
     );
+    let mut native_reader_closed = hooks.use_ref(|| false);
+    let mut events = workspace.subscribe();
+    let inputs = props.ui.inputs.clone();
+    hooks.use_future(async move {
+        while !events.is_closed() {
+            if matches!(events.recv().await, Ok(WorkspaceEvent::Closed { id, by_host: true }) if id == READER) {
+                native_reader_closed.set(true);
+                let _ = inputs.try_send(Input::ReaderClosed);
+            }
+        }
+    });
     let inputs = props.ui.inputs.clone();
     let interval = props.interval;
     hooks.use_future(async move {
@@ -148,6 +165,18 @@ fn CartaWorkspace(mut hooks: Hooks, props: &WorkspaceProps) -> impl Into<AnyElem
     );
 
     let placement = state.layout.map(|layout| layout.placement(columns));
+    let threads_open = snapshot.panes.iter().any(|pane| pane.id == THREADS);
+    let reader_open = snapshot.panes.iter().any(|pane| pane.id == READER);
+    let reader = workspace.clone();
+    hooks.use_effect(
+        move || {
+            if native_reader_closed.get() && state.layout.is_some() {
+                native_reader_closed.set(false);
+                let _ = reader.open(READER);
+            }
+        },
+        state.layout_revision,
+    );
     let reflow = hooks.use_async_handler(move |placement| {
         let workspace = workspace.clone();
         async move {
@@ -158,9 +187,7 @@ fn CartaWorkspace(mut hooks: Hooks, props: &WorkspaceProps) -> impl Into<AnyElem
             }
         }
     });
-    let both_open = [THREADS, READER]
-        .iter()
-        .all(|id| snapshot.panes.iter().any(|pane| pane.id == *id));
+    let both_open = threads_open && reader_open;
     let live_placement = placement.clone();
     hooks.use_effect(
         move || {
@@ -176,8 +203,8 @@ fn CartaWorkspace(mut hooks: Hooks, props: &WorkspaceProps) -> impl Into<AnyElem
             Pane(key: THREADS, id: THREADS, title: "Carta") {
                 CartaPane(ui: props.ui.clone(), pane: WorkspacePane::Primary, columns: columns)
             }
-            #(placement.is_some().then(|| element! {
-                Pane(key: READER, id: READER, title: "Carta Reader", placement: placement) {
+            #(placement.map(|placement| element! {
+                Pane(key: READER, id: READER, title: "Carta Reader", placement: Some(placement)) {
                     CartaPane(ui: props.ui.clone(), pane: WorkspacePane::Reader, columns: columns)
                 }
             }))

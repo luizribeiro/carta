@@ -120,7 +120,11 @@ fn apply_inputs(
     inputs: &Receiver<Input>,
     mut apply: impl FnMut(Input) -> AppUpdate,
 ) -> AppUpdate {
+    let reader_closed = matches!(first, Input::ReaderClosed);
     let mut update = apply(first);
+    if reader_closed {
+        return update;
+    }
     for _ in 1..32 {
         if matches!(update, AppUpdate::Exit | AppUpdate::Suspend) {
             break;
@@ -128,9 +132,13 @@ fn apply_inputs(
         let Ok(input) = inputs.try_recv() else {
             break;
         };
+        let reader_closed = matches!(input, Input::ReaderClosed);
         let next = apply(input);
         if next != AppUpdate::Keep {
             update = next;
+        }
+        if reader_closed {
+            break;
         }
     }
     update
