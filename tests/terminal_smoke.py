@@ -751,7 +751,8 @@ def exercise_reader_ui(terminal):
     )
     sent = int(datetime(2025, 1, 1, 12, tzinfo=timezone.utc).timestamp())
     expected_age = (int(time.time()) - sent) // (365 * 24 * 60 * 60)
-    if not re.search(rb"\b" + str(expected_age).encode() + rb"y\s+Fixture Sender", terminal.output):
+    text_output = re.sub(rb"\x1b\[[0-9;]*m", b"", terminal.output)
+    if not re.search(rb"\b" + str(expected_age).encode() + rb"y\s+Fixture Sender", text_output):
         raise AssertionError("The thread list did not show the fixture's relative age")
 
     start = len(terminal.output)

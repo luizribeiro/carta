@@ -1,4 +1,4 @@
-use carta_codegen::Mode;
+use carta_codegen::{Mode, TagBadge, ThreadField};
 use iocraft::prelude::*;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -15,6 +15,7 @@ pub struct Frame {
     pub help: String,
     pub prompt: Option<String>,
     pub sidebar: Vec<String>,
+    pub sidebar_selected: Option<usize>,
     pub scroll: usize,
     pub column_header: Option<String>,
     pub metadata: Vec<String>,
@@ -22,11 +23,27 @@ pub struct Frame {
     pub thread_rows: Option<ThreadRows>,
 }
 
+impl Frame {
+    fn line_count(&self) -> usize {
+        self.thread_rows
+            .as_ref()
+            .map_or(self.lines.len(), |threads| threads.rows.len())
+    }
+}
+
 #[derive(Clone)]
 pub struct ThreadRows {
     pub mode: Mode,
     pub mailbox_revision: u64,
-    pub ids: Vec<String>,
+    pub rows: Vec<ThreadRow>,
+}
+
+#[derive(Clone)]
+pub struct ThreadRow {
+    pub id: String,
+    pub columns: Vec<(ThreadField, String)>,
+    pub unread: bool,
+    pub badges: Vec<&'static TagBadge>,
 }
 
 #[derive(Clone)]
@@ -270,8 +287,9 @@ pub fn body_height(height: u16, has_prompt: bool) -> usize {
 }
 
 fn first_visible_line(frame: &Frame, rows: usize) -> usize {
-    let start = scroll_start(frame.lines.len(), frame.scroll, rows);
-    match frame.selected.filter(|index| *index < frame.lines.len()) {
+    let count = frame.line_count();
+    let start = scroll_start(count, frame.scroll, rows);
+    match frame.selected.filter(|index| *index < count) {
         Some(index) if rows > 0 => start.clamp((index + 1).saturating_sub(rows), index),
         _ => start,
     }
@@ -748,7 +766,7 @@ fn pointer_event(frame: &Frame, size: (u16, u16), event: FullscreenMouseEvent) -
             match (pane, &frame.thread_rows) {
                 (PointerPane::Primary, Some(threads)) => PointerAction::ThreadClick {
                     row: y - layout.primary.y,
-                    id: threads.ids.get(row)?.clone(),
+                    id: threads.rows.get(row)?.id.clone(),
                     mode: threads.mode,
                     mailbox_revision: threads.mailbox_revision,
                 },
@@ -772,7 +790,7 @@ fn pointer_event(frame: &Frame, size: (u16, u16), event: FullscreenMouseEvent) -
         let row = first_visible_line(frame, layout.primary.height) + y - layout.primary.y;
         return pane(
             PointerPane::Primary,
-            (row < frame.lines.len()).then_some(row),
+            (row < frame.line_count()).then_some(row),
         );
     }
     if wheel.is_some()
@@ -812,29 +830,40 @@ fn region(rect: Rect, content: Vec<AnyElement<'static>>) -> AnyElement<'static> 
     .into()
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 struct Ink {
     foreground: Option<Color>,
     background: Option<Color>,
     weight: Weight,
 }
 
-const CHROME: Ink = Ink {
-    foreground: Some(Color::Cyan),
-    background: None,
-    weight: Weight::Bold,
-};
-
-const SECONDARY: Ink = Ink {
+// Indexed colors from the NeoMutt Monokai palette.
+const BACKGROUND: Color = Color::AnsiValue(234);
+const GRAY: Color = Color::AnsiValue(245);
+const DARK_GRAY: Color = Color::AnsiValue(235);
+const CURSOR: Color = Color::AnsiValue(238);
+const BODY: Ink = Ink {
     foreground: Some(Color::Grey),
     background: None,
     weight: Weight::Normal,
 };
-
+const SECONDARY: Ink = Ink {
+    foreground: Some(GRAY),
+    ..BODY
+};
+const STATUS: Ink = Ink {
+    background: Some(DARK_GRAY),
+    ..SECONDARY
+};
 const SELECTED: Ink = Ink {
     foreground: Some(Color::White),
-    background: Some(Color::AnsiValue(24)),
-    weight: Weight::Normal,
+    background: Some(CURSOR),
+    ..BODY
+};
+const HEADING: Ink = Ink {
+    foreground: Some(Color::White),
+    weight: Weight::Bold,
+    ..BODY
 };
 
 fn line(text: &str, width: usize, ink: Ink) -> AnyElement<'static> {
@@ -851,14 +880,88 @@ fn line(text: &str, width: usize, ink: Ink) -> AnyElement<'static> {
     .into()
 }
 
+fn thread_line(row: &ThreadRow, width: usize, selected: bool) -> AnyElement<'static> {
+    let triaged = !row.badges.is_empty();
+    let triaged_weight =
+        if triaged && std::env::var("NO_COLOR").is_ok_and(|value| !value.is_empty()) {
+            Weight::Light
+        } else {
+            Weight::Normal
+        };
+    let mut remaining = width;
+    let mut contents = Vec::new();
+    let mut push = |text: &str, color, weight| {
+        if remaining == 0 {
+            return;
+        }
+        let clipped = clip_line(text, remaining);
+        remaining = if clipped == clean_line(text) {
+            remaining
+                - clipped
+                    .graphemes(true)
+                    .map(UnicodeWidthStr::width)
+                    .sum::<usize>()
+        } else {
+            0
+        };
+        contents.push(MixedTextContent::new(clipped).color(color).weight(weight));
+    };
+    for (index, (field, text)) in row.columns.iter().enumerate() {
+        let (color, weight) = if triaged {
+            (GRAY, triaged_weight)
+        } else if selected {
+            (Color::White, Weight::Normal)
+        } else {
+            match field {
+                ThreadField::Age => (Color::AnsiValue(198), Weight::Normal),
+                ThreadField::Authors if row.unread => (Color::AnsiValue(112), Weight::Bold),
+                ThreadField::Authors => (Color::AnsiValue(112), Weight::Normal),
+                ThreadField::Subject if row.unread => (Color::White, Weight::Normal),
+                ThreadField::Subject => (Color::Grey, Weight::Normal),
+                _ => (GRAY, Weight::Normal),
+            }
+        };
+        if index > 0 {
+            push(" ", color, weight);
+        }
+        push(text, color, weight);
+    }
+    for (index, badge) in row.badges.iter().enumerate() {
+        let prefix = if index == 0 { "  [" } else { ", " };
+        let suffix = if index + 1 == row.badges.len() {
+            "]"
+        } else {
+            ""
+        };
+        let color = match badge.tag {
+            "spam-review" => Color::AnsiValue(160),
+            "to-archive" => Color::AnsiValue(81),
+            "to-trash" => Color::AnsiValue(141),
+            _ => GRAY,
+        };
+        push(
+            &format!("{prefix}{}{suffix}", badge.label),
+            color,
+            Weight::Normal,
+        );
+    }
+
+    element! {
+        View(height: 1, flex_shrink: 0.0, background_color: selected.then_some(CURSOR)) {
+            MixedText(contents: contents, wrap: TextWrap::NoWrap)
+        }
+    }
+    .into()
+}
+
 fn rule(rect: Rect, direction: SplitPlacement) -> AnyElement<'static> {
     let bar = match direction {
         SplitPlacement::Right => "│".to_owned(),
         SplitPlacement::Bottom => "─".repeat(rect.width),
     };
     let ink = Ink {
-        foreground: Some(Color::DarkGrey),
-        ..Ink::default()
+        foreground: Some(DARK_GRAY),
+        ..BODY
     };
     region(
         rect,
@@ -885,16 +988,16 @@ fn render_frame(frame: &Frame, width: u16, height: u16) -> AnyElement<'static> {
         regions.push(region(area, vec![line(text, width, ink)]));
     };
     if top_rows > 0 {
-        bar(0, &frame.title, CHROME);
+        bar(0, &frame.title, STATUS);
     }
     if top_rows > 1 {
-        bar(top_rows.saturating_sub(2).max(1), &frame.status, SECONDARY);
+        bar(top_rows.saturating_sub(2).max(1), &frame.status, STATUS);
     }
     if top_rows > 2 {
-        bar(top_rows - 1, &frame.help, SECONDARY);
+        bar(top_rows - 1, &frame.help, STATUS);
     }
     if let Some(prompt) = frame.prompt.as_ref().filter(|_| show_prompt) {
-        bar(height - 1, prompt, CHROME);
+        bar(height - 1, prompt, HEADING);
     }
 
     if layout.sidebar.width > 0 {
@@ -903,8 +1006,16 @@ fn render_frame(frame: &Frame, width: u16, height: u16) -> AnyElement<'static> {
             frame
                 .sidebar
                 .iter()
+                .enumerate()
                 .take(layout.sidebar.height)
-                .map(|text| line(text, layout.sidebar.width, SECONDARY))
+                .map(|(index, text)| {
+                    let ink = if frame.sidebar_selected == Some(index) {
+                        SELECTED
+                    } else {
+                        SECONDARY
+                    };
+                    line(text, layout.sidebar.width, ink)
+                })
                 .collect(),
         ));
         regions.push(rule(
@@ -919,7 +1030,7 @@ fn render_frame(frame: &Frame, width: u16, height: u16) -> AnyElement<'static> {
     if let Some(header) = layout.header.zip(frame.column_header.as_ref()) {
         regions.push(region(
             header.0,
-            vec![line(header.1, header.0.width, CHROME)],
+            vec![line(header.1, header.0.width, SECONDARY)],
         ));
     }
 
@@ -937,8 +1048,16 @@ fn render_frame(frame: &Frame, width: u16, height: u16) -> AnyElement<'static> {
 
     let primary = layout.primary;
     let start = first_visible_line(frame, primary.height);
-    regions.push(region(
-        primary,
+    let primary_lines = if let Some(threads) = &frame.thread_rows {
+        threads
+            .rows
+            .iter()
+            .enumerate()
+            .skip(start)
+            .take(primary.height)
+            .map(|(index, row)| thread_line(row, primary.width, frame.selected == Some(index)))
+            .collect()
+    } else {
         frame
             .lines
             .iter()
@@ -949,12 +1068,13 @@ fn render_frame(frame: &Frame, width: u16, height: u16) -> AnyElement<'static> {
                 let ink = if frame.selected == Some(index) {
                     SELECTED
                 } else {
-                    Ink::default()
+                    BODY
                 };
                 line(text, primary.width, ink)
             })
-            .collect(),
-    ));
+            .collect()
+    };
+    regions.push(region(primary, primary_lines));
 
     if let Some((rect, direction)) = layout.split_rule {
         regions.push(rule(rect, direction));
@@ -962,7 +1082,7 @@ fn render_frame(frame: &Frame, width: u16, height: u16) -> AnyElement<'static> {
     if let Some((detail, split)) = layout.detail.zip(frame.split.as_ref()) {
         let mut top = Vec::new();
         if detail.top.height > 0 && !split.title.is_empty() {
-            top.push(line(&split.title, detail.top.width, CHROME));
+            top.push(line(&split.title, detail.top.width, HEADING));
         }
         top.extend(
             split
@@ -980,13 +1100,13 @@ fn render_frame(frame: &Frame, width: u16, height: u16) -> AnyElement<'static> {
                 .iter()
                 .skip(start)
                 .take(detail.body.height)
-                .map(|text| line(text, detail.body.width, Ink::default()))
+                .map(|text| line(text, detail.body.width, BODY))
                 .collect(),
         ));
     }
 
     element! {
-        View(width: width as u32, height: height as u32) {
+        View(width: width as u32, height: height as u32, background_color: BACKGROUND) {
             #(regions)
         }
     }
@@ -1003,6 +1123,39 @@ mod tests {
         assert_eq!(clip_line("De\u{301}jà\tVu", 10), "De\u{301}jà    Vu");
         assert_eq!(clip_line("📩abc", 1), "");
         assert_eq!(clip_line("Hi\u{2028}there", 8), "Hithere");
+    }
+
+    #[test]
+    fn triaged_thread_uses_muted_text_even_when_selected() {
+        static ARCHIVE: TagBadge = TagBadge {
+            tag: "to-archive",
+            label: "archive",
+        };
+        let mut row = ThreadRow {
+            id: "thread:fixture".into(),
+            columns: vec![(ThreadField::Subject, "Fixture subject".into())],
+            unread: true,
+            badges: Vec::new(),
+        };
+        let render = |row: &ThreadRow, selected| thread_line(row, 40, selected).render(Some(40));
+        let unread = render(&row, false);
+        assert_eq!(
+            unread.cell(0, 0).unwrap().text_style().unwrap().color,
+            Some(Color::White)
+        );
+        row.badges.push(&ARCHIVE);
+        for selected in [false, true] {
+            let canvas = render(&row, selected);
+            let subject = canvas.cell(0, 0).unwrap();
+            let badge = canvas.cell(17, 0).unwrap();
+            assert_eq!(subject.text_style().unwrap().color, Some(GRAY));
+            assert_eq!(subject.background_color, selected.then_some(CURSOR));
+            assert_eq!(badge.text(), Some("["));
+            assert_eq!(
+                badge.text_style().unwrap().color,
+                Some(Color::AnsiValue(81))
+            );
+        }
     }
 
     #[test]
@@ -1212,11 +1365,20 @@ mod tests {
     fn primary_thread_click_uses_the_rendered_row_id() {
         let mut frame = split_fixture(SplitPlacement::Right);
         frame.revision = 7;
+        frame.selected = Some(5);
         frame.thread_rows = Some(ThreadRows {
             mode: Mode::Pager,
             mailbox_revision: 3,
-            ids: (0..6).map(|row| format!("thread-id-{row}")).collect(),
+            rows: (0..30)
+                .map(|row| ThreadRow {
+                    id: format!("thread-id-{row}"),
+                    columns: Vec::new(),
+                    unread: false,
+                    badges: Vec::new(),
+                })
+                .collect(),
         });
+        frame.scroll = 5;
         let size = (80, 12);
         let body = Layout::frame(size.0, size.1, &frame).primary;
         let hit = |kind, row| {
@@ -1240,7 +1402,7 @@ mod tests {
                 },
             })
         );
-        assert_eq!(hit(left, 1), None);
+        assert_eq!(hit(left, body.height), None);
         assert_eq!(
             hit(MouseEventKind::ScrollDown, 1),
             Some(Pointer {

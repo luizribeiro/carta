@@ -11,15 +11,15 @@ use crate::{
     operations,
     terminal::{
         self, Frame, Input, Pointer, PointerAction, PointerPane, SplitPane, SplitPlacement,
-        ThreadRows, one_line,
+        ThreadRow, ThreadRows, one_line,
     },
     viewport::{PreviewResult, ScrollPosition, TextPreview},
 };
 use anyhow::{Context, Result, ensure};
 use carta_codegen::{
     Action, AttachmentFormat, ClickTarget, Condition, Content, DraftSource, Folder, Key,
-    MessageField, Mode, MousePane, PromptId, PromptInitial, ReadingLayout, SenderRule, TextInput,
-    ThreadField, ViewSource, WheelTarget,
+    MessageField, Mode, MousePane, PromptId, PromptInitial, ReadingLayout, SenderRule, TagBadge,
+    TextInput, ThreadField, ViewSource, WheelTarget,
 };
 use iocraft::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use smol::channel::{self, Receiver, Sender};
@@ -2848,21 +2848,29 @@ impl App {
         Ok(())
     }
 
-    fn tag_badges(&self, tags: &[String]) -> String {
+    fn visible_tag_badges<'a>(
+        &'a self,
+        tags: &'a [String],
+    ) -> impl Iterator<Item = &'static TagBadge> + 'a {
         let inbox = self.selected_inbox();
-        let badges = generated::tag_badges(self.mode)
+        generated::tag_badges(self.mode)
             .iter()
-            .filter_map(|badge| {
+            .filter(move |badge| {
                 let selected = inbox.map(|inbox| mail_moves::scoped_tag(inbox, badge.tag));
-                let marked = tags.iter().any(|tag| {
+                tags.iter().any(|tag| {
                     tag == badge.tag
                         || match &selected {
                             Some(scoped) => tag == scoped,
                             None => mail_moves::scoped_route(tag) == Some(badge.tag),
                         }
-                });
-                marked.then_some(badge.label)
+                })
             })
+    }
+
+    fn tag_badges(&self, tags: &[String]) -> String {
+        let badges = self
+            .visible_tag_badges(tags)
+            .map(|badge| badge.label)
             .collect::<Vec<_>>();
         if badges.is_empty() {
             String::new()
@@ -3305,22 +3313,22 @@ impl App {
 
     fn thread_heading(&self, width: u16) -> String {
         thread_columns(width, |column| column.label.to_owned())
+            .map(|(_, text)| text)
+            .collect::<Vec<_>>()
+            .join(" ")
     }
 
-    fn thread_line(&self, row: &Row, width: u16, now: i64) -> String {
-        thread_columns(width, |column| match column.field {
+    fn thread_row(&self, row: &Row, width: u16, now: i64) -> ThreadRow {
+        let unread = row.tags.iter().any(|tag| tag == "unread");
+        let columns = thread_columns(width, |column| match column.field {
             ThreadField::State => {
                 let selected = if self.tagged.contains(&row.id) {
                     '+'
                 } else {
                     ' '
                 };
-                let unread = if row.tags.iter().any(|tag| tag == "unread") {
-                    '*'
-                } else {
-                    ' '
-                };
-                format!("{selected}{unread}")
+                let state = if unread { '*' } else { ' ' };
+                format!("{selected}{state}")
             }
             ThreadField::Age => relative_age(row.timestamp, now),
             ThreadField::Authors => one_line(&row.authors),
@@ -3328,10 +3336,15 @@ impl App {
                 format!("{}/{}", row.matched, row.total)
             }
             ThreadField::Count => row.total.max(1).to_string(),
-            ThreadField::Subject => {
-                format!("{}{}", one_line(&row.subject), self.tag_badges(&row.tags))
-            }
+            ThreadField::Subject => one_line(&row.subject),
         })
+        .collect();
+        ThreadRow {
+            id: row.id.clone(),
+            columns,
+            unread,
+            badges: self.visible_tag_badges(&row.tags).collect(),
+        }
     }
 
     fn split_message(&self, heading: &str, metadata: Vec<String>) -> Option<SplitPane> {
@@ -3432,6 +3445,7 @@ impl App {
             } else {
                 Vec::new()
             },
+            sidebar_selected: self.sidebar.then_some(self.mailbox),
             prompt: self.prompt.as_ref().map(|(prompt, text)| {
                 let (label, _) = generated::prompt(*prompt);
                 format!("{label}: {text}")
@@ -3477,17 +3491,22 @@ impl App {
             let (width, height) = terminal::primary_body_size(self.width, self.height, &frame);
             let start = self.thread_start(height);
             let now = chrono::Utc::now().timestamp();
-            let rows = self.rows.iter().skip(start).take(usize::from(height));
-            frame.thread_rows = Some(ThreadRows {
-                mode: self.mode,
-                mailbox_revision: self.mailbox_revision,
-                ids: rows.clone().map(|row| row.id.clone()).collect(),
-            });
-            frame.lines = rows.map(|row| self.thread_line(row, width, now)).collect();
+            let rows = self
+                .rows
+                .iter()
+                .skip(start)
+                .take(usize::from(height))
+                .map(|row| self.thread_row(row, width, now))
+                .collect::<Vec<_>>();
             frame.selected = self
                 .displayed_thread()
                 .checked_sub(start)
-                .filter(|&index| index < frame.lines.len());
+                .filter(|&index| index < rows.len());
+            frame.thread_rows = Some(ThreadRows {
+                mode: self.mode,
+                mailbox_revision: self.mailbox_revision,
+                rows,
+            });
         } else if has_draft {
             if let Some(viewport) = self.text_preview.viewport() {
                 frame.lines.clone_from(&viewport.lines);
@@ -4072,7 +4091,7 @@ mod tests {
             pane: PointerPane::Primary,
             action: PointerAction::ThreadClick {
                 row,
-                id: threads.ids[row].clone(),
+                id: threads.rows[row].id.clone(),
                 mode: threads.mode,
                 mailbox_revision: threads.mailbox_revision,
             },
@@ -4532,19 +4551,18 @@ fn message_file(
 fn thread_columns(
     width: u16,
     mut render: impl FnMut(&carta_codegen::ThreadColumn) -> String,
-) -> String {
+) -> impl Iterator<Item = (ThreadField, String)> {
     generated::THREAD_COLUMNS
         .iter()
-        .filter(|column| width >= column.visible_at)
-        .map(|column| {
+        .filter(move |column| width >= column.visible_at)
+        .map(move |column| {
             let value = render(column);
-            match column.width {
+            let text = match column.width {
                 Some(width) => terminal::fit_cell(&value, width),
                 None => value,
-            }
+            };
+            (column.field, text)
         })
-        .collect::<Vec<_>>()
-        .join(" ")
 }
 
 fn relative_age(timestamp: i64, now: i64) -> String {
