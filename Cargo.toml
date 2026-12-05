@@ -14,7 +14,6 @@ anyhow = "1"
 carta-codegen = { path = "codegen" }
 charset = "0.1.5"
 chrono = { version = "0.4", default-features = false, features = ["now"] }
-crossterm = "0.29"
 lettre = { version = "0.11.23", default-features = false, features = ["builder"] }
 html-escape = "0.2"
 ical = { version = "0.11", default-features = false, features = ["ical"] }

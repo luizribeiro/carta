@@ -211,7 +211,6 @@ dependencies = [
  "carta-codegen",
  "charset",
  "chrono",
- "crossterm",
  "html-escape",
  "ical",
  "iocraft",
