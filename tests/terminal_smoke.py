@@ -67,6 +67,7 @@ NEOMUTT_REFERENCES = "<first@example.test> <second@example.test>"
 EDITOR_MARKER = "Fixture editor finished"
 ENTER_SCREEN = b"\x1b[?1049h"
 LEAVE_SCREEN = b"\x1b[?1049l"
+REDRAW_SCREEN = b"\x1b[1;1H\x1b[2J"
 
 
 def write_message(
@@ -588,10 +589,9 @@ class Terminal:
     def resize(self, width, height):
         fcntl.ioctl(self.master, termios.TIOCSWINSZ, struct.pack("HHHH", height, width, 0, 0))
 
-    def expect(self, *needles, after=0, timeout=10):
-        markers = [needle.encode() if isinstance(needle, str) else needle for needle in needles]
+    def read_until(self, find, timeout):
         deadline = time.monotonic() + timeout
-        while any(self.output.find(marker, after) < 0 for marker in markers):
+        while not (found := find()):
             remaining = deadline - time.monotonic()
             if remaining <= 0 or not select.select([self.master], [], [], remaining)[0]:
                 break
@@ -604,9 +604,34 @@ class Terminal:
             if not chunk:
                 break
             self.output.extend(chunk)
+        return found
+
+    def expect(self, *needles, after=0, timeout=10):
+        markers = [needle.encode() if isinstance(needle, str) else needle for needle in needles]
+        self.read_until(
+            lambda: all(self.output.find(marker, after) >= 0 for marker in markers), timeout,
+        )
         missing = [marker for marker in markers if self.output.find(marker, after) < 0]
         if missing:
             raise AssertionError(f"Missing {missing!r} in terminal output {self.output[after:][-3000:]!r}")
+
+    def frames_after(self, after):
+        return self.output[after:].split(REDRAW_SCREEN)[1:]
+
+    def expect_frame(self, *needles, after=0, timeout=10):
+        markers = [needle.encode() for needle in needles]
+
+        def find():
+            return next(
+                (frame for frame in self.frames_after(after)
+                 if all(marker in frame for marker in markers)),
+                None,
+            )
+
+        found = self.read_until(find, timeout)
+        if found is None:
+            raise AssertionError(f"Missing a frame with {needles!r} in {self.output[after:][-3000:]!r}")
+        return found
 
 
 def expect_count(env, query, expected):
@@ -803,8 +828,10 @@ def exercise_reader_ui(terminal):
     terminal.expect("Carta · Message", "─" * 10, after=start)
     start = len(terminal.output)
     terminal.send("P")
-    terminal.expect("Carta · Message", "From: Fixture Sender", "Reader body row 10", after=start)
-    if "│".encode() in terminal.output[start:] or ("─" * 10).encode() in terminal.output[start:]:
+    frame = terminal.expect_frame(
+        "Carta · Message", "From: Fixture Sender", "Reader body row 10", after=start,
+    )
+    if "│".encode() in frame or ("─" * 10).encode() in frame:
         raise AssertionError("Full-screen reader still draws a split divider")
     start = len(terminal.output)
     terminal.send("j")
@@ -1087,6 +1114,19 @@ def exercise_responsive_reader(terminal, open_key, work, env, log):
     loading = "Loading body…"
     footer = "Loading message… · Esc cancels"
     blocked = "Wait for the selected message to load or press Esc"
+
+    def check_pending_frames(after):
+        pending = (b"Message 2/2", loading.encode())
+        first = FIRST_BODY.encode()
+        second = SECOND_BODY.encode()
+        acknowledged = False
+        for frame in terminal.frames_after(after):
+            acknowledged = acknowledged or all(marker in frame for marker in pending)
+            if second in frame or (acknowledged and first in frame):
+                raise AssertionError("Carta painted a message body while the second body was pending")
+        if not acknowledged:
+            raise AssertionError("The reader did not display the pending second message")
+
     terminal.expect(ENTER_SCREEN, "Carta · Inbox · 2 threads", THREAD_SUBJECT)
     terminal.send("j")
     open_thread(terminal, open_key)
@@ -1107,14 +1147,12 @@ def exercise_responsive_reader(terminal, open_key, work, env, log):
     start = len(terminal.output)
     pending_start = start
     terminal.send("n")
-    terminal.expect("Message 2/2", loading, footer, after=start, timeout=3)
+    terminal.expect_frame("Message 2/2", loading, footer, after=start, timeout=3)
     wait_notmuch_call(log, "show", second_query, begin)
 
     start = len(terminal.output)
     terminal.resize(110, 27)
-    terminal.expect("Message 2/2", loading, footer, after=start, timeout=3)
-    if any(body.encode() in terminal.output[pending_start:] for body in (FIRST_BODY, SECOND_BODY)):
-        raise AssertionError("Carta painted a message body while the second body was pending")
+    terminal.expect_frame("Message 2/2", loading, footer, after=start, timeout=3)
 
     before = set(notmuch_json(env, "tags", second_id))
     start = len(terminal.output)
@@ -1122,7 +1160,8 @@ def exercise_responsive_reader(terminal, open_key, work, env, log):
     terminal.expect(blocked, after=start, timeout=3)
     start = len(terminal.output)
     terminal.resize(106, 26)
-    terminal.expect("Message 2/2", loading, blocked, after=start, timeout=3)
+    terminal.expect_frame("Message 2/2", loading, blocked, after=start, timeout=3)
+    check_pending_frames(pending_start)
     if set(notmuch_json(env, "tags", second_id)) != before:
         raise AssertionError("Triage mutated the second message while its body was pending")
     stage = scoped_move_tag("two/Inbox", "to-archive")
@@ -1135,10 +1174,9 @@ def exercise_responsive_reader(terminal, open_key, work, env, log):
     begin = len(notmuch_calls(log))
     start = len(terminal.output)
     terminal.send("n")
-    terminal.expect("Message 2/2", loading, footer, after=start, timeout=3)
+    terminal.expect_frame("Message 2/2", loading, footer, after=start, timeout=3)
     wait_notmuch_call(log, "show", second_query, begin)
-    if FIRST_BODY.encode() in terminal.output[start:]:
-        raise AssertionError("The second request repainted the first body")
+    check_pending_frames(start)
     start = len(terminal.output)
     (work / "release-body").touch()
     terminal.expect(SECOND_BODY, after=start, timeout=3)

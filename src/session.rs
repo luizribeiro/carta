@@ -16,12 +16,11 @@ use std::{
     time::Duration,
 };
 
-#[cfg(test)]
 mod launch;
-#[cfg(test)]
 mod rex_editor;
-#[cfg(test)]
 mod workspace;
+
+pub(crate) use launch::run;
 
 enum Event {
     Input(Input),
@@ -56,7 +55,7 @@ impl<T: Send + 'static> Worker<T> {
     }
 }
 
-pub fn run(
+fn run_terminal(
     config: Config,
     read_only: bool,
     initial_query: Option<String>,

@@ -16,7 +16,6 @@ mod viewport;
 use anyhow::{Context, Result, ensure};
 use config::Config;
 use std::{
-    io::IsTerminal,
     path::PathBuf,
     time::{Duration, Instant},
 };
@@ -63,14 +62,13 @@ fn main() -> Result<()> {
     }
     drop(arguments);
 
-    let config = Config::load(profile.as_deref(), read_only)?;
-    let interval = refresh_interval(&config)?;
-    let read_only = config.read_only;
     if check_config {
+        let config = Config::load(profile.as_deref(), read_only)?;
+        refresh_interval(&config)?;
         println!(
             "Profile valid: {} accounts ({}).",
             config.accounts.len(),
-            if read_only {
+            if config.read_only {
                 "read-only"
             } else {
                 "writes enabled"
@@ -78,11 +76,13 @@ fn main() -> Result<()> {
         );
         return Ok(());
     }
-    ensure!(
-        std::io::stdin().is_terminal() && std::io::stdout().is_terminal(),
-        "Carta requires a terminal"
-    );
-    session::run(config, read_only, initial_query, interval)
+    session::run(launch, move || {
+        let config = Config::load(profile.as_deref(), read_only)?;
+        let interval = refresh_interval(&config)?;
+        let read_only = config.read_only;
+        let app = app::App::new(config, read_only, initial_query)?;
+        Ok((app, interval))
+    })
 }
 
 fn refresh_interval(config: &Config) -> Result<Option<Duration>> {
