@@ -1511,8 +1511,6 @@ mod tests {
         let mut frame = split_fixture(SplitPlacement::Right);
         frame.revision = 7;
         let size = (80, 12);
-        let layout = Layout::frame(size.0, size.1, &frame);
-        let body = layout.detail.as_ref().unwrap().body;
         assert_eq!(primary_body_size(size.0, size.1, &frame), (29, 8));
         assert_eq!(
             split_body_size(
@@ -1526,16 +1524,24 @@ mod tests {
             (29, 6)
         );
 
-        let hit = |kind, col, row| {
-            pointer_event(
+        let hit = |pane, kind, col, row| {
+            let pane_size = match pane {
+                WorkspacePane::Primary => (50, 12),
+                WorkspacePane::Reader => (29, 12),
+            };
+            pane_pointer_event(
                 &frame,
-                size,
-                FullscreenMouseEvent::new(kind, col as u16, row as u16),
+                pane,
+                pane_size,
+                size.0,
+                FullscreenMouseEvent::new(kind, col, row),
             )
         };
         let left = MouseEventKind::Down(MouseButton::Left);
+        let primary = WorkspacePane::Primary;
+        let reader = WorkspacePane::Reader;
         assert_eq!(
-            hit(left, layout.primary.x, layout.primary.y),
+            hit(primary, left, 21, 2),
             Some(Pointer {
                 revision: 7,
                 pane: PointerPane::Primary,
@@ -1543,7 +1549,7 @@ mod tests {
             })
         );
         assert_eq!(
-            hit(left, body.x, body.y),
+            hit(reader, left, 0, 3),
             Some(Pointer {
                 revision: 7,
                 pane: PointerPane::Detail,
@@ -1551,31 +1557,29 @@ mod tests {
             })
         );
         assert_eq!(
-            hit(left, 0, 2),
+            hit(primary, left, 0, 2),
             Some(Pointer {
                 revision: 7,
                 pane: PointerPane::Sidebar,
                 action: PointerAction::Click(1)
             })
         );
-        assert_eq!(hit(left, 0, 3), None);
-        assert_eq!(hit(left, body.x - 1, body.y), None);
-        assert_eq!(hit(left, body.x, body.y - 1), None);
+        assert_eq!(hit(primary, left, 0, 3), None);
+        assert_eq!(hit(primary, left, 20, 2), None);
+        assert_eq!(hit(reader, left, 0, 2), None);
         assert_eq!(
-            hit(MouseEventKind::ScrollDown, body.x, body.y - 1),
+            hit(reader, MouseEventKind::ScrollDown, 0, 2),
             Some(Pointer {
                 revision: 7,
                 pane: PointerPane::Detail,
                 action: PointerAction::Scroll(1)
             })
         );
-        let mut view = render_frame(&frame, size.0, size.1);
-        let rendered = view.to_string();
+        let rendered = render_pane(&frame, reader, (29, 12), 80).to_string();
         let rows: Vec<_> = rendered.lines().collect();
-        assert!(rows[1].contains("Date  Subject"));
-        assert!(rows[1].contains("Message preview"));
-        assert!(rows[2].contains("From: test@example.test"));
-        assert!(rows[4].contains("Body line 04"));
+        assert!(rows[0].contains("Message preview"));
+        assert!(rows[1].contains("From: test@example.test"));
+        assert!(rows[3].contains("Body line 04"));
         assert!(!rendered.contains("Body line 03"));
     }
 
