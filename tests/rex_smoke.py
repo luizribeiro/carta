@@ -8,7 +8,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from terminal_smoke import FIRST_BODY, SECOND_BODY, THREAD_SUBJECT, create_fixture
+from terminal_smoke import COMPOSE_BODY, FIRST_BODY, SECOND_BODY, THREAD_SUBJECT, create_fixture
 
 
 def wait_for(description, read, matches=bool):
@@ -82,6 +82,25 @@ def smoke(rex, binary, profile, work):
     wait_for("reader closing", lambda: layout().get("block_id") == threads)
     capture(threads, "1 threads")
 
+    def editor_block():
+        return next((block["block_id"] for window in windows()
+                     for layer in window["layers"] for block in layer["blocks"]
+                     if block["label"] == "Carta Editor"), None)
+
+    press(threads, "ctrl+q", "c")
+    editor = wait_for("editor terminal", editor_block)
+    capture(editor, "Fixture editor waiting")
+    rex("send", "-b", editor, "fixture edit")
+    press(editor, "enter")
+    capture(threads, COMPOSE_BODY)
+    assert editor_block() is None
+    press(threads, "q", "q")
+    capture(threads, "retained draft")
+    press(threads, "c", "d")
+    capture(threads, "Type discard")
+    rex("send", "-b", threads, "\x1b[200~discard\x1b[201~")
+    press(threads, "enter")
+    capture(threads, "Editor session discarded")
     press(threads, "q")
     rex("wait", "-s", session, "--for", "8s", threads)
 
@@ -92,7 +111,9 @@ def main():
     binary = parser.parse_args().binary.resolve(strict=True)
     with tempfile.TemporaryDirectory(prefix="carta-rex-") as directory:
         work = Path(directory)
-        profile, env = create_fixture(work)
+        profile, env = create_fixture(work, compose=True)
+        with (work / "editor.py").open("a", encoding="utf-8") as editor:
+            editor.write('assert input("Fixture editor waiting: ") == "fixture edit"\n')
         socket = work / "rex.sock"
         endpoint = f"unix://{socket}"
         env = {key: value for key, value in env.items() if not key.startswith("REX_")}
