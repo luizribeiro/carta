@@ -754,13 +754,20 @@ pub fn split_body_size(
 }
 
 fn pointer_event(frame: &Frame, size: (u16, u16), event: FullscreenMouseEvent) -> Option<Pointer> {
+    pointer_in_layout(frame, Layout::frame(size.0, size.1, frame), event)
+}
+
+fn pointer_in_layout(
+    frame: &Frame,
+    layout: Layout,
+    event: FullscreenMouseEvent,
+) -> Option<Pointer> {
     let wheel = match event.kind {
         MouseEventKind::Down(MouseButton::Left) => None,
         MouseEventKind::ScrollUp => Some(-1),
         MouseEventKind::ScrollDown => Some(1),
         _ => return None,
     };
-    let layout = Layout::frame(size.0, size.1, frame);
     let x = usize::from(event.column);
     let y = usize::from(event.row);
     let pane = |pane, row: Option<usize>| {
