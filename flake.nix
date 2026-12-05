@@ -27,7 +27,10 @@
           pname = manifest.package.name;
           inherit (manifest.package) version;
           src = pkgs.lib.cleanSource ./.;
-          cargoLock.lockFile = ./Cargo.lock;
+          cargoLock = {
+            lockFile = ./Cargo.lock;
+            outputHashes."umux-0.1.0" = "sha256-d2s9KaOa9uhV59r6cKB6tcn1B7XMzsKAssDF+2yUlKM=";
+          };
 
           nativeBuildInputs = [ pkgs.makeWrapper ];
           nativeCheckInputs = [ pkgs.notmuch ];
