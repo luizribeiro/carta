@@ -11,6 +11,7 @@ use anyhow::{Result, anyhow};
 use smol::channel::{self, Receiver, Sender};
 use std::{
     io,
+    ops::ControlFlow,
     thread::{self, JoinHandle},
     time::Duration,
 };
@@ -76,7 +77,7 @@ pub fn run(
                 (None, None) => Err(anyhow!("Carta session is missing its configuration")),
             };
             match app {
-                Ok(app) => Ok(drive(app, events, output)),
+                Ok(app) => Ok(drive_terminal(app, events, output)),
                 Err(error) => {
                     let _ = output.force_send(Update::Exit);
                     Err(error)
@@ -104,13 +105,35 @@ pub fn run(
     }
 }
 
-fn drive(mut app: App, inputs: Receiver<Input>, updates: Sender<Update>) -> App {
+fn drive_terminal(mut app: App, inputs: Receiver<Input>, updates: Sender<Update>) -> App {
+    let _ = updates.force_send(Update::Continue(app.frame()));
+    drive(&mut app, inputs, |app, _, update| {
+        let update = match update {
+            AppUpdate::Keep => return ControlFlow::Continue(()),
+            AppUpdate::Redraw => Update::Continue(app.frame()),
+            AppUpdate::Exit => Update::Exit,
+            AppUpdate::Suspend => Update::Suspend,
+        };
+        let finished = matches!(update, Update::Exit | Update::Suspend);
+        if updates.force_send(update).is_err() || finished {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    });
+    app
+}
+
+fn drive<T>(
+    app: &mut App,
+    inputs: Receiver<Input>,
+    mut handle: impl FnMut(&mut App, &Receiver<Input>, AppUpdate) -> ControlFlow<T>,
+) -> Option<T> {
     let mailboxes = app.mailbox_results();
     let readers = app.reader_results();
     let mut attachments = Some(app.outgoing_attachment_results());
     let mut previews = Some(app.text_preview_results());
     let writes = app.write_results();
-    let _ = updates.force_send(Update::Continue(app.frame()));
     smol::block_on(async {
         loop {
             let input = async { inputs.recv().await.map_or(Event::Closed, Event::Input) };
@@ -154,21 +177,13 @@ fn drive(mut app: App, inputs: Receiver<Input>, updates: Sender<Update>) -> App 
                     app.text_preview_worker_stopped()
                 }
                 Event::Write(result) => app.write_finished(result),
-                Event::Closed => break,
+                Event::Closed => break None,
             };
-            let update = match update {
-                AppUpdate::Keep => continue,
-                AppUpdate::Redraw => Update::Continue(app.frame()),
-                AppUpdate::Exit => Update::Exit,
-                AppUpdate::Suspend => Update::Suspend,
-            };
-            let finished = matches!(update, Update::Exit | Update::Suspend);
-            if updates.force_send(update).is_err() || finished {
-                break;
+            if let ControlFlow::Break(result) = handle(app, &inputs, update) {
+                break Some(result);
             }
         }
-    });
-    app
+    })
 }
 
 fn apply_inputs(
