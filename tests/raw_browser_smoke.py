@@ -215,7 +215,9 @@ def expect_handoff(terminal, work, pid, expected, view, hook):
         raise AssertionError(f"Expected exactly one {hook} hook invocation")
     if capture.read_bytes() != expected:
         raise AssertionError(f"{hook} hook stdin did not match the original message bytes")
-    terminal.expect(ENTER_SCREEN, *view, after=start, timeout=3)
+    terminal.expect(LEAVE_SCREEN, ENTER_SCREEN, after=start, timeout=3)
+    entered = terminal.output.index(ENTER_SCREEN, start)
+    terminal.expect(*view, after=entered, timeout=3)
     launches.unlink()
     capture.unlink()
     if list(work.glob("*-calls")):

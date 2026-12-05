@@ -180,7 +180,9 @@ def exercise_preview(terminal, open_key, work):
 
     start = len(terminal.output)
     terminal.send("O")
-    terminal.expect(LEAVE_SCREEN, ENTER_SCREEN, ATTACHMENTS, after=start)
+    terminal.expect(LEAVE_SCREEN, ENTER_SCREEN, after=start)
+    entered = terminal.output.index(ENTER_SCREEN, start)
+    terminal.expect(ATTACHMENTS, after=entered)
     if (work / "viewer-output").read_bytes() != TIMED:
         raise AssertionError("The explicit system viewer did not receive the original invitation")
 
