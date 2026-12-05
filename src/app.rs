@@ -2842,10 +2842,11 @@ impl App {
             Content::Attachments => (&mut self.attachment, self.attachments.len()),
             Content::Links => (&mut self.link, self.links.len()),
             _ => {
+                let (width, height) = self.primary_size(&self.frame_shell());
                 let limit = self
-                    .text_lines()
+                    .text_lines(width)
                     .len()
-                    .saturating_sub(terminal::body_height(self.height, false));
+                    .saturating_sub(usize::from(height));
                 self.scroll = match self.scroll.shift(by) {
                     ScrollPosition::Start(offset) => ScrollPosition::Start(offset.min(limit)),
                     ScrollPosition::End(distance) => {
@@ -3349,7 +3350,7 @@ impl App {
         )
     }
 
-    fn text_lines(&self) -> Vec<String> {
+    fn text_lines(&self, width: u16) -> Vec<String> {
         let text = match generated::screen(self.mode).1 {
             Content::Draft => self
                 .active_draft_write
@@ -3369,9 +3370,8 @@ impl App {
             }
             _ => String::new(),
         };
-        let width = terminal::content_width(self.width, self.sidebar);
         text.split('\n')
-            .flat_map(|line| terminal::wrap_line(line, width))
+            .flat_map(|line| terminal::wrap_line(line, usize::from(width)))
             .collect()
     }
 
@@ -3636,7 +3636,7 @@ impl App {
                         .collect(),
                     Some(self.draft_attachment),
                 ),
-                _ => (self.text_lines(), None),
+                _ => (self.text_lines(self.primary_size(&frame).0), None),
             };
             frame.lines = lines;
             frame.selected = selected;
