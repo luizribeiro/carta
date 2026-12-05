@@ -1,3 +1,6 @@
+use std::time::Duration;
+use umux::{Pane, Workspace};
+
 use crate::terminal::{PointerPane, WorkspacePane};
 use iocraft::prelude::*;
 use umux::use_shared;
@@ -14,6 +17,8 @@ use crate::terminal::{self, Frame, SplitPlacement};
 use umux::{Direction, Placement};
 
 const THREADS: &str = "threads";
+
+const READER: &str = "reader";
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 struct ReaderLayout {
@@ -74,6 +79,10 @@ impl Ui {
         }
     }
 
+    pub(super) fn view(&self, interval: Option<Duration>) -> AnyElement<'static> {
+        element!(CartaWorkspace(ui: self.clone(), interval: interval)).into_any()
+    }
+
     pub(super) fn publish(&self, frame: Frame) {
         let layout = ReaderLayout::frame(&frame);
         self.frame.set(Arc::new(frame));
@@ -88,6 +97,33 @@ impl Ui {
 
     pub(super) fn editing(&self, active: bool) {
         self.editing.store(active, Ordering::Release);
+    }
+}
+
+#[derive(Props)]
+struct WorkspaceProps {
+    #[iocraft(required)]
+    ui: Ui,
+    interval: Option<Duration>,
+}
+
+#[component]
+fn CartaWorkspace(mut hooks: Hooks, props: &WorkspaceProps) -> impl Into<AnyElement<'static>> {
+    let state = use_shared(&mut hooks, &props.ui.state);
+    let columns = 80;
+    let placement = state.layout.map(|layout| layout.placement(columns));
+
+    element! {
+        Workspace {
+            Pane(key: THREADS, id: THREADS, title: "Carta") {
+                CartaPane(ui: props.ui.clone(), pane: WorkspacePane::Primary, columns: columns)
+            }
+            #(placement.is_some().then(|| element! {
+                Pane(key: READER, id: READER, title: "Carta Reader", placement: placement) {
+                    CartaPane(ui: props.ui.clone(), pane: WorkspacePane::Reader, columns: columns)
+                }
+            }))
+        }
     }
 }
 
