@@ -1,3 +1,7 @@
+use crate::terminal::{PointerPane, WorkspacePane};
+use iocraft::prelude::*;
+use umux::use_shared;
+
 use crate::terminal::Input;
 use smol::channel::Sender;
 use std::sync::{
@@ -85,6 +89,57 @@ impl Ui {
     pub(super) fn editing(&self, active: bool) {
         self.editing.store(active, Ordering::Release);
     }
+}
+
+#[derive(Props)]
+struct PaneProps {
+    #[iocraft(required)]
+    ui: Ui,
+    #[iocraft(required)]
+    pane: WorkspacePane,
+    columns: u16,
+}
+
+#[component]
+fn CartaPane(mut hooks: Hooks, props: &PaneProps) -> impl Into<AnyElement<'static>> {
+    let size = hooks.use_terminal_size();
+    let frame = use_shared(&mut hooks, &props.ui.frame);
+    let inputs = props.ui.inputs.clone();
+    let pane = props.pane;
+    let target = match pane {
+        WorkspacePane::Primary => PointerPane::Primary,
+        WorkspacePane::Reader => PointerPane::Detail,
+    };
+    hooks.use_effect(
+        move || {
+            if size.0 != 0 && size.1 != 0 {
+                let _ = inputs.try_send(Input::PaneResize(target, size.0, size.1));
+            }
+        },
+        size,
+    );
+    let ui = props.ui.clone();
+    let displayed = frame.clone();
+    let columns = props.columns;
+    hooks.use_terminal_events(move |event| {
+        if ui.editing.load(Ordering::Acquire) {
+            return;
+        }
+        let input = match event {
+            TerminalEvent::Key(key) if key.kind != KeyEventKind::Release => Input::Key(key),
+            TerminalEvent::FullscreenMouse(event) => {
+                let Some(pointer) =
+                    terminal::pane_pointer_event(&displayed, pane, size, columns, event)
+                else {
+                    return;
+                };
+                Input::Pointer(pointer)
+            }
+            _ => return,
+        };
+        let _ = ui.inputs.try_send(input);
+    });
+    terminal::render_pane(&frame, pane, size, columns)
 }
 
 #[cfg(test)]
