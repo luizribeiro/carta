@@ -9,7 +9,11 @@ use crate::{
 };
 use anyhow::{Result, anyhow};
 use smol::channel::{self, Receiver, Sender};
-use std::{thread, time::Duration};
+use std::{
+    io,
+    thread::{self, JoinHandle},
+    time::Duration,
+};
 
 enum Event {
     Input(Input),
@@ -21,6 +25,27 @@ enum Event {
     TextPreviewWorkerStopped,
     Write(WriteResult),
     Closed,
+}
+
+struct Worker<T> {
+    inputs: Sender<Input>,
+    task: JoinHandle<T>,
+}
+
+impl<T: Send + 'static> Worker<T> {
+    fn spawn(inputs: Sender<Input>, run: impl FnOnce() -> T + Send + 'static) -> io::Result<Self> {
+        let task = thread::Builder::new()
+            .name("carta-session".into())
+            .spawn(run)?;
+        Ok(Self { inputs, task })
+    }
+
+    fn finish(self) -> Result<T> {
+        self.inputs.close();
+        self.task
+            .join()
+            .map_err(|_| anyhow!("Carta session stopped unexpectedly"))
+    }
 }
 
 pub fn run(
@@ -44,22 +69,20 @@ pub fn run(
         let (output, updates) = channel::bounded(1);
         let ready = resumed.take();
         let startup = initialization.take();
-        let worker = thread::Builder::new()
-            .name("carta-session".into())
-            .spawn(move || {
-                let app = match (ready, startup) {
-                    (Some(app), _) => Ok(app),
-                    (None, Some((config, read_only, query))) => App::new(config, read_only, query),
-                    (None, None) => Err(anyhow!("Carta session is missing its configuration")),
-                };
-                match app {
-                    Ok(app) => Ok(drive(app, events, output)),
-                    Err(error) => {
-                        let _ = output.force_send(Update::Exit);
-                        Err(error)
-                    }
+        let worker = Worker::spawn(input.clone(), move || {
+            let app = match (ready, startup) {
+                (Some(app), _) => Ok(app),
+                (None, Some((config, read_only, query))) => App::new(config, read_only, query),
+                (None, None) => Err(anyhow!("Carta session is missing its configuration")),
+            };
+            match app {
+                Ok(app) => Ok(drive(app, events, output)),
+                Err(error) => {
+                    let _ = output.force_send(Update::Exit);
+                    Err(error)
                 }
-            })?;
+            }
+        })?;
         let terminal = terminal::run_with_updates(first_frame, interval, updates, move |event| {
             if input.try_send(event).is_ok() {
                 Update::Keep
@@ -68,9 +91,7 @@ pub fn run(
             }
         });
         let reason = terminal?;
-        let mut app = worker
-            .join()
-            .map_err(|_| anyhow!("Carta session stopped unexpectedly"))??;
+        let mut app = worker.finish()??;
         match reason {
             ExitReason::Exit => return Ok(()),
             ExitReason::Suspend => {
@@ -174,6 +195,18 @@ fn apply_inputs(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finishing_worker_closes_input_and_returns_its_result() -> Result<()> {
+        let (inputs, events) = channel::unbounded();
+        inputs.try_send(Input::Tick)?;
+        let worker = Worker::spawn(inputs.clone(), move || {
+            matches!(events.recv_blocking(), Ok(Input::Tick))
+        })?;
+        assert!(worker.finish()?);
+        assert!(inputs.is_closed());
+        Ok(())
+    }
 
     #[test]
     fn input_burst_keeps_redraws_and_stops_at_suspend() {
