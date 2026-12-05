@@ -568,6 +568,11 @@ fn sidebar_width(width: usize, has_sidebar: bool) -> usize {
     }
 }
 
+fn pane_sidebar_width(width: u16, workspace_width: u16, has_sidebar: bool) -> usize {
+    sidebar_width(usize::from(workspace_width), has_sidebar)
+        .min(usize::from(width.saturating_sub(2)))
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Rect {
     x: usize,
@@ -692,7 +697,7 @@ impl Layout {
             };
             Some(DetailLayout::new(pane, split))
         });
-        let header = (has_header && primary.height > 1).then(|| Rect {
+        let header = (has_header && primary.height > 1).then_some(Rect {
             height: 1,
             ..primary
         });
@@ -726,10 +731,68 @@ impl Layout {
             frame.split.as_ref(),
         )
     }
+
+    fn primary_pane((width, height): (u16, u16), workspace_width: u16, frame: &Frame) -> Self {
+        Self::new(
+            width,
+            height,
+            pane_sidebar_width(width, workspace_width, !frame.sidebar.is_empty()),
+            frame.prompt.is_some(),
+            frame.column_header.is_some(),
+            frame.metadata.len(),
+            None,
+        )
+    }
+
+    fn reader_pane(
+        (width, height): (u16, u16),
+        workspace_width: u16,
+        has_sidebar: bool,
+        has_prompt: bool,
+        split: &SplitPane,
+    ) -> DetailLayout {
+        let sidebar = pane_sidebar_width(
+            width,
+            workspace_width,
+            has_sidebar && split.placement == SplitPlacement::Bottom,
+        );
+        let x = sidebar + usize::from(sidebar > 0);
+        let height = usize::from(height).saturating_sub(2 + usize::from(has_prompt));
+        DetailLayout::new(
+            Rect {
+                x,
+                y: 0,
+                width: usize::from(width) - x,
+                height,
+            },
+            split,
+        )
+    }
 }
 
 pub fn primary_body_size(width: u16, height: u16, frame: &Frame) -> (u16, u16) {
+    if frame.split.is_none() {
+        return primary_pane_body_size((width, height), width, frame);
+    }
     Layout::frame(width, height, frame).primary.size()
+}
+
+pub fn primary_pane_body_size(size: (u16, u16), workspace_width: u16, frame: &Frame) -> (u16, u16) {
+    Layout::primary_pane(size, workspace_width, frame)
+        .primary
+        .size()
+}
+
+pub fn reader_pane_body_size(
+    size: (u16, u16),
+    workspace_width: u16,
+    has_sidebar: bool,
+    has_prompt: bool,
+    split: &SplitPane,
+) -> (u16, u16) {
+    Layout::reader_pane(size, workspace_width, has_sidebar, has_prompt, split)
+        .body
+        .size()
 }
 
 pub fn split_body_size(
@@ -1312,6 +1375,22 @@ mod tests {
             }),
             ..Frame::default()
         }
+    }
+
+    #[test]
+    fn pane_sidebar_leaves_space_for_content_in_small_viewports() {
+        let frame = split_fixture(SplitPlacement::Bottom);
+        let split = frame.split.as_ref().unwrap();
+        assert_eq!(primary_pane_body_size((2, 5), 160, &frame), (2, 1));
+        assert_eq!(primary_pane_body_size((3, 5), 160, &frame), (1, 1));
+        assert_eq!(
+            reader_pane_body_size((3, 4), 160, true, false, split),
+            (1, 1)
+        );
+        assert_eq!(
+            reader_pane_body_size((3, 4), 160, true, true, split),
+            (1, 1)
+        );
     }
 
     #[test]
