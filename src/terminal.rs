@@ -76,6 +76,12 @@ pub enum PointerPane {
     Sidebar,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkspacePane {
+    Primary,
+    Reader,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PointerAction {
     Scroll(isize),
@@ -620,6 +626,7 @@ impl DetailLayout {
     }
 }
 
+#[derive(Default)]
 struct Layout {
     sidebar: Rect,
     primary: Rect,
@@ -768,6 +775,24 @@ impl Layout {
             split,
         )
     }
+
+    fn pane(pane: WorkspacePane, size: (u16, u16), workspace_width: u16, frame: &Frame) -> Self {
+        match pane {
+            WorkspacePane::Primary => Self::primary_pane(size, workspace_width, frame),
+            WorkspacePane::Reader => Self {
+                detail: frame.split.as_ref().map(|split| {
+                    Self::reader_pane(
+                        size,
+                        workspace_width,
+                        !frame.sidebar.is_empty(),
+                        frame.prompt.is_some(),
+                        split,
+                    )
+                }),
+                ..Self::default()
+            },
+        }
+    }
 }
 
 pub fn primary_body_size(width: u16, height: u16, frame: &Frame) -> (u16, u16) {
@@ -818,6 +843,20 @@ pub fn split_body_size(
 
 fn pointer_event(frame: &Frame, size: (u16, u16), event: FullscreenMouseEvent) -> Option<Pointer> {
     pointer_in_layout(frame, Layout::frame(size.0, size.1, frame), event)
+}
+
+pub fn pane_pointer_event(
+    frame: &Frame,
+    pane: WorkspacePane,
+    size: (u16, u16),
+    workspace_width: u16,
+    event: FullscreenMouseEvent,
+) -> Option<Pointer> {
+    pointer_in_layout(
+        frame,
+        Layout::pane(pane, size, workspace_width, frame),
+        event,
+    )
 }
 
 fn pointer_in_layout(
@@ -1394,6 +1433,49 @@ mod tests {
     }
 
     #[test]
+    fn primary_pane_keeps_workspace_sidebar_width() {
+        let frame = split_fixture(SplitPlacement::Right);
+        let size = (70, 10);
+        assert_eq!(primary_pane_body_size(size, 180, &frame), (39, 6));
+        let hit = |column| {
+            pane_pointer_event(
+                &frame,
+                WorkspacePane::Primary,
+                size,
+                180,
+                FullscreenMouseEvent::new(MouseEventKind::ScrollDown, column, 2),
+            )
+            .map(|pointer| pointer.pane)
+        };
+        assert_eq!(hit(29), Some(PointerPane::Sidebar));
+        assert_eq!(hit(30), None);
+        assert_eq!(hit(31), Some(PointerPane::Primary));
+    }
+
+    #[test]
+    fn reader_pane_uses_local_mouse_coordinates_and_reserves_prompt() {
+        let mut frame = split_fixture(SplitPlacement::Bottom);
+        frame.prompt = Some("Search: fixture".into());
+        let size = (100, 10);
+        let split = frame.split.as_ref().unwrap();
+        assert_eq!(reader_pane_body_size(size, 100, true, true, split), (74, 4));
+        let hit = |column, row| {
+            pane_pointer_event(
+                &frame,
+                WorkspacePane::Reader,
+                size,
+                100,
+                FullscreenMouseEvent::new(MouseEventKind::ScrollDown, column, row),
+            )
+            .map(|pointer| pointer.pane)
+        };
+        assert_eq!(hit(25, 3), None);
+        assert_eq!(hit(26, 1), Some(PointerPane::Detail));
+        assert_eq!(hit(26, 3), Some(PointerPane::Detail));
+        assert_eq!(hit(26, 9), None);
+    }
+
+    #[test]
     fn right_split_aligns_headers_metadata_and_pointer_rows() {
         let mut frame = split_fixture(SplitPlacement::Right);
         frame.revision = 7;
@@ -1485,11 +1567,13 @@ mod tests {
         });
         frame.scroll = 5;
         let size = (80, 12);
-        let body = Layout::frame(size.0, size.1, &frame).primary;
+        let body = Layout::primary_pane(size, size.0, &frame).primary;
         let hit = |kind, row| {
-            pointer_event(
+            pane_pointer_event(
                 &frame,
+                WorkspacePane::Primary,
                 size,
+                size.0,
                 FullscreenMouseEvent::new(kind, body.x as u16, (body.y + row) as u16),
             )
         };
