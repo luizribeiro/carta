@@ -27,7 +27,10 @@ mod generated {
 }
 
 fn main() -> Result<()> {
-    let mut arguments = std::env::args_os().skip(1);
+    let Some(launch) = umux::bootstrap()? else {
+        return Ok(());
+    };
+    let mut arguments = launch.args_os().skip(1);
     let mut profile = None;
     let mut read_only = false;
     let mut check_config = false;
@@ -46,8 +49,9 @@ fn main() -> Result<()> {
                     arguments
                         .next()
                         .context("expected a Notmuch query")?
-                        .into_string()
-                        .map_err(|_| anyhow::anyhow!("query must be UTF-8"))?,
+                        .to_str()
+                        .context("query must be UTF-8")?
+                        .to_owned(),
                 )
             }
             Some("--help" | "-h") => {
@@ -57,15 +61,11 @@ fn main() -> Result<()> {
             _ => anyhow::bail!("unknown argument {argument:?}. Run carta --help."),
         }
     }
+    drop(arguments);
 
     let config = Config::load(profile.as_deref(), read_only)?;
+    let interval = refresh_interval(&config)?;
     let read_only = config.read_only;
-    let refresh = config.refresh_seconds.unwrap_or(generated::REFRESH_SECONDS);
-    let interval = (refresh != 0).then(|| Duration::from_secs(refresh));
-    ensure!(
-        interval.is_none_or(|interval| Instant::now().checked_add(interval).is_some()),
-        "refresh interval is too large"
-    );
     if check_config {
         println!(
             "Profile valid: {} accounts ({}).",
@@ -83,4 +83,14 @@ fn main() -> Result<()> {
         "Carta requires a terminal"
     );
     session::run(config, read_only, initial_query, interval)
+}
+
+fn refresh_interval(config: &Config) -> Result<Option<Duration>> {
+    let refresh = config.refresh_seconds.unwrap_or(generated::REFRESH_SECONDS);
+    let interval = (refresh != 0).then(|| Duration::from_secs(refresh));
+    ensure!(
+        interval.is_none_or(|interval| Instant::now().checked_add(interval).is_some()),
+        "refresh interval is too large"
+    );
+    Ok(interval)
 }
