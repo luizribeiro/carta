@@ -1614,8 +1614,7 @@ impl App {
                     Some(WheelTarget::Primary) => {
                         let frame = self.frame_shell();
                         if self.has_thread_list(&frame) {
-                            let (_, height) =
-                                terminal::primary_body_size(self.width, self.height, &frame);
+                            let (_, height) = self.primary_size(&frame);
                             let max = self.rows.len().saturating_sub(usize::from(height));
                             self.thread_scroll = Some(
                                 self.thread_start(height)
@@ -1642,7 +1641,7 @@ impl App {
         if !self.has_thread_list(&frame) {
             return None;
         }
-        let (_, height) = terminal::primary_body_size(self.width, self.height, &frame);
+        let (_, height) = self.primary_size(&frame);
         if row >= usize::from(height) {
             return None;
         }
@@ -1887,7 +1886,7 @@ impl App {
                 let (_, height) = if generated::screen(self.mode).1 == Content::Message {
                     self.message_size(&frame)
                 } else {
-                    terminal::primary_body_size(self.width, self.height, &frame)
+                    self.primary_size(&frame)
                 };
                 self.move_cursor(amount * height as isize);
             }
@@ -2806,8 +2805,7 @@ impl App {
         let content = generated::screen(self.mode).1;
         if content == Content::Draft {
             if self.draft.is_some() && !matches!(self.pending_target(), Some(ReadTarget::Editor)) {
-                let (width, height) =
-                    terminal::primary_body_size(self.width, self.height, &self.frame_shell());
+                let (width, height) = self.primary_size(&self.frame_shell());
                 self.scroll = self
                     .text_preview
                     .clamp_scroll(width, height, self.scroll.shift(by));
@@ -3332,8 +3330,12 @@ impl App {
         if let Some(split) = &frame.split {
             self.split_size(split)
         } else {
-            terminal::primary_body_size(self.width, self.height, frame)
+            self.primary_size(frame)
         }
+    }
+
+    fn primary_size(&self, frame: &Frame) -> (u16, u16) {
+        terminal::primary_body_size(self.width, self.height, frame)
     }
 
     fn split_size(&self, split: &SplitPane) -> (u16, u16) {
@@ -3543,7 +3545,7 @@ impl App {
         };
         if self.has_thread_list(&frame) {
             frame.column_header = Some(String::new());
-            let (width, _) = terminal::primary_body_size(self.width, self.height, &frame);
+            let (width, _) = self.primary_size(&frame);
             frame.column_header = Some(self.thread_heading(width));
         }
         frame
@@ -3558,7 +3560,7 @@ impl App {
         let has_draft = draft.is_some();
         let has_reading_body = matches!(content, Content::Message | Content::Preview);
         if let Some(draft) = draft {
-            let (width, height) = terminal::primary_body_size(self.width, self.height, &frame);
+            let (width, height) = self.primary_size(&frame);
             if let Err(error) = self.text_preview.request(draft, width, height, self.scroll) {
                 self.status = format!("Could not display draft: {error:#}");
             }
@@ -3576,7 +3578,7 @@ impl App {
         }
 
         if self.has_thread_list(&frame) {
-            let (width, height) = terminal::primary_body_size(self.width, self.height, &frame);
+            let (width, height) = self.primary_size(&frame);
             let start = self.thread_start(height);
             let now = chrono::Utc::now().timestamp();
             let rows = self
