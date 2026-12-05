@@ -3180,10 +3180,17 @@ impl App {
     }
 
     pub fn run_external(&mut self) {
+        self.run_external_with_editor(operations::run_command);
+    }
+
+    pub fn run_external_with_editor(
+        &mut self,
+        run: impl FnOnce(&mut std::process::Command) -> Result<()>,
+    ) {
         let result = match self.external.take() {
             Some(External::OpenPath(path)) => operations::open_path(&path),
             Some(External::OpenUrl(url)) => operations::open_url(&url),
-            Some(External::Edit(job)) => job.finish().map(|text| {
+            Some(External::Edit(job)) => job.finish_with(run).map(|text| {
                 if let Some(draft) = &mut self.draft {
                     draft.text = Arc::new(text);
                 }

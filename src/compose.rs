@@ -66,9 +66,13 @@ pub struct EditorJob {
 }
 
 impl EditorJob {
-    pub fn finish(self) -> Result<String> {
+    pub fn finish_with(
+        self,
+        run: impl FnOnce(&mut std::process::Command) -> Result<()>,
+    ) -> Result<String> {
         let file = self.directory.path().join("draft.eml");
-        let result = operations::edit(&self.editor, &file)
+        let result = operations::editor_command(&self.editor, &file)
+            .and_then(|mut command| run(&mut command))
             .and_then(|()| fs::read_to_string(&file).context("read edited draft"));
         if result.is_err() && file.is_file() {
             let directory = self.directory.keep();
@@ -728,5 +732,40 @@ mod tests {
             ],
             copy_sent: true,
         }
+    }
+
+    #[test]
+    fn editor_launcher_returns_edited_text_and_keeps_failed_buffers() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        for fail in [false, true] {
+            let directory = tempfile::tempdir_in(root.path())?;
+            let file = directory.path().join("draft.eml");
+            fs::write(&file, "Subject: Original\n\nDraft to edit\n")?;
+            let job = EditorJob {
+                editor: "fixture-editor --title 'Carta draft'".into(),
+                directory,
+            };
+            let edited = "Subject: Updated\n\nEdited draft\n";
+            let result = job.finish_with(|command| {
+                let args: Vec<_> = command.get_args().collect();
+                assert_eq!(command.get_program(), "fixture-editor");
+                assert_eq!(args[0], "--title");
+                assert_eq!(args[1], "Carta draft");
+                assert_eq!(args[2], file.as_os_str());
+                assert_eq!(args.len(), 3);
+                fs::write(&file, edited)?;
+                ensure!(!fail, "fixture editor failed");
+                Ok(())
+            });
+            if fail {
+                let error = result.unwrap_err();
+                assert!(format!("{error:#}").contains("fixture editor failed"));
+                assert_eq!(fs::read_to_string(&file)?, edited);
+            } else {
+                assert_eq!(result?, edited);
+                assert!(!file.exists());
+            }
+        }
+        Ok(())
     }
 }

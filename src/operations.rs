@@ -5,10 +5,12 @@ use std::io::{self, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-pub fn edit(editor: &str, path: &Path) -> Result<()> {
+pub fn editor_command(editor: &str, path: &Path) -> Result<Command> {
     let words = shell_words::split(editor).context("invalid editor command")?;
     let (program, args) = words.split_first().context("editor command is empty")?;
-    run_command(Command::new(program).args(args).arg(path))
+    let mut command = Command::new(program);
+    command.args(args).arg(path);
+    Ok(command)
 }
 
 pub fn write_maildir(folder: &Path, bytes: &[u8], flags: &str) -> Result<PathBuf> {
@@ -809,7 +811,7 @@ fn open_target(target: impl AsRef<std::ffi::OsStr>) -> Result<()> {
     run_command(Command::new(program).arg(target))
 }
 
-fn run_command(command: &mut Command) -> Result<()> {
+pub(crate) fn run_command(command: &mut Command) -> Result<()> {
     let program = command.get_program().to_string_lossy().into_owned();
     let status = command.status().with_context(|| format!("run {program}"))?;
     if !status.success() {
