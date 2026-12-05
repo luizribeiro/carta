@@ -1,23 +1,20 @@
-use std::time::Duration;
-use umux::{Pane, Workspace};
-
-use crate::terminal::{PointerPane, WorkspacePane};
-use iocraft::prelude::*;
-use umux::use_shared;
-
-use crate::terminal::Input;
-use smol::channel::Sender;
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
 };
-use umux::Shared;
 
-use crate::terminal::{self, Frame, SplitPlacement};
-use umux::{Direction, Placement};
+use iocraft::prelude::*;
+use smol::channel::Sender;
+use umux::{
+    Direction, Pane, Placement, PlacementError, Shared, Workspace, use_shared, use_workspace,
+};
+
+use crate::terminal::{self, Frame, Input, PointerPane, SplitPlacement, WorkspacePane};
 
 const THREADS: &str = "threads";
-
 const READER: &str = "reader";
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
@@ -109,9 +106,70 @@ struct WorkspaceProps {
 
 #[component]
 fn CartaWorkspace(mut hooks: Hooks, props: &WorkspaceProps) -> impl Into<AnyElement<'static>> {
+    let workspace = use_workspace(&hooks);
     let state = use_shared(&mut hooks, &props.ui.state);
-    let columns = 80;
+    let extent = use_shared(&mut hooks, &workspace.extent()).map(|extent| extent.size());
+    let snapshot = use_shared(&mut hooks, &workspace.snapshot());
+    let mut columns = hooks.use_ref(|| 80);
+    if let Some(size) = extent {
+        columns.set(size.columns);
+    }
+    let columns = columns.get();
+
+    let inputs = props.ui.inputs.clone();
+    hooks.use_effect(
+        move || {
+            if let Some(size) = extent {
+                let _ = inputs.try_send(Input::Resize(size.columns, size.rows));
+            }
+        },
+        extent.map(|size| (size.columns, size.rows)),
+    );
+    let inputs = props.ui.inputs.clone();
+    let interval = props.interval;
+    hooks.use_future(async move {
+        if let Some(interval) = interval {
+            loop {
+                smol::Timer::after(interval).await;
+                if inputs.try_send(Input::Tick).is_err() {
+                    return;
+                }
+            }
+        }
+    });
+    let quit = workspace.clone();
+    hooks.use_effect(
+        move || {
+            if state.quit {
+                let _ = quit.quit();
+            }
+        },
+        state.quit,
+    );
+
     let placement = state.layout.map(|layout| layout.placement(columns));
+    let reflow = hooks.use_async_handler(move |placement| {
+        let workspace = workspace.clone();
+        async move {
+            if let Err(error) = workspace.place(READER, placement).await
+                && !matches!(error, PlacementError::PaneUnavailable(_))
+            {
+                eprintln!("Carta reader placement: {error}");
+            }
+        }
+    });
+    let both_open = [THREADS, READER]
+        .iter()
+        .all(|id| snapshot.panes.iter().any(|pane| pane.id == *id));
+    let live_placement = placement.clone();
+    hooks.use_effect(
+        move || {
+            if both_open && let Some(placement) = live_placement {
+                reflow(placement);
+            }
+        },
+        (both_open, state.layout),
+    );
 
     element! {
         Workspace {
