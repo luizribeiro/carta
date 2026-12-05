@@ -2,18 +2,16 @@ use crate::{
     app::{App, AppUpdate, ReaderResult, WriteResult},
     backend::Row,
     compose::OutgoingAttachment,
-    config::Config,
     loader::LoadResult,
-    terminal::{self, ExitReason, Frame, Input, Update},
+    terminal::Input,
     viewport::PreviewResult,
 };
 use anyhow::{Result, anyhow};
-use smol::channel::{self, Receiver, Sender};
+use smol::channel::{Receiver, Sender};
 use std::{
     io,
     ops::ControlFlow,
     thread::{self, JoinHandle},
-    time::Duration,
 };
 
 mod launch;
@@ -53,81 +51,6 @@ impl<T: Send + 'static> Worker<T> {
             .join()
             .map_err(|_| anyhow!("Carta session stopped unexpectedly"))
     }
-}
-
-fn run_terminal(
-    config: Config,
-    read_only: bool,
-    initial_query: Option<String>,
-    interval: Option<Duration>,
-) -> Result<()> {
-    let mut initialization = Some((config, read_only, initial_query));
-    let mut resumed: Option<App> = None;
-    loop {
-        let first_frame = resumed.as_mut().map_or_else(
-            || Frame {
-                title: "Carta".into(),
-                status: "Loading mailboxes…".into(),
-                ..Frame::default()
-            },
-            App::frame,
-        );
-        let (input, events) = channel::unbounded();
-        let (output, updates) = channel::bounded(1);
-        let ready = resumed.take();
-        let startup = initialization.take();
-        let worker = Worker::spawn(input.clone(), move || {
-            let app = match (ready, startup) {
-                (Some(app), _) => Ok(app),
-                (None, Some((config, read_only, query))) => App::new(config, read_only, query),
-                (None, None) => Err(anyhow!("Carta session is missing its configuration")),
-            };
-            match app {
-                Ok(app) => Ok(drive_terminal(app, events, output)),
-                Err(error) => {
-                    let _ = output.force_send(Update::Exit);
-                    Err(error)
-                }
-            }
-        })?;
-        let terminal = terminal::run_with_updates(first_frame, interval, updates, move |event| {
-            if input.try_send(event).is_ok() {
-                Update::Keep
-            } else {
-                Update::Exit
-            }
-        });
-        let reason = terminal?;
-        let mut app = worker.finish()??;
-        match reason {
-            ExitReason::Exit => return Ok(()),
-            ExitReason::Suspend => {
-                while app.has_external() {
-                    app.run_external();
-                }
-                resumed = Some(app);
-            }
-        }
-    }
-}
-
-fn drive_terminal(mut app: App, inputs: Receiver<Input>, updates: Sender<Update>) -> App {
-    let _ = updates.force_send(Update::Continue(app.frame()));
-    drive(&mut app, inputs, |app, _, update| {
-        let update = match update {
-            AppUpdate::Keep => return ControlFlow::Continue(()),
-            AppUpdate::Redraw => Update::Continue(app.frame()),
-            AppUpdate::Exit => Update::Exit,
-            AppUpdate::Suspend => Update::Suspend,
-        };
-        let finished = matches!(update, Update::Exit | Update::Suspend);
-        if updates.force_send(update).is_err() || finished {
-            ControlFlow::Break(())
-        } else {
-            ControlFlow::Continue(())
-        }
-    });
-    app
 }
 
 fn drive<T>(
@@ -216,6 +139,7 @@ fn apply_inputs(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use smol::channel;
 
     #[test]
     fn finishing_worker_closes_input_and_returns_its_result() -> Result<()> {
