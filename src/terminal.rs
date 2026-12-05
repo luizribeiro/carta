@@ -451,7 +451,6 @@ struct Layout {
     header: Option<Rect>,
     metadata: Rect,
     detail: Option<DetailLayout>,
-    split_rule: Option<(Rect, SplitPlacement)>,
 }
 
 impl Layout {
@@ -479,7 +478,6 @@ impl Layout {
             width: width - main_x,
             height: rows,
         };
-        let mut split_rule = None;
         let detail = split.and_then(|split| {
             let percent = usize::from(split.percent.clamp(15, 85));
             let split_at = |total: usize| {
@@ -491,14 +489,8 @@ impl Layout {
                 SplitPlacement::Right if primary.width >= 3 && rows > 0 => {
                     let detail_width = split_at(primary.width);
                     primary.width -= detail_width + 1;
-                    let rule = Rect {
-                        x: main_x + primary.width,
-                        width: 1,
-                        ..primary
-                    };
-                    split_rule = Some((rule, split.placement));
                     Rect {
-                        x: rule.x + 1,
+                        x: main_x + primary.width + 1,
                         width: detail_width,
                         ..primary
                     }
@@ -506,14 +498,8 @@ impl Layout {
                 SplitPlacement::Bottom if rows >= 3 && primary.width > 0 => {
                     let detail_height = split_at(primary.height);
                     primary.height -= detail_height + 1;
-                    let rule = Rect {
-                        y: primary.y + primary.height,
-                        height: 1,
-                        ..primary
-                    };
-                    split_rule = Some((rule, split.placement));
                     Rect {
-                        y: rule.y + 1,
+                        y: primary.y + primary.height + 1,
                         height: detail_height,
                         ..primary
                     }
@@ -541,7 +527,6 @@ impl Layout {
             header,
             metadata,
             detail,
-            split_rule,
         }
     }
 
@@ -657,10 +642,6 @@ pub fn split_body_size(
     )
     .detail
     .map_or((0, 0), |detail| detail.body.size())
-}
-
-fn pointer_event(frame: &Frame, size: (u16, u16), event: FullscreenMouseEvent) -> Option<Pointer> {
-    pointer_in_layout(frame, Layout::frame(size.0, size.1, frame), event)
 }
 
 pub fn pane_pointer_event(
@@ -886,20 +867,18 @@ fn thread_line(row: &ThreadRow, width: usize, selected: bool) -> AnyElement<'sta
     .into()
 }
 
-fn rule(rect: Rect, direction: SplitPlacement) -> AnyElement<'static> {
-    let bar = match direction {
-        SplitPlacement::Right => "│".to_owned(),
-        SplitPlacement::Bottom => "─".repeat(rect.width),
-    };
+fn sidebar_rule(sidebar: Rect) -> AnyElement<'static> {
     let ink = Ink {
         foreground: Some(DARK_GRAY),
         ..BODY
     };
     region(
-        rect,
-        (0..rect.height)
-            .map(|_| line(&bar, rect.width, ink))
-            .collect(),
+        Rect {
+            x: sidebar.width,
+            width: 1,
+            ..sidebar
+        },
+        (0..sidebar.height).map(|_| line("│", 1, ink)).collect(),
     )
 }
 
@@ -954,14 +933,7 @@ fn primary_regions(regions: &mut Vec<AnyElement<'static>>, frame: &Frame, layout
                 })
                 .collect(),
         ));
-        regions.push(rule(
-            Rect {
-                x: layout.sidebar.width,
-                width: 1,
-                ..layout.sidebar
-            },
-            SplitPlacement::Right,
-        ));
+        regions.push(sidebar_rule(layout.sidebar));
     }
     if let Some(header) = layout.header.zip(frame.column_header.as_ref()) {
         regions.push(region(
@@ -1039,24 +1011,6 @@ fn detail_regions(regions: &mut Vec<AnyElement<'static>>, frame: &Frame, layout:
                 .collect(),
         ));
     }
-}
-
-fn render_frame(frame: &Frame, width: u16, height: u16) -> AnyElement<'static> {
-    let layout = Layout::frame(width, height, frame);
-    let mut regions = Vec::new();
-    chrome_regions(&mut regions, frame, (width, height), Some(&frame.title));
-    primary_regions(&mut regions, frame, &layout);
-    if let Some((rect, direction)) = layout.split_rule {
-        regions.push(rule(rect, direction));
-    }
-    detail_regions(&mut regions, frame, &layout);
-
-    element! {
-        View(width: width as u32, height: height as u32, background_color: BACKGROUND) {
-            #(regions)
-        }
-    }
-    .into()
 }
 
 pub fn render_pane(
@@ -1472,7 +1426,6 @@ mod tests {
         );
         let small = Layout::frame(2, 6, &frame);
         assert!(small.detail.is_none());
-        assert!(small.split_rule.is_none());
         assert_eq!(small.primary.size(), (2, 1));
     }
     #[test]
