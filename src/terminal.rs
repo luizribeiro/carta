@@ -1,7 +1,5 @@
 use carta_codegen::{Mode, TagBadge, ThreadField};
 use iocraft::prelude::*;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
 use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
 use unicode_width::UnicodeWidthStr;
 
@@ -102,82 +100,10 @@ pub enum Input {
     Pointer(Pointer),
 }
 
-pub enum Update {
-    Keep,
-    Continue(Frame),
-    Exit,
-    Suspend,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExitReason {
     Exit,
     Suspend,
-}
-
-struct Session {
-    update: Box<dyn FnMut(Input) -> Update + Send>,
-    exit: Option<ExitReason>,
-}
-
-impl Session {
-    fn apply(&mut self, update: Update, display: &mut Display) {
-        if self.exit.is_some() {
-            return;
-        }
-        match update {
-            Update::Keep => {}
-            Update::Continue(frame) => display.frame = Some(frame),
-            Update::Exit => {
-                self.exit = Some(ExitReason::Exit);
-                display.frame = None;
-            }
-            Update::Suspend => {
-                self.exit = Some(ExitReason::Suspend);
-                display.frame = None;
-            }
-        }
-    }
-}
-
-#[derive(Default, Props)]
-struct TerminalProps {
-    initial: Frame,
-    interval: Option<Duration>,
-    session: Option<Arc<Mutex<Session>>>,
-    updates: Option<smol::channel::Receiver<Update>>,
-}
-
-struct Display {
-    size: (u16, u16),
-    frame: Option<Frame>,
-}
-
-fn receive(mut display: State<Display>, session: &mut Session, update: Update, size: (u16, u16)) {
-    if session.exit.is_some() {
-        return;
-    }
-    let resized = display.read().size != size;
-    if resized || !matches!(update, Update::Keep) {
-        let mut display = display.write();
-        display.size = size;
-        session.apply(update, &mut display);
-    }
-}
-
-fn dispatch(display: State<Display>, session: &Mutex<Session>, input: Input) {
-    let mut size = display.read().size;
-    if let Input::Resize(width, height) = input {
-        if size == (width, height) || width == 0 || height == 0 {
-            return;
-        }
-        size = (width, height);
-    }
-    let mut session = session.lock().unwrap();
-    if session.exit.is_none() {
-        let update = (session.update)(input);
-        receive(display, &mut session, update, size);
-    }
 }
 
 pub fn body_height(height: u16, has_prompt: bool) -> usize {
