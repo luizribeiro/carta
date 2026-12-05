@@ -1,3 +1,11 @@
+use crate::terminal::Input;
+use smol::channel::Sender;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+use umux::Shared;
+
 use crate::terminal::{self, Frame, SplitPlacement};
 use umux::{Direction, Placement};
 
@@ -31,6 +39,51 @@ impl ReaderLayout {
             }
             SplitPlacement::Bottom => Placement::new(THREADS, Direction::Below, percent as u8),
         }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct WorkspaceState {
+    layout: Option<ReaderLayout>,
+    quit: bool,
+}
+
+#[derive(Clone)]
+pub(super) struct Ui {
+    frame: Shared<Arc<Frame>>,
+    state: Shared<WorkspaceState>,
+    inputs: Sender<Input>,
+    editing: Arc<AtomicBool>,
+}
+
+impl Ui {
+    pub(super) fn new(frame: Frame, inputs: Sender<Input>) -> Self {
+        let state = WorkspaceState {
+            layout: ReaderLayout::frame(&frame),
+            quit: false,
+        };
+        Self {
+            frame: Shared::new(Arc::new(frame)),
+            state: Shared::new(state),
+            inputs,
+            editing: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub(super) fn publish(&self, frame: Frame) {
+        let layout = ReaderLayout::frame(&frame);
+        self.frame.set(Arc::new(frame));
+        if self.state.get().layout != layout {
+            self.state.update(|state| state.layout = layout);
+        }
+    }
+
+    pub(super) fn quit(&self) {
+        self.state.update(|state| state.quit = true);
+    }
+
+    pub(super) fn editing(&self, active: bool) {
+        self.editing.store(active, Ordering::Release);
     }
 }
 
