@@ -628,7 +628,7 @@ impl Layout {
     fn new(
         width: u16,
         height: u16,
-        has_sidebar: bool,
+        sidebar_width: usize,
         has_prompt: bool,
         has_header: bool,
         metadata: usize,
@@ -636,7 +636,6 @@ impl Layout {
     ) -> Self {
         let width = usize::from(width);
         let rows = body_height(height, has_prompt);
-        let sidebar_width = sidebar_width(width, has_sidebar);
         let sidebar = Rect {
             x: 0,
             y: 1,
@@ -720,7 +719,7 @@ impl Layout {
         Self::new(
             width,
             height,
-            !frame.sidebar.is_empty(),
+            sidebar_width(usize::from(width), !frame.sidebar.is_empty()),
             frame.prompt.is_some(),
             frame.column_header.is_some(),
             frame.metadata.len(),
@@ -744,7 +743,7 @@ pub fn split_body_size(
     Layout::new(
         width,
         height,
-        has_sidebar,
+        sidebar_width(usize::from(width), has_sidebar),
         has_prompt,
         has_header,
         0,
