@@ -8,7 +8,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from terminal_smoke import FIRST_BODY, THREAD_SUBJECT, create_fixture
+from terminal_smoke import FIRST_BODY, SECOND_BODY, THREAD_SUBJECT, create_fixture
 
 
 def wait_for(description, read, matches=bool):
@@ -43,6 +43,9 @@ def smoke(rex, binary, profile, work):
     def press(block, *keys):
         rex("send-key", "-b", block, *keys)
 
+    def resize(block, columns, rows):
+        rex("block", "call", "-b", block, "resize", json.dumps(dict(columns=columns, rows=rows)))
+
     def split(direction):
         branch = wait_for(
             f"{direction} native split",
@@ -52,11 +55,28 @@ def smoke(rex, binary, profile, work):
         assert branch["before"]["block_id"] == threads, branch
         return branch["after"]["block_id"]
 
+    resize(threads, 159, 36)
     capture(threads, "1 threads")
     capture(threads, THREAD_SUBJECT)
     press(threads, "o")
     reader = split("vertical")
+    resize(threads, 159, 20)
+    resize(reader, 159, 20)
     capture(reader, FIRST_BODY)
+    rex("block", "focus", "-s", session, reader)
+
+    resize(threads, 160, 20)
+    resize(reader, 160, 20)
+    assert split("horizontal") == reader
+    resize(threads, 80, 25)
+    resize(reader, 80, 25)
+    press(reader, "n")
+    capture(reader, SECOND_BODY)
+    resize(threads, 79, 25)
+    resize(reader, 80, 25)
+    assert split("vertical") == reader
+    assert windows()[0]["focused_block_id"] == reader
+    capture(reader, "Message 2/2")
 
     press(reader, "q")
     wait_for("reader closing", lambda: layout().get("block_id") == threads)
