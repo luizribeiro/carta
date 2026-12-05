@@ -590,6 +590,12 @@ enum External {
 
 type Continuation = fn(&mut App) -> Result<()>;
 
+#[derive(Default)]
+struct PaneSizes {
+    primary: Option<(u16, u16)>,
+    detail: Option<(u16, u16)>,
+}
+
 pub struct App {
     config: Arc<Config>,
     loader: Loader<(String, bool), Vec<Row>>,
@@ -652,6 +658,7 @@ pub struct App {
     continuations: VecDeque<Continuation>,
     width: u16,
     height: u16,
+    pane_sizes: Option<PaneSizes>,
 }
 
 impl App {
@@ -930,10 +937,33 @@ impl App {
             continuations: VecDeque::new(),
             width: 80,
             height: 24,
+            pane_sizes: None,
         };
         app.refresh()?;
         generated::enter_screen(&mut app, generated::INITIAL_MODE)?;
         Ok(app)
+    }
+
+    #[cfg(test)]
+    pub fn enable_workspace(&mut self) {
+        self.pane_sizes = Some(PaneSizes::default());
+    }
+
+    #[cfg(test)]
+    fn resize_pane(&mut self, pane: PointerPane, width: u16, height: u16) -> AppUpdate {
+        let Some(sizes) = &mut self.pane_sizes else {
+            return AppUpdate::Keep;
+        };
+        let previous = match pane {
+            PointerPane::Primary => &mut sizes.primary,
+            PointerPane::Detail => &mut sizes.detail,
+            PointerPane::Sidebar => return AppUpdate::Keep,
+        };
+        let size = (width > 0 && height > 0).then_some((width, height));
+        if std::mem::replace(previous, size) == size {
+            return AppUpdate::Keep;
+        }
+        self.terminal_update()
     }
 
     pub fn update(&mut self, input: Input) -> AppUpdate {
@@ -943,6 +973,8 @@ impl App {
                 self.height = height;
                 Ok(())
             }
+            #[cfg(test)]
+            Input::PaneResize(pane, width, height) => return self.resize_pane(pane, width, height),
             Input::Key(event) => self.handle_key(event),
             Input::Pointer(event)
                 if self.prompt.is_some()
@@ -3336,10 +3368,26 @@ impl App {
     }
 
     fn primary_size(&self, frame: &Frame) -> (u16, u16) {
+        if let Some(sizes) = &self.pane_sizes {
+            return terminal::primary_pane_body_size(
+                sizes.primary.unwrap_or((self.width, self.height)),
+                self.width,
+                frame,
+            );
+        }
         terminal::primary_body_size(self.width, self.height, frame)
     }
 
     fn split_size(&self, split: &SplitPane) -> (u16, u16) {
+        if let Some(size) = self.pane_sizes.as_ref().and_then(|sizes| sizes.detail) {
+            return terminal::reader_pane_body_size(
+                size,
+                self.width,
+                self.sidebar,
+                self.prompt.is_some(),
+                split,
+            );
+        }
         terminal::split_body_size(
             self.width,
             self.height,
@@ -3457,6 +3505,9 @@ impl App {
             lines: Vec::new(),
             scroll: 0,
         };
+        if self.pane_sizes.is_some() {
+            return Some(split);
+        }
         let (width, height) = self.split_size(&split);
         (width != 0 && height != 0).then_some(split)
     }
@@ -3553,6 +3604,11 @@ impl App {
 
     pub fn frame(&mut self) -> Frame {
         let mut frame = self.frame_shell();
+        if frame.split.is_none()
+            && let Some(sizes) = &mut self.pane_sizes
+        {
+            sizes.detail = None;
+        }
         let content = generated::screen(self.mode).1;
         let draft = self.draft.as_ref().filter(|_| {
             content == Content::Draft && !matches!(self.pending_target(), Some(ReadTarget::Editor))
@@ -4186,6 +4242,48 @@ mod tests {
                 mailbox_revision: threads.mailbox_revision,
             },
         })
+    }
+
+    #[test]
+    fn split_uses_workspace_breakpoint_and_each_panes_viewport() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut app = app_fixture(root.path())?;
+        app.enable_workspace();
+        app.mode = Mode::Pager;
+        app.sidebar = true;
+        for (columns, threads, reader, direction, expected) in [
+            (
+                159,
+                (159, 14),
+                (159, 15),
+                SplitPlacement::Bottom,
+                ((128, 10), (128, 12)),
+            ),
+            (
+                160,
+                (83, 30),
+                (76, 30),
+                SplitPlacement::Right,
+                ((52, 26), (76, 27)),
+            ),
+        ] {
+            app.update(Input::Resize(columns, 30));
+            app.update(Input::PaneResize(
+                PointerPane::Primary,
+                threads.0,
+                threads.1,
+            ));
+            let size = || Input::PaneResize(PointerPane::Detail, reader.0, reader.1);
+            assert_eq!(app.update(size()), AppUpdate::Redraw);
+            assert_eq!(app.update(size()), AppUpdate::Keep);
+            let frame = app.frame();
+            assert_eq!(frame.split.as_ref().unwrap().placement, direction);
+            assert_eq!(
+                (app.primary_size(&frame), app.message_size(&frame)),
+                expected
+            );
+        }
+        Ok(())
     }
 
     #[test]

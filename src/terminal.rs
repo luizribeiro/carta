@@ -97,6 +97,8 @@ pub enum PointerAction {
 pub enum Input {
     Key(iocraft::KeyEvent),
     Resize(u16, u16),
+    #[cfg(test)]
+    PaneResize(PointerPane, u16, u16),
     Tick,
     Pointer(Pointer),
 }
