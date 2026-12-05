@@ -599,6 +599,22 @@ struct DetailLayout {
     body: Rect,
 }
 
+impl DetailLayout {
+    fn new(pane: Rect, split: &SplitPane) -> Self {
+        let title_rows = usize::from(!split.title.is_empty() && pane.height > 1);
+        let meta_rows = split
+            .metadata
+            .len()
+            .min(pane.height.saturating_sub(title_rows + 1));
+        let top = Rect {
+            height: title_rows + meta_rows,
+            ..pane
+        };
+        let body = pane.below(top.height);
+        Self { top, body }
+    }
+}
+
 struct Layout {
     sidebar: Rect,
     primary: Rect,
@@ -675,17 +691,7 @@ impl Layout {
                 }
                 _ => return None,
             };
-            let title_rows = usize::from(!split.title.is_empty() && pane.height > 1);
-            let meta_rows = split
-                .metadata
-                .len()
-                .min(pane.height.saturating_sub(title_rows + 1));
-            let top = Rect {
-                height: title_rows + meta_rows,
-                ..pane
-            };
-            let body = pane.below(top.height);
-            Some(DetailLayout { top, body })
+            Some(DetailLayout::new(pane, split))
         });
         let header = (has_header && primary.height > 1).then(|| Rect {
             height: 1,
