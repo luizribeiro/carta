@@ -634,7 +634,7 @@ class Terminal:
         return found
 
 
-def expect_count(env, query, expected):
+def expect_count(env, query, expected, *, terminal=None):
     deadline = time.monotonic() + 10
     while True:
         result = subprocess.run(
@@ -646,7 +646,10 @@ def expect_count(env, query, expected):
             return
         if time.monotonic() >= deadline:
             raise AssertionError(f"{query!r} matched {actual} messages, expected {expected}")
-        time.sleep(0.05)
+        if terminal is None:
+            time.sleep(0.05)
+        else:
+            terminal.read_until(lambda: False, 0.05)
 
 
 def open_thread(terminal, open_key):
