@@ -4,6 +4,15 @@ Carta is an iocraft mail client for a Notmuch index and local Maildir. It can us
 an existing sync command, sendmail-compatible transport, and attachment/browser
 helpers.
 
+Carta opens the thread list and reader in Rex panes when launched inside Rex.
+In a regular terminal, umux arranges both panes in the same terminal. The adaptive
+reader moves to the right at 160 workspace columns and below the list at smaller
+sizes. In the embedded host, F6 and Shift+F6 switch panes.
+
+The configured draft editor uses a dedicated terminal window in Rex. In an
+ordinary terminal, Carta releases the terminal while the editor runs and restores
+the workspace when it exits.
+
 ## Development
 
 ```sh
@@ -30,10 +39,12 @@ python3 -B tests/queue_views_smoke.py target/debug/carta
 python3 -B tests/postpone_smoke.py target/debug/carta
 python3 -B tests/compose_prepare_smoke.py target/debug/carta
 python3 -B tests/draft_preview_smoke.py target/debug/carta
+python3 -B tests/rex_smoke.py target/debug/carta
 ```
 
-The terminal tests use disposable Maildirs. The Rust backend tests use the
-Notmuch executable from the development shell.
+The terminal tests use disposable Maildirs. The Rex smoke starts its own local
+server. The Rust backend tests use the Notmuch executable from the development
+shell.
 
 Edit [carta_spec.rs](carta_spec.rs) to change a screen, mailbox view, binding,
 reader layout, metadata column, or workflow rule. The spec selects the Drafts
